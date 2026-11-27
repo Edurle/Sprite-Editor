@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/sprite-core", "crates/sprite-editor"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[workspace.dependencies]
+# GPUI and Ely: the versions must stay paired.
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "wayland", "x11"] }
+ely-core = { path = "/home/dzj/file/github/Ely-GPUI-Components/crates/ely-core", features = ["runtime_shaders"] }
+
+# Image work.
+opencv = { version = "0.102", default-features = false, features = ["clang-runtime", "imgproc", "imgcodecs"] }
+# Only its Frame type, which gpui's RenderImage takes.
+image = { version = "0.25", default-features = false }
+
+sprite-core = { path = "crates/sprite-core" }
+anyhow = "1"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,3 @@
+/target
+# Plan documents belong in the Obsidian vault, not in the code repository.
+/.zcode/plans/
