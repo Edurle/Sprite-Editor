@@ -4,11 +4,48 @@
 //! thread and tests without a window. Pixels are BGRA, the byte order OpenCV
 //! reads and gpui draws.
 
+pub mod background;
+pub mod colour;
 pub mod image;
 pub mod rect;
 pub mod tiles;
 pub mod viewport;
 
+pub use background::Background;
+pub use colour::Colour;
 pub use image::SheetImage;
 pub use rect::Rect;
 pub use viewport::Viewport;
+
+#[cfg(test)]
+pub(crate) mod testkit {
+    //! Sheets built to a known shape, for the tests.
+
+    use crate::{SheetImage, colour::Colour, rect::Rect};
+
+    /// Paper the colour of Brodan's sheet.
+    pub const PAPER: Colour = Colour::rgb(0x66, 0xFF, 0x66);
+    /// A frame colour, the colour of both samples.
+    pub const KEY: Colour = Colour::rgb(0xFF, 0x00, 0xFF);
+    /// A colour no sheet is read by.
+    pub const INK: Colour = Colour::rgb(0x20, 0x40, 0x80);
+
+    /// A sheet `w x h` of `paper`.
+    pub fn sheet(w: i32, h: i32, paper: Colour) -> SheetImage {
+        let mut image = SheetImage::new(w, h);
+        fill(&mut image, Rect::new(0, 0, w, h), paper);
+        image
+    }
+
+    /// Paints the part of `rect` that lies on the image with `colour`.
+    pub fn fill(image: &mut SheetImage, rect: Rect, colour: Colour) {
+        let rect = rect.clip_to(image.rect());
+        for y in rect.y..rect.bottom() {
+            let row = (y * image.w) as usize;
+            for x in rect.x..rect.right() {
+                let i = (row + x as usize) * 4;
+                image.bgra[i..i + 4].copy_from_slice(&colour.0);
+            }
+        }
+    }
+}

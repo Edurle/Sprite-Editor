@@ -46,6 +46,72 @@ impl Rect {
             self.bottom().min(outer.bottom()) - y,
         )
     }
+
+    /// The rectangle between two corners, whichever order they come in; (`x1`, `y1`) is the first pixel outside it.
+    pub const fn from_corners(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
+        let (left, right) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+        let (top, bottom) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+        Self::new(left, top, right - left, bottom - top)
+    }
+
+    /// How many pixels the rectangle covers.
+    pub const fn area(&self) -> u32 {
+        if self.is_empty() {
+            0
+        } else {
+            (self.w as u32) * (self.h as u32)
+        }
+    }
+
+    /// Whether the two rectangles share a pixel.
+    pub fn intersects(&self, other: Rect) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && (self.x as i64) < other.right() as i64
+            && (other.x as i64) < self.right() as i64
+            && (self.y as i64) < other.bottom() as i64
+            && (other.y as i64) < self.bottom() as i64
+    }
+
+    /// The smallest rectangle holding both; an empty one counts for nothing.
+    pub fn union(&self, other: Rect) -> Rect {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Rect::new(
+            x,
+            y,
+            self.right().max(other.right()) - x,
+            self.bottom().max(other.bottom()) - y,
+        )
+    }
+
+    /// The rectangle moved by (`dx`, `dy`).
+    pub const fn translated(&self, dx: i32, dy: i32) -> Rect {
+        Rect::new(self.x + dx, self.y + dy, self.w, self.h)
+    }
+
+    /// The rectangle moved to lie inside `outer` as far as it goes; one that is as large as `outer` keeps what overlaps.
+    pub fn moved_inside(&self, outer: Rect) -> Rect {
+        let axis = |start: i32, length: i32, low: i32, high: i32| {
+            if length >= high - low {
+                low
+            } else {
+                start.clamp(low, high - length)
+            }
+        };
+        Rect::new(
+            axis(self.x, self.w, outer.x, outer.right()),
+            axis(self.y, self.h, outer.y, outer.bottom()),
+            self.w,
+            self.h,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -67,5 +133,49 @@ mod tests {
         assert_eq!(inner, Rect::new(0, 0, 3, 3));
         let apart = Rect::new(20, 20, 2, 2).clip_to(Rect::new(0, 0, 10, 10));
         assert!(apart.is_empty());
+    }
+
+    #[test]
+    fn corners_come_in_either_order_and_the_far_one_is_outside() {
+        assert_eq!(Rect::from_corners(5, 9, 2, 4), Rect::new(2, 4, 3, 5));
+        assert_eq!(Rect::from_corners(2, 4, 5, 9), Rect::new(2, 4, 3, 5));
+        assert!(Rect::from_corners(3, 3, 3, 8).is_empty(), "no width");
+    }
+
+    #[test]
+    fn area_intersects_union_and_move() {
+        let a = Rect::new(0, 0, 4, 3);
+        let b = Rect::new(3, 2, 4, 3);
+        assert_eq!(a.area(), 12);
+        assert_eq!(Rect::new(0, 0, 0, 5).area(), 0);
+        assert!(a.intersects(b));
+        assert!(
+            !a.intersects(Rect::new(4, 0, 4, 3)),
+            "sharing an edge is not sharing a pixel"
+        );
+        assert!(
+            !a.intersects(Rect::new(1, 1, 0, 0)),
+            "an empty rectangle meets nothing"
+        );
+        assert_eq!(a.union(b), Rect::new(0, 0, 7, 5));
+        assert_eq!(a.union(Rect::default()), a);
+        assert_eq!(b.translated(-3, 1), Rect::new(0, 3, 4, 3));
+    }
+
+    #[test]
+    fn moving_inside_stops_at_the_edges() {
+        let sheet = Rect::new(0, 0, 10, 8);
+        assert_eq!(
+            Rect::new(-3, 6, 4, 3).moved_inside(sheet),
+            Rect::new(0, 5, 4, 3)
+        );
+        assert_eq!(
+            Rect::new(9, -1, 4, 3).moved_inside(sheet),
+            Rect::new(6, 0, 4, 3)
+        );
+        assert_eq!(
+            Rect::new(3, 2, 12, 9).moved_inside(sheet),
+            Rect::new(0, 0, 12, 9)
+        );
     }
 }
