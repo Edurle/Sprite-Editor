@@ -64,6 +64,13 @@ pub struct Document {
     /// The step under way: how everything stood when it began, until it turns out whether the step changed
     /// anything.
     pending: Option<Pending>,
+    /// Where the document stood in its steps when it was last noted as saved; see [`Self::unsaved`].
+    saved: u64,
+    /// The number of the last step let go from under those to undo; none, while none was let go. The steps still
+    /// there run on from it without a gap.
+    below: u64,
+    /// How many steps have been made: the next takes the number after, and no two steps share one.
+    made: u64,
     /// The last number given a frame whose pixels or size changed.
     version: u64,
     /// The box of key colour of each slice, counted from the slice's corner, once asked for.
@@ -132,6 +139,9 @@ impl Block {
 /// One step: everything it changed.
 #[derive(Debug)]
 struct Step {
+    /// A number no other step has. It stays with the step from one stack to the other, so that a document can
+    /// tell whether the step on top is the one it had when it was saved.
+    number: u64,
     changes: Vec<Change>,
 }
 
@@ -400,6 +410,9 @@ impl Document {
             undo_bytes: 0,
             undo_budget: UNDO_BYTES,
             pending: None,
+            saved: 0,
+            below: 0,
+            made: 0,
             version: 0,
             key_boxes: RefCell::new(Vec::new()),
         }
@@ -413,6 +426,54 @@ impl Document {
     ) -> Result<Self> {
         let run = slicer::run(&source, &background, &params)?;
         Ok(Self::new(source, background, params, run))
+    }
+
+    /// The document a project file holds, as it stood when the file was written: the sheet, how it is read and
+    /// cut, its slices and which are selected, the frames with their layers, the animations, the palette and
+    /// the indexed mode. Nothing to undo, and nothing unsaved.
+    pub(crate) fn restored(
+        source: Arc<SheetImage>,
+        background: Background,
+        params: SliceParams,
+        run: SliceRun,
+        selection: Vec<usize>,
+        frames: Vec<Frame>,
+        animations: Vec<Animation>,
+        palette: Option<Palette>,
+        indexed: bool,
+    ) -> Self {
+        let mut document = Self::new(source, background, params, run);
+        document.selection = selection;
+        for mut frame in frames {
+            frame.version = document.fresh_version();
+            document.frames.push(frame);
+        }
+        document.animations = animations;
+        document.palette = palette;
+        document.indexed = indexed;
+        document
+    }
+
+    /// Notes that the document stands as its file holds it. A document stands so when it is made, and again
+    /// when every step made since is undone.
+    pub fn saved(&mut self) {
+        self.saved = self.standing();
+    }
+
+    /// Whether anything stands otherwise than when the document was last noted as saved: the steps come to
+    /// another place than they did, or one is under way and has changed something.
+    pub fn unsaved(&self) -> bool {
+        self.standing() != self.saved
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.changed(self))
+    }
+
+    /// Where the document stands in its steps: the number of the last one still to undo, or of the last one let
+    /// go when none is left, or of none at all.
+    fn standing(&self) -> u64 {
+        self.undo.last().map_or(self.below, |step| step.number)
     }
 
     /// Starts a step: whatever changes until the next step begins is undone together, back to how everything is now.
@@ -489,7 +550,14 @@ impl Document {
             }
         }
         // A step that changed nothing leaves what there is to bring back.
-        if self.keep(Step { changes }) {
+        if changes.is_empty() {
+            return;
+        }
+        self.made += 1;
+        if self.keep(Step {
+            number: self.made,
+            changes,
+        }) {
             self.redo.clear();
         }
     }
@@ -506,7 +574,7 @@ impl Document {
             && (self.undo.len() > UNDO_STEPS || self.undo_bytes > self.undo_budget)
         {
             self.undo_bytes -= self.undo[0].bytes();
-            self.undo.remove(0);
+            self.below = self.undo.remove(0).number;
         }
         true
     }
@@ -543,7 +611,7 @@ impl Document {
     /// then the slices and the animations, which stand apart from the places of the frames. The way back is
     /// noted in the same order, so that it reads the same.
     fn apply(&mut self, step: Step, backwards: bool) -> Step {
-        let Step { changes } = step;
+        let Step { number, changes } = step;
         let (mut back, mut back_frames, mut back_apart) = (Vec::new(), Vec::new(), Vec::new());
         let mut dirty = Rect::default();
         let mut whole = false;
@@ -673,7 +741,11 @@ impl Document {
         } else {
             self.dirty = dirty;
         }
-        Step { changes: back }
+        // The way back is the same step, read the other way, and keeps its number.
+        Step {
+            number,
+            changes: back,
+        }
     }
 
     /// Whether a step is there to take back, counting the one under way.
@@ -1562,6 +1634,7 @@ impl Document {
         let moment = Moment {
             frame: moment.frame,
             ms: animation::checked(moment.ms)?,
+            offset: animation::checked_offset(moment.offset.0, moment.offset.1)?,
         };
         if self.frames.get(moment.frame).is_none() {
             bail!("there is no frame at place {} for a moment to show", moment.frame);
@@ -1611,7 +1684,7 @@ impl Document {
         Ok(())
     }
 
-    /// Lets the moment at `at` of the animation show its frame for `ms`.
+    /// Lets the frame of the moment at `at` of the animation show for `ms`.
     pub fn set_moment_ms(&mut self, animation: usize, at: usize, ms: u32) -> Result<()> {
         let ms = animation::checked(ms)?;
         let moment = self
@@ -1624,12 +1697,40 @@ impl Document {
         Ok(())
     }
 
-    /// What the moment at `at` of the animation shows on its stage, the whole of it: the frame on show, and under
-    /// it the frames around it as `skin` shows them, when there is a skin.
+    /// Carries the frame of the moment at `at` of the animation (`x`, `y`) from where it would stand with no
+    /// offset of its own: right and down, at most [`animation::FARTHEST`] each way. The stage grows to hold it;
+    /// no pixel of any frame changes.
+    pub fn set_moment_offset(
+        &mut self,
+        animation: usize,
+        at: usize,
+        x: i32,
+        y: i32,
+    ) -> Result<()> {
+        let offset = animation::checked_offset(x, y)?;
+        let moment = self
+            .animation_mut(animation)?
+            .moments
+            .get_mut(at)
+            .context("there is no moment at this place")?;
+        moment.offset = offset;
+        self.dirty = Rect::default();
+        Ok(())
+    }
+
+    /// How far the frame of the moment at `at` of the animation is carried from where it would stand with no
+    /// offset; `None` when there is no such moment.
+    pub fn moment_offset(&self, animation: usize, at: usize) -> Option<(i32, i32)> {
+        Some(self.animation(animation).ok()?.moments.get(at)?.offset)
+    }
+
+    /// What the moment at `at` of the animation shows on its stage, the whole of it: the frame on show where its
+    /// offset puts it, and under it the frames around it as `skin` shows them, each where its own puts it, when
+    /// there is a skin.
     pub fn stage(&self, animation: usize, at: usize, skin: Option<Skin>) -> Result<export::Picture> {
         let animation = self.animation(animation)?;
-        let size = animation
-            .stage_size(&self.frames)
+        let stage = animation
+            .stage(&self.frames)
             .context("a moment of the animation names a frame that is not there")?;
         let moment = animation
             .moments
@@ -1637,19 +1738,30 @@ impl Document {
             .context("there is no moment at this place")?;
         // The frames are all there, as the stage was sized.
         let picture = |frame: usize| self.frames[frame].picture();
-        let skins: Vec<(export::Picture, u8)> = skin
+        let skins: Vec<(export::Picture, (i32, i32), u32)> = skin
             .map(|skin| {
                 animation::around(animation.moments.len(), at, skin)
                     .into_iter()
-                    .map(|(at, _)| (picture(animation.moments[at].frame), skin.opacity))
+                    .map(|(around, _)| {
+                        (
+                            picture(animation.moments[around].frame),
+                            stage.at[around],
+                            u32::from(skin.opacity),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
-        let skins: Vec<(&export::Picture, u8)> = skins
+        let skins: Vec<(&export::Picture, (i32, i32), u32)> = skins
             .iter()
-            .map(|(picture, share)| (picture, *share))
+            .map(|(picture, at, share)| (picture, *at, *share))
             .collect();
-        Ok(animation::curtain(size, &picture(moment.frame), &skins))
+        Ok(animation::curtain(
+            stage.size,
+            &picture(moment.frame),
+            stage.at[at],
+            &skins,
+        ))
     }
 
     /// The animation at `index`.
@@ -1773,6 +1885,91 @@ mod tests {
         assert_eq!(document.dirty, Rect::new(0, 0, 50, 26), "all of it is new");
         assert!(!document.can_undo());
         assert!(!document.can_redo());
+        assert!(!document.unsaved(), "as it stands when made");
+    }
+
+    /// A step in the document that moves the first slice one right, or one left when `back`.
+    fn step(document: &mut Document, back: bool) {
+        document.checkpoint();
+        document.move_slice(0, if back { -1 } else { 1 }, 0);
+        document.checkpoint();
+    }
+
+    #[test]
+    fn a_document_is_unsaved_from_the_first_step_until_it_is_saved_or_undone_back() {
+        let mut document = document();
+        step(&mut document, false);
+        assert!(document.unsaved());
+        step(&mut document, true);
+        assert!(document.unsaved());
+        document.undo();
+        assert!(document.unsaved(), "one step is still made");
+        document.undo();
+        assert!(!document.unsaved(), "undone back to how it stood when made");
+        document.redo();
+        assert!(document.unsaved());
+        document.redo();
+        document.saved();
+        assert!(!document.unsaved(), "saved as it stands");
+        // Away from the saved step and back to it, by undoing and bringing it again: saved as before.
+        document.undo();
+        assert!(document.unsaved());
+        document.redo();
+        assert!(!document.unsaved(), "back at the step it was saved at");
+        // A step under way that has changed something counts, and one that has changed nothing does not.
+        document.checkpoint();
+        assert!(!document.unsaved());
+        document.move_slice(1, 0, 1);
+        assert!(document.unsaved(), "a step under way that changed something");
+        document.undo();
+        assert!(!document.unsaved(), "the step under way taken back");
+        // Saved between two steps: only that step's place is the saved one.
+        document.undo();
+        document.undo();
+        step(&mut document, false);
+        document.saved();
+        assert!(!document.unsaved());
+        step(&mut document, false);
+        assert!(document.unsaved());
+        document.undo();
+        assert!(!document.unsaved(), "undone to the step it was saved at, with one to bring back");
+    }
+
+    #[test]
+    fn letting_the_oldest_steps_go_takes_nothing_from_what_is_saved() {
+        // Saved with nothing made: the place it was made in. More steps follow than are kept, so the first
+        // ones go; undone as far back as they go, the document stands past where it was saved, and says so.
+        let mut document = document();
+        document.saved();
+        for n in 0..205 {
+            step(&mut document, n % 2 == 1);
+        }
+        assert_eq!(document.undo.len(), 200, "the oldest five were let go");
+        assert!(document.unsaved());
+        for _ in 0..200 {
+            assert!(document.undo());
+        }
+        assert!(!document.can_undo());
+        assert!(document.unsaved(), "not back to where it was saved, though nothing is left to undo");
+    }
+
+    #[test]
+    fn a_saved_step_let_go_from_under_the_stack_keeps_its_place() {
+        // Saved at the top of a stack that is cut back under it afterwards: the saved step itself is let go,
+        // and still the place it stood in is known. Undone past every kept step, the document stands where it
+        // was saved and says so.
+        let mut document = document();
+        step(&mut document, false);
+        document.saved();
+        assert!(!document.unsaved());
+        for n in 0..200 {
+            step(&mut document, n % 2 == 1);
+        }
+        assert_eq!(document.undo.first().map(|step| step.number), Some(2), "the saved step is gone");
+        for _ in 0..200 {
+            document.undo();
+        }
+        assert!(!document.unsaved(), "undone as far as the kept steps go: where it was saved");
     }
 
     #[test]
@@ -2579,6 +2776,7 @@ mod tests {
             .insert_moment(0, 4, Moment {
                 frame: 2,
                 ms: 50,
+                offset: (0, 0),
             })
             .expect("inserted");
         assert_eq!(frames_of(&document, 0), [3, 0, 0, 1, 2]);
@@ -2630,6 +2828,7 @@ mod tests {
                 .insert_moment(0, 0, Moment {
                     frame: 9,
                     ms: 100,
+                    offset: (0, 0),
                 })
                 .is_err(),
             document.move_moment(0, 0, 9).is_err(),

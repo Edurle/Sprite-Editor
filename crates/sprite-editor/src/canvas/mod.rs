@@ -21,7 +21,7 @@ use gpui::{
     font, point, px, size, white,
 };
 use sprite_core::{
-    Colour, Document, Rect, SheetImage, Skin, Viewport, animation::stands, paint, tiles, viewport,
+    Colour, Document, Rect, SheetImage, Skin, Viewport, paint, tiles, viewport,
 };
 
 pub use check::Verify;
@@ -739,14 +739,16 @@ impl Canvas {
             }
             return true;
         };
-        // A moment of an animation, while the animation is still there to size its stage.
+        // A moment of an animation, while the animation is still there to size its stage and to say where the
+        // frame of the moment stands on it.
         let stage = self.options.stage.and_then(|stage| {
-            let size = doc.animations.get(stage.animation)?.stage_size(&doc.frames)?;
-            Some((stage, size))
+            let placed = doc.animations.get(stage.animation)?.stage(&doc.frames)?;
+            Some((stage, placed.at.get(stage.moment).copied()?, placed.size))
         });
-        if let Some((stage, size)) = stage {
-            // Drawn again whole when the moment or the skin changes, or the stage or the frame changes size; with
-            // a skin on show, whenever the document changed, since any frame under it may have; and when the
+        if let Some((stage, (x, y), size)) = stage {
+            // Drawn again whole when the moment or the skin changes, or the stage or the frame changes size, or
+            // the frame stands elsewhere than it did, as it does when its moment's offset is changed; with a
+            // skin on show, whenever the document changed, since any frame under it may have; and when the
             // frame on show is stale whole, since it may be another frame than stood there, and what lies
             // around it on the stage has to go too.
             let skin = stage.skin;
@@ -764,6 +766,7 @@ impl Canvas {
                     .as_ref()
                     .is_none_or(|image| (image.w, image.h) != size)
                 || (at.w, at.h) != (frame.w, frame.h)
+                || (at.x, at.y) != (x, y)
                 || whole_frame
                 || (skin.is_some() && (noted || !stale.is_empty()));
             if again && let Ok(picture) = doc.stage(stage.animation, stage.moment, skin) {
@@ -793,7 +796,6 @@ impl Canvas {
                         ));
                     }
                 }
-                let (x, y) = stands(size, (frame.w, frame.h));
                 self.shown = Some(index);
                 self.stage = Some(stage);
                 self.frame_at = Rect::new(x, y, frame.w, frame.h);

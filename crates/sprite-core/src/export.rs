@@ -19,6 +19,7 @@ use crate::{
     SheetImage,
     background::Background,
     colour::Matcher,
+    crc::crc32,
     document::Document,
     palette::{self, Lookup, Palette},
     rect::Rect,
@@ -809,18 +810,6 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(data);
     let sum = crc32(&out[from..]);
     out.extend_from_slice(&sum.to_be_bytes());
-}
-
-/// The checksum of a PNG chunk over `bytes`, which are its kind and its data: CRC-32 as the PNG defines it.
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut sum = 0xFFFF_FFFFu32;
-    for &byte in bytes {
-        sum ^= u32::from(byte);
-        for _ in 0..8 {
-            sum = if sum & 1 == 0 { sum >> 1 } else { (sum >> 1) ^ 0xEDB8_8320 };
-        }
-    }
-    !sum
 }
 
 /// What `bytes` hold as an indexed PNG: its size, the colours of its palette and which of them shows nothing. Every
