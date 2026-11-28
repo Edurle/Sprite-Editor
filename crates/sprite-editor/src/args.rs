@@ -120,6 +120,9 @@ pub struct SliceArgs {
     pub trim: bool,
     /// How the files are named.
     pub name: String,
+    /// To write each picture as a PNG of a palette's colours: the sheet's palette, kept to this many. `None`
+    /// writes true colours.
+    pub colours: Option<u16>,
 }
 
 impl Default for SliceArgs {
@@ -131,13 +134,14 @@ impl Default for SliceArgs {
             tolerance: 0,
             trim: false,
             name: DEFAULT_TEMPLATE.to_string(),
+            colours: None,
         }
     }
 }
 
 impl SliceArgs {
     /// How to call the subcommand.
-    pub const USAGE: &str = "Usage: sprite-editor slice SHEET --out DIR [--min-area N] [--tolerance N] [--trim] [--name TEMPLATE]";
+    pub const USAGE: &str = "Usage: sprite-editor slice SHEET --out DIR [--min-area N] [--tolerance N] [--trim] [--name TEMPLATE] [--colours N]";
 
     /// Reads the subcommand's arguments from `words`: those after the word `slice`.
     pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
@@ -165,6 +169,15 @@ impl SliceArgs {
                         .context("--tolerance lies between 0 and 255")?;
                 }
                 "--trim" => args.trim = true,
+                "--colours" => {
+                    let text = value("--colours")?;
+                    args.colours = Some(
+                        u16::try_from(number("--colours", text)?)
+                            .ok()
+                            .filter(|colours| (1..=sprite_core::palette::MOST as u16).contains(colours))
+                            .context("--colours lies between 1 and 255, a PNG's palette less one place")?,
+                    );
+                }
                 "--name" => {
                     args.name = value("--name")?;
                     sprite_core::export::check_template(&args.name)?;
@@ -253,11 +266,12 @@ mod tests {
         assert_eq!(SliceArgs::default().name, DEFAULT_TEMPLATE);
 
         let args = SliceArgs::from(words(
-            "a.png --out frames --min-area 8 --tolerance 3 --trim --name {index:03}",
+            "a.png --out frames --min-area 8 --tolerance 3 --trim --name {index:03} --colours 16",
         ))
         .expect("valid");
         assert_eq!((args.min_area, args.tolerance, args.trim), (8, 3, true));
         assert_eq!(args.name, "{index:03}");
+        assert_eq!(args.colours, Some(16));
     }
 
     #[test]
@@ -272,6 +286,10 @@ mod tests {
             "a.png --out frames --tolerance 300",
             "a.png --out frames --name {nope}",
             "a.png --out frames --nonsense",
+            "a.png --out frames --colours",
+            "a.png --out frames --colours many",
+            "a.png --out frames --colours 0",
+            "a.png --out frames --colours 256",
         ] {
             let error = SliceArgs::from(words(text)).expect_err(text);
             assert!(!error.to_string().is_empty(), "{text}");

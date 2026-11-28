@@ -6,9 +6,10 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use sprite_core::{
     Background, Document, ExportOptions, FrameSize, SheetImage, SliceParams, export,
+    palette::Source,
 };
 
 use crate::args::SliceArgs;
@@ -24,6 +25,8 @@ pub struct Sliced {
     pub frames: usize,
     /// How many regions were under the minimum area and left out.
     pub ignored: usize,
+    /// How many colours the pictures were written by, when they were written by a palette's.
+    pub colours: Option<usize>,
 }
 
 /// The sheet's file name as a path ends in it, and the same without its extension.
@@ -56,7 +59,19 @@ pub fn run(args: &SliceArgs) -> Result<Sliced> {
         min_area: args.min_area,
         ..SliceParams::default()
     };
-    let document = Document::sliced(Arc::new(sheet), background, params)?;
+    let mut document = Document::sliced(Arc::new(sheet), background, params)?;
+
+    // Written by a palette's colours when so many are asked for: the sheet's own palette, kept to that many.
+    let colours = match args.colours {
+        Some(limit) => {
+            let kept = document.extract_palette(Source::Sheet, usize::from(limit));
+            if !document.set_indexed(true) {
+                bail!("the sheet shows no colour to keep to a palette");
+            }
+            Some(kept)
+        }
+        None => None,
+    };
 
     let (file, stem) = sheet_names(&args.sheet);
     let options = ExportOptions {
@@ -81,6 +96,7 @@ pub fn run(args: &SliceArgs) -> Result<Sliced> {
         index: report.index,
         frames: report.frames.iter().flatten().count(),
         ignored: document.ignored.len(),
+        colours,
     })
 }
 
@@ -91,6 +107,13 @@ pub fn report(sliced: &Sliced, started: Instant) {
         sliced.frames,
         sliced.out.display()
     );
+    if let Some(colours) = sliced.colours {
+        // One colour or more: the word goes with the number.
+        line.push_str(&match colours {
+            1 => ", in 1 colour".to_string(),
+            n => format!(", in {n} colours"),
+        });
+    }
     if sliced.ignored > 0 {
         line.push_str(&format!(", {} regions too small left out", sliced.ignored));
     }

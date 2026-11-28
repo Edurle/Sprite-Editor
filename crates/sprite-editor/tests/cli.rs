@@ -10,8 +10,11 @@ use std::{
 };
 
 use sprite_core::{
-    Background, Document, ExportOptions, FrameSize, SheetImage, SliceParams, colour::Colour,
-    export, rect::Rect,
+    Background, Document, ExportOptions, FrameSize, SheetImage, SliceParams,
+    colour::Colour,
+    export,
+    palette::Source,
+    rect::Rect,
 };
 
 /// The program under test, as cargo built it.
@@ -139,12 +142,16 @@ fn cut(sheet: &Path, extra: &[&str]) -> (PathBuf, String) {
     (out, said(&output))
 }
 
-/// What the same cut writes through the core alone.
-fn core_bytes(options: ExportOptions) -> Vec<(String, Vec<u8>)> {
+/// What the same cut writes through the core alone, with the sheet's palette kept to `colours` when that is asked.
+fn core_bytes(options: ExportOptions, colours: Option<usize>) -> Vec<(String, Vec<u8>)> {
     let image = sheet();
     let background = Background::detect(&image).expect("a background");
-    let document =
+    let mut document =
         Document::sliced(Arc::new(image), background, SliceParams::default()).expect("a document");
+    if let Some(colours) = colours {
+        document.extract_palette(Source::Sheet, colours);
+        assert!(document.set_indexed(true));
+    }
     let dir = folder("core");
     export::run(
         &document,
@@ -159,6 +166,13 @@ fn core_bytes(options: ExportOptions) -> Vec<(String, Vec<u8>)> {
     let written = bytes(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     written
+}
+
+/// How many colours an indexed PNG's palette holds, by the core's reading of the file; `None` when it is not one.
+fn palette_of(path: &Path) -> Option<usize> {
+    let png = export::read_indexed(&std::fs::read(path).expect("a PNG's bytes")).expect("a PNG")?;
+    // The colour for the pixels that show nothing is none of the palette's.
+    Some(png.entries.len() - usize::from(png.clear.is_some()))
 }
 
 #[test]
@@ -189,14 +203,15 @@ fn slice_writes_a_png_a_frame_and_an_index_with_no_window() {
 #[test]
 fn the_command_line_and_the_core_write_the_same_bytes() {
     let sheet = sheet_file();
-    let cases: [(&[&str], ExportOptions); 3] = [
-        (&[], ExportOptions::default()),
+    let cases: [(&[&str], ExportOptions, Option<usize>); 5] = [
+        (&[], ExportOptions::default(), None),
         (
             &["--trim"],
             ExportOptions {
                 size: FrameSize::Trim,
                 ..ExportOptions::default()
             },
+            None,
         ),
         (
             &["--name", "{stem}_{index:03}"],
@@ -204,13 +219,75 @@ fn the_command_line_and_the_core_write_the_same_bytes() {
                 template: "{stem}_{index:03}".to_string(),
                 ..ExportOptions::default()
             },
+            None,
+        ),
+        (&["--colours", "2"], ExportOptions::default(), Some(2)),
+        (
+            &["--colours", "2", "--trim"],
+            ExportOptions {
+                size: FrameSize::Trim,
+                ..ExportOptions::default()
+            },
+            Some(2),
         ),
     ];
-    for (extra, options) in cases {
+    for (extra, options, colours) in cases {
         let (out, _) = cut(&sheet, extra);
-        assert_eq!(bytes(&out), core_bytes(options), "{extra:?}");
+        assert_eq!(bytes(&out), core_bytes(options, colours), "{extra:?}");
         let _ = std::fs::remove_dir_all(&out);
     }
+    let _ = std::fs::remove_dir_all(sheet.parent().unwrap());
+}
+
+/// Each picture written under `out` is an indexed PNG whose palette holds `colours` colours at most, and no
+/// picture shows a colour outside its palette once read back.
+fn held_to_a_palette(out: &Path, colours: usize) -> usize {
+    let mut pictures = 0;
+    for name in files(out) {
+        if !name.ends_with(".png") {
+            continue;
+        }
+        pictures += 1;
+        let path = out.join(&name);
+        let kept = palette_of(&path).expect("an indexed PNG");
+        assert!(kept <= colours, "{name}: {kept} colours");
+        // Read back, the picture shows as many colours as the palette has, and those that show nothing are
+        // transparent.
+        let shown = SheetImage::load(&path).expect("a PNG");
+        let mut distinct: Vec<[u8; 3]> = Vec::new();
+        for pixel in shown.bgra.chunks_exact(4) {
+            if pixel[3] != 0 {
+                assert_eq!(pixel[3], 255, "{name}: what shows, shows whole");
+                let colour = [pixel[2], pixel[1], pixel[0]];
+                if !distinct.contains(&colour) {
+                    distinct.push(colour);
+                }
+            }
+        }
+        assert!(distinct.len() <= colours, "{name}: {} colours read back", distinct.len());
+    }
+    pictures
+}
+
+#[test]
+fn the_colours_asked_for_are_what_the_pictures_are_written_by() {
+    let sheet = sheet_file();
+    // The test sheet shows the ink alone, so one colour is kept of the two asked for.
+    let (out, said) = cut(&sheet, &["--colours", "2"]);
+    assert_eq!(held_to_a_palette(&out, 2), 3);
+    assert!(said.contains("3 frames written to"), "{said}");
+    assert!(said.contains(", in 1 colour;"), "{said}");
+    let _ = std::fs::remove_dir_all(&out);
+
+    // Asked for none, the pictures are in true colours.
+    let (out, _) = cut(&sheet, &[]);
+    for name in files(&out).into_iter().filter(|name| name.ends_with(".png")) {
+        assert!(
+            palette_of(&out.join(&name)).is_none(),
+            "{name}: not indexed"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&out);
     let _ = std::fs::remove_dir_all(sheet.parent().unwrap());
 }
 
@@ -293,7 +370,13 @@ fn on_the_sample_sheets_the_command_line_writes_what_the_core_writes() {
     };
     let blue = fixture("Blue Mary").expect("the fixtures come together");
     for (sheet, default) in [(brodan, 33usize), (blue, 815)] {
-        for extra in [&[][..], &["--min-area", "32"][..], &["--trim"][..]] {
+        for extra in [
+            &[][..],
+            &["--min-area", "32"][..],
+            &["--trim"][..],
+            &["--colours", "16"][..],
+            &["--colours", "16", "--trim"][..],
+        ] {
             let out = folder("frames");
             let mut words = vec!["slice", sheet.to_str().unwrap(), "--out", out.to_str().unwrap()];
             words.extend(extra.iter().copied());
@@ -308,12 +391,23 @@ fn on_the_sample_sheets_the_command_line_writes_what_the_core_writes() {
                     sheet.display()
                 );
             }
+            // Held to sixteen colours where they were asked for: every picture is an indexed PNG whose palette
+            // holds no more, read back by the core. Cut to what each holds, a slice that holds nothing is no
+            // picture.
+            if extra.contains(&"--colours") {
+                let pictures = held_to_a_palette(&out, 16);
+                if extra.contains(&"--trim") {
+                    assert!(pictures > 0 && pictures <= default, "{}", sheet.display());
+                } else {
+                    assert_eq!(pictures, default, "{}", sheet.display());
+                }
+            }
 
             // The same cut through the core alone.
             let image = SheetImage::load(&sheet).expect("the fixture reads");
             let background = Background::detect(&image).expect("a background");
             let min_area = if extra.contains(&"--min-area") { 32 } else { 64 };
-            let document = Document::sliced(
+            let mut document = Document::sliced(
                 Arc::new(image),
                 Background {
                     tolerance: 0,
@@ -325,6 +419,10 @@ fn on_the_sample_sheets_the_command_line_writes_what_the_core_writes() {
                 },
             )
             .expect("a document");
+            if extra.contains(&"--colours") {
+                document.extract_palette(Source::Sheet, 16);
+                assert!(document.set_indexed(true));
+            }
             let core = folder("core");
             let options = ExportOptions {
                 size: if extra.contains(&"--trim") {

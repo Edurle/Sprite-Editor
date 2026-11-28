@@ -11,6 +11,7 @@ use anyhow::{Context as _, Result, bail};
 use opencv::{
     core::{Mat, Vec4b, Vector},
     imgcodecs,
+    prelude::VectorToVec,
 };
 use serde::Serialize;
 
@@ -19,6 +20,7 @@ use crate::{
     background::Background,
     colour::Matcher,
     document::Document,
+    palette::{Lookup, Palette},
     rect::Rect,
     slicer::{self, Slice},
 };
@@ -466,6 +468,8 @@ pub struct Plan {
     source: Arc<SheetImage>,
     background: Background,
     slices: Vec<Slice>,
+    /// The palette the pictures are written by, while the document is indexed.
+    palette: Option<Palette>,
 }
 
 impl Plan {
@@ -475,6 +479,7 @@ impl Plan {
             source: doc.source.clone(),
             background: doc.background,
             slices: doc.slices.clone(),
+            palette: doc.palette.clone().filter(|_| doc.indexed),
         }
     }
 }
@@ -482,6 +487,7 @@ impl Plan {
 /// Writes every slice of `plan` under `dir` as a PNG, and beside them a file saying where in the sheet each lies.
 ///
 /// The same plan, options and sheet give the same bytes every time, so the command line and the window agree.
+/// While the document is indexed, each PNG is written by the palette's colours; see [`indexed_png`].
 pub fn write(
     plan: &Plan,
     dir: &Path,
@@ -525,7 +531,7 @@ pub fn write(
             }
         }
         let path = dir.join(format!("{name}.png"));
-        write_png(&path, &shown)?;
+        write_picture(&path, &shown, plan.palette.as_ref())?;
         frames.push(Some(path));
         entries.push(entry);
     }
@@ -562,6 +568,8 @@ pub fn run(
 #[derive(Clone, Debug)]
 pub struct FramePlan {
     frames: Vec<(String, Picture)>,
+    /// The palette the pictures are written by, while the document is indexed.
+    palette: Option<Palette>,
 }
 
 impl FramePlan {
@@ -573,6 +581,7 @@ impl FramePlan {
                 .map(|plan| plan.frames)
                 .flatten()
                 .collect(),
+            palette: doc.palette.clone().filter(|_| doc.indexed),
         }
     }
 
@@ -581,7 +590,13 @@ impl FramePlan {
         let frame = doc.frames.get(index)?;
         Some(Self {
             frames: vec![(frame.name.clone(), frame.picture())],
+            palette: doc.palette.clone().filter(|_| doc.indexed),
         })
+    }
+
+    /// Whether the pictures are written by a palette's colours, and that palette.
+    pub fn palette(&self) -> Option<&Palette> {
+        self.palette.as_ref()
     }
 
     /// How many frames it holds.
@@ -602,7 +617,8 @@ pub struct FramesReport {
 /// Writes every frame of `plan` under `dir` as a PNG, by its name: whole, or cut down to what it shows when `size`
 /// says so.
 ///
-/// Two frames with one name are refused, and then nothing is written.
+/// Two frames with one name are refused, and then nothing is written. While the document is indexed, each PNG is
+/// written by the palette's colours; see [`indexed_png`].
 pub fn write_frames(plan: &FramePlan, dir: &Path, size: FrameSize) -> Result<FramesReport> {
     let mut seen = HashSet::new();
     for (name, _) in &plan.frames {
@@ -633,13 +649,222 @@ pub fn write_frames(plan: &FramePlan, dir: &Path, size: FrameSize) -> Result<Fra
             picture
         };
         let path = dir.join(format!("{name}.png"));
-        write_png(&path, picture)?;
+        write_picture(&path, picture, plan.palette.as_ref())?;
         frames.push(Some(path));
     }
     Ok(FramesReport {
         dir: dir.to_path_buf(),
         frames,
     })
+}
+
+/// Writes `picture` to `path` as a PNG: of `palette`'s colours when there is one, of its own otherwise.
+fn write_picture(path: &Path, picture: &Picture, palette: Option<&Palette>) -> Result<()> {
+    match palette {
+        Some(palette) => write_indexed_png(path, picture, palette),
+        None => write_png(path, picture),
+    }
+}
+
+/// Writes `picture` to `path` as a PNG of `palette`'s colours; see [`indexed_png`].
+pub fn write_indexed_png(path: &Path, picture: &Picture, palette: &Palette) -> Result<()> {
+    let png = indexed_png(picture, palette)?;
+    fs::write(path, png).with_context(|| format!("could not write {}", path.display()))
+}
+
+/// What an indexed PNG holds, read from its bytes by [`read_indexed`]. The palette holds one colour more than the
+/// document's when some pixel shows nothing: black, at the place of those pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Indexed {
+    pub size: (i32, i32),
+    /// The colours of its palette, red, green and blue.
+    pub entries: Vec<[u8; 3]>,
+    /// The place of the colour that shows nothing, when there is one.
+    pub clear: Option<u8>,
+}
+
+/// `picture` as an indexed PNG of `palette`'s colours: each pixel that shows takes the colour of the palette
+/// nearest to its own, at that colour's place in the palette, and a pixel that shows nothing takes the place after
+/// the last colour, which is black and transparent. So the PNG shows no colour the palette does not.
+///
+/// OpenCV writes the places as a picture of one channel, which comes out a PNG of eight-bit greys, and the palette
+/// and the transparency are spliced in behind the header as its PLTE and tRNS chunks: the places are the bytes
+/// they were. The same picture and palette give the same bytes every time.
+pub fn indexed_png(picture: &Picture, palette: &Palette) -> Result<Vec<u8>> {
+    // The place after the last colour is for the pixels that show nothing, and has to be a byte.
+    let nothing = picture.bgra.chunks_exact(4).any(|pixel| pixel[3] == 0);
+    if palette.len() + usize::from(nothing) > PLACES {
+        bail!(
+            "a PNG's palette has {PLACES} places, and the picture needs {}{}",
+            palette.len(),
+            if nothing {
+                ", and one more for the pixels that show nothing"
+            } else {
+                ""
+            }
+        );
+    }
+    // The place after the last colour is for the pixels that show nothing, and has to be a byte; it is one only
+    // where there are such pixels.
+    let clear = if nothing {
+        Some(u8::try_from(palette.len()).context("a place in the palette is a byte")?)
+    } else {
+        None
+    };
+    let mut lookup = Lookup::of(palette);
+    let places: Vec<u8> = picture
+        .bgra
+        .chunks_exact(4)
+        .map(|pixel| {
+            if let Some(clear) = clear.filter(|_| pixel[3] == 0) {
+                return Ok(clear);
+            }
+            u8::try_from(lookup.place([pixel[0], pixel[1], pixel[2], pixel[3]]))
+                .context("a place in the palette is a byte")
+        })
+        .collect::<Result<_>>()?;
+    let view = Mat::new_rows_cols_with_bytes::<u8>(picture.h, picture.w, &places)
+        .context("the picture's pixels do not match its size")?;
+    let mut buf = Vector::new();
+    let written = imgcodecs::imencode(".png", &view, &mut buf, &Vector::new())
+        .context("could not encode the places as a PNG")?;
+    if !written {
+        bail!("could not encode the places as a PNG");
+    }
+    splice(&buf.to_vec(), palette, clear)
+}
+
+/// The places a PNG's palette has.
+const PLACES: usize = 256;
+
+/// The eight bytes every PNG starts with.
+const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// The first 33 bytes of a PNG, `bytes`' signature and its header chunk of thirteen bytes, when they are that.
+fn header(bytes: &[u8]) -> Option<&[u8]> {
+    bytes
+        .get(..33)
+        .filter(|bytes| bytes[..8] == SIGNATURE && bytes[8..16] == [0, 0, 0, 13, b'I', b'H', b'D', b'R'])
+}
+
+/// `grey`, a PNG of eight-bit greys, made a PNG of `palette`'s colours: its header is told so, and the palette and
+/// the transparency follow the header as its PLTE and tRNS chunks. `clear` is the place of the pixels that show
+/// nothing, when there are any: it is given a black colour of its own in the palette, and made transparent.
+fn splice(grey: &[u8], palette: &Palette, clear: Option<u8>) -> Result<Vec<u8>> {
+    let header = header(grey).context("OpenCV did not write a PNG with a header first")?;
+    // The places are the bytes they are only when each is eight bits of grey.
+    if header[24..26] != [8, 0] {
+        bail!(
+            "OpenCV wrote a PNG of colour type {}, not greys of eight bits, which take a palette",
+            header[25]
+        );
+    }
+    let mut out = Vec::with_capacity(grey.len() + 24 + 4 * PLACES);
+    // The header up to its colour type, the type of an indexed PNG in its place, and the three bytes after them.
+    // The checksum is of the chunk's kind and data, and the colour type is in them.
+    out.extend_from_slice(&header[..25]);
+    out.push(3);
+    out.extend_from_slice(&header[26..29]);
+    let sum = crc32(&out[12..29]);
+    out.extend_from_slice(&sum.to_be_bytes());
+    // Every place a pixel takes is a colour of the palette; the one for the pixels that show nothing is black.
+    let mut colours: Vec<u8> = palette
+        .colours
+        .iter()
+        .flat_map(|colour| [colour.0[2], colour.0[1], colour.0[0]])
+        .collect();
+    if clear.is_some() {
+        colours.extend_from_slice(&[0, 0, 0]);
+    }
+    chunk(&mut out, b"PLTE", &colours);
+    if let Some(clear) = clear {
+        // Every colour of the palette shows whole, and the place after them shows nothing.
+        let transparency: Vec<u8> = (0..=clear).map(|place| u8::from(place != clear) * 255).collect();
+        chunk(&mut out, b"tRNS", &transparency);
+    }
+    out.extend_from_slice(&grey[33..]);
+    Ok(out)
+}
+
+/// Puts a chunk of `kind` holding `data` after what `out` holds so far: its length, its kind, its data and its checksum.
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let from = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let sum = crc32(&out[from..]);
+    out.extend_from_slice(&sum.to_be_bytes());
+}
+
+/// The checksum of a PNG chunk over `bytes`, which are its kind and its data: CRC-32 as the PNG defines it.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut sum = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        sum ^= u32::from(byte);
+        for _ in 0..8 {
+            sum = if sum & 1 == 0 { sum >> 1 } else { (sum >> 1) ^ 0xEDB8_8320 };
+        }
+    }
+    !sum
+}
+
+/// What `bytes` hold as an indexed PNG: its size, the colours of its palette and which of them shows nothing. Every
+/// chunk's checksum is held against what it says. `Ok(None)` when the PNG is of another kind than indexed.
+pub fn read_indexed(bytes: &[u8]) -> Result<Option<Indexed>> {
+    let header = header(bytes).context("not a PNG with a header first")?;
+    let word = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let Some((width, height)) = word(16).zip(word(20)) else {
+        bail!("the header holds no size");
+    };
+    let size = (width as i32, height as i32);
+    if header[24..26] != [8, 3] {
+        return Ok(None);
+    }
+    // From chunk to chunk: four bytes of length, four of kind, the data, and four of checksum.
+    let mut entries = Vec::new();
+    let mut transparency: Vec<u8> = Vec::new();
+    let mut at = 33;
+    while at < bytes.len() {
+        let len = word(at).context("a chunk's length runs past the end of the PNG")? as usize;
+        let whole = at
+            .checked_add(12)
+            .and_then(|end| end.checked_add(len))
+            .and_then(|end| bytes.get(at..end))
+            .context("a chunk runs past the end of the PNG")?;
+        let kind = &whole[4..8];
+        let data = &whole[8..8 + len];
+        let said = u32::from_be_bytes(whole[8 + len..].try_into().expect("four bytes"));
+        if said != crc32(&whole[4..8 + len]) {
+            bail!(
+                "the checksum of the {} chunk is wrong",
+                String::from_utf8_lossy(kind).trim()
+            );
+        }
+        match kind {
+            b"PLTE" => {
+                if len % 3 != 0 {
+                    bail!("a palette of {len} bytes is not so many colours of three");
+                }
+                entries = data
+                    .chunks_exact(3)
+                    .map(|colour| [colour[0], colour[1], colour[2]])
+                    .collect();
+            }
+            b"tRNS" => transparency = data.to_vec(),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 12 + len;
+    }
+    let clear = transparency
+        .iter()
+        .position(|&alpha| alpha == 0)
+        .map(|place| u8::try_from(place).expect("a place in a palette is a byte"));
+    Ok(Some(Indexed {
+        size,
+        entries,
+        clear,
+    }))
 }
 
 /// Writes `picture` to `path` as a PNG.
@@ -1147,5 +1372,247 @@ mod tests {
         let path = scratch();
         assert!(super::write_png(&path, &empty).is_err());
         assert!(!path.exists());
+    }
+
+    // Indexed PNGs.
+
+    use super::{Indexed, Picture, indexed_png, read_indexed};
+    use crate::{
+        colour::Colour,
+        palette::{Palette, Source},
+    };
+
+    /// A `w x h` picture whose pixel (`x`, `y`) is what `pixel` says.
+    fn picture_of(w: i32, h: i32, pixel: impl Fn(i32, i32) -> [u8; 4]) -> Picture {
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                bgra.extend_from_slice(&pixel(x, y));
+            }
+        }
+        Picture {
+            w,
+            h,
+            bgra,
+            content: Rect::new(0, 0, w, h),
+        }
+    }
+
+    /// A pixel as it is stored, from red, green, blue and alpha.
+    const fn pixel(red: u8, green: u8, blue: u8, alpha: u8) -> [u8; 4] {
+        [blue, green, red, alpha]
+    }
+
+    /// The ink, the paper and the red: three colours, the lesser first.
+    fn three() -> Palette {
+        Palette::of([INK.0, PAPER.0, RED.0].into_iter(), 255)
+    }
+
+    /// The three colours as an indexed PNG lists them, with black for the pixels that show nothing when they are.
+    const THREE: [[u8; 3]; 3] = [[0x20, 0x40, 0x80], [0x66, 0xFF, 0x66], [0xFF, 0x00, 0x00]];
+
+    /// A colour to draw with that the sheet does not hold.
+    const RED: Colour = Colour::rgb(0xFF, 0x00, 0x00);
+
+    #[test]
+    fn an_indexed_png_shows_no_colour_the_palette_does_not() {
+        // The ink, a colour near it, the red, and a pixel that shows nothing with a colour stored under it.
+        let picture = picture_of(4, 2, |x, y| match (x, y) {
+            (0, 0) => INK.0,
+            (1, 0) => pixel(0x81, 0x40, 0x20, 255),
+            (2, 0) | (1, 1) => RED.0,
+            (3, 0) => pixel(90, 80, 70, 0),
+            (0, 1) => PAPER.0,
+            (2, 1) => pixel(0xFF, 0x00, 0xFF, 0),
+            _ => pixel(0, 0, 0xFE, 255),
+        });
+        // The palette as every PNG lists it: the three colours, and black after them for what shows nothing.
+        let mut listed = THREE.to_vec();
+        listed.push([0, 0, 0]);
+        let png = indexed_png(&picture, &three()).expect("a PNG");
+        assert_eq!(
+            read_indexed(&png).expect("read"),
+            Some(Indexed {
+                size: (4, 2),
+                entries: listed,
+                clear: Some(3),
+            })
+        );
+        assert_eq!(
+            indexed_png(&picture, &three()).expect("a PNG"),
+            png,
+            "the same bytes every time"
+        );
+
+        // Read back as a picture: each pixel that shows in its palette colour, and nothing where nothing shows.
+        let path = scratch();
+        super::write_indexed_png(&path, &picture, &three()).expect("written");
+        let back = SheetImage::load(&path).expect("a PNG");
+        let _ = std::fs::remove_file(&path);
+        let expected: Vec<u8> = [
+            [INK.0, INK.0, RED.0, [0, 0, 0, 0]], //
+            [PAPER.0, RED.0, [0, 0, 0, 0], INK.0],
+        ]
+        .concat()
+        .concat();
+        assert_eq!(
+            back.bgra, expected,
+            "the blue goes to the ink, the nearest of the three"
+        );
+        assert!(
+            super::write_indexed_png(&PathBuf::from("/no/such/folder/x.png"), &picture, &three())
+                .is_err()
+        );
+
+        // With nothing that shows nothing, there is no such place and no transparency said.
+        let shown = picture_of(3, 1, |x, _| [INK.0, RED.0, PAPER.0][x as usize]);
+        let png = indexed_png(&shown, &three()).expect("a PNG");
+        assert_eq!(
+            read_indexed(&png).expect("read"),
+            Some(Indexed {
+                size: (3, 1),
+                entries: THREE.to_vec(),
+                clear: None,
+            })
+        );
+        assert!(!png.windows(4).any(|at| at == b"tRNS"));
+    }
+
+    #[test]
+    fn a_png_of_another_kind_is_not_indexed_and_a_broken_one_is_refused() {
+        let picture = picture_of(3, 2, |x, y| pixel(x as u8 * 7, y as u8 * 5, 40, 255));
+        let path = scratch().with_extension("png");
+        super::write_png(&path, &picture).expect("written");
+        let plain = fs::read(&path).expect("bytes");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_indexed(&plain).expect("read"), None, "true colours");
+        assert!(read_indexed(b"not a PNG at all").is_err());
+        assert!(read_indexed(&plain[..20]).is_err(), "cut short");
+
+        // A byte of the palette changed, and the checksum no longer says so.
+        let mut broken = indexed_png(&picture, &three()).expect("a PNG");
+        let at = broken.windows(4).position(|at| at == b"PLTE").expect("a palette") + 8;
+        broken[at] ^= 0x01;
+        let error = read_indexed(&broken).expect_err("a changed palette");
+        assert!(error.to_string().contains("checksum"), "{error}");
+        // A chunk's length reaching past the end.
+        let mut short = indexed_png(&picture, &three()).expect("a PNG");
+        short.truncate(short.len() - 9);
+        assert!(read_indexed(&short).is_err());
+    }
+
+    #[test]
+    fn a_palette_with_no_place_for_what_shows_nothing_is_refused() {
+        let full = Palette {
+            colours: (0..=255u8).map(|red| Colour::rgb(red, 0, 0)).collect(),
+            found: 256,
+        };
+        let clear = picture_of(1, 1, |_, _| [0, 0, 0, 0]);
+        assert!(indexed_png(&clear, &full).is_err(), "256 colours and one more for what shows nothing");
+        let shown = picture_of(1, 1, |_, _| RED.0);
+        let png = indexed_png(&shown, &full).expect("no such pixel, so every place is a colour's");
+        assert_eq!(read_indexed(&png).expect("read").expect("indexed").entries.len(), 256);
+        let mut past = full.clone();
+        past.colours.push(Colour::rgb(0, 1, 0));
+        assert!(
+            indexed_png(&shown, &past).is_err(),
+            "more colours than a PNG's palette holds places"
+        );
+        assert_eq!(three().len(), 3);
+    }
+
+    #[test]
+    fn the_plans_carry_the_palette_while_the_document_is_indexed() {
+        let mut doc = document();
+        doc.checkpoint();
+        doc.add_frame(doc.frame_from_slice(0, "hero_0001".into()).expect("a frame"));
+        assert!(super::Plan::of(&doc).palette.is_none());
+        assert!(FramePlan::one(&doc, 0).expect("a frame").palette().is_none());
+        doc.extract_palette(Source::Sheet, 255);
+        assert_eq!(doc.palette.as_ref().map(|palette| palette.colours.clone()), Some(vec![INK]));
+        assert!(
+            super::Plan::of(&doc).palette.is_none(),
+            "a palette is nothing to the writing while the document is not indexed"
+        );
+        assert!(doc.set_indexed(true));
+        assert_eq!(super::Plan::of(&doc).palette, doc.palette);
+        assert_eq!(FramePlan::of(&doc).palette(), doc.palette.as_ref());
+        assert_eq!(FramePlan::one(&doc, 0).expect("a frame").palette(), doc.palette.as_ref());
+        assert!(doc.set_indexed(false));
+        assert!(FramePlan::of(&doc).palette().is_none());
+    }
+
+    #[test]
+    fn writing_out_in_the_indexed_mode_writes_indexed_pngs_by_the_palette() {
+        let mut doc = document();
+        doc.checkpoint();
+        doc.add_frame(doc.frame_from_slice(0, "hero_0001".into()).expect("a frame"));
+        doc.checkpoint();
+        doc.add_frame(doc.frame_from_slice(1, "hero_0002".into()).expect("a frame"));
+        // Two colours to write by, though the sheet shows the ink alone.
+        doc.set_palette(Palette::of([INK.0, RED.0].into_iter(), 255));
+        assert!(doc.set_indexed(true));
+        // The palette as every PNG lists it: the ink, the red, and black for the pixels that show nothing.
+        let listed = [[0x20, 0x40, 0x80], [0xFF, 0x00, 0x00], [0, 0, 0]];
+
+        // The slices: each read back showing what it shows, each pixel that shows in the ink.
+        let out = scratch();
+        let report = run(&doc, &out, &ExportOptions::default(), HERO).expect("written");
+        assert_eq!(report.frames.len(), 3);
+        for (index, path) in report.frames.iter().enumerate() {
+            let path = path.as_ref().expect("a picture");
+            let png = read_indexed(&fs::read(path).expect("bytes"))
+                .expect("read")
+                .expect("indexed");
+            assert_eq!(
+                (png.size, png.entries.as_slice(), png.clear),
+                ((10, 8), listed.as_slice(), Some(2)),
+                "slice {index}"
+            );
+            let shown = super::picture(&doc.source, &doc.background, doc.slices[index].rect, doc.key_box(index));
+            let expected: Vec<u8> = shown
+                .bgra
+                .chunks_exact(4)
+                .flat_map(|pixel| if pixel[3] == 0 { [0, 0, 0, 0] } else { INK.0 })
+                .collect();
+            assert_eq!(SheetImage::load(path).expect("a PNG").bgra, expected, "slice {index}");
+        }
+        let _ = fs::remove_dir_all(&out);
+
+        // The frames too, whole and cut to what shows. Cut to the blob of ink, nothing shows nothing, and the
+        // place for such pixels is not there.
+        let plan = FramePlan::of(&doc);
+        for size in [FrameSize::Keep, FrameSize::Trim] {
+            let frames = scratch();
+            let report = write_frames(&plan, &frames, size).expect("written");
+            assert_eq!(report.frames.len(), 2);
+            for path in report.frames.iter().flatten() {
+                let png = read_indexed(&fs::read(path).expect("bytes"))
+                    .expect("read")
+                    .expect("indexed");
+                let expected = match size {
+                    FrameSize::Keep => ((10, 8), listed.as_slice(), Some(2)),
+                    FrameSize::Trim => ((4, 4), &listed[..2], None),
+                };
+                assert_eq!(
+                    (png.size, png.entries.as_slice(), png.clear),
+                    expected,
+                    "{size:?}"
+                );
+            }
+            let _ = fs::remove_dir_all(&frames);
+        }
+
+        // Not indexed, the same document writes its pictures in true colours again.
+        assert!(doc.set_indexed(false));
+        let plain = scratch();
+        let report = run(&doc, &plain, &ExportOptions::default(), HERO).expect("written");
+        for path in report.frames.iter().flatten() {
+            assert_eq!(
+                read_indexed(&fs::read(path).expect("bytes")).expect("read"),
+                None
+            );
+        }
+        let _ = fs::remove_dir_all(&plain);
     }
 }

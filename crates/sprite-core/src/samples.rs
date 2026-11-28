@@ -5,6 +5,7 @@
 //! passes without looking.
 
 use std::{
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -17,6 +18,7 @@ use super::{
     document::Document,
     export::{self, ExportOptions, FrameSize, SheetName},
     frame::Frame,
+    palette::{self, Source},
     reel,
     slicer::{self, SliceParams, SliceRun},
 };
@@ -320,4 +322,120 @@ fn the_sample_walk_writes_as_a_gif_and_a_strip() {
     let strip = SheetImage::load(&strip.png).expect("a PNG");
     assert_eq!((strip.w, strip.h), (80 * 13, 112));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How far apart two colours are, each channel from its own, squared.
+fn apart(a: [u8; 3], b: [u8; 3]) -> u32 {
+    (0..3)
+        .map(|channel| (i32::from(a[channel]) - i32::from(b[channel])).pow(2) as u32)
+        .sum()
+}
+
+/// The palettes of the real sheets hold every colour their slices show and no other; kept to fewer colours they
+/// hold that many colours of the sheet, and every other colour has one of them near. Written in the indexed mode,
+/// every picture is an indexed PNG that holds no colour the palette does not.
+#[test]
+fn the_sample_palettes_hold_what_the_slices_show_and_write_indexed() {
+    let Some(brodan) = sheet("Brodan") else {
+        return;
+    };
+    let blue = sheet("Blue Mary").expect("the fixtures come together");
+    for (name, image, count) in [("Brodan", brodan, 33), ("Blue Mary", blue, 815)] {
+        let background = Background::detect(&image).expect("a background");
+        let mut document =
+            Document::sliced(Arc::new(image), background, SliceParams::default()).expect("a document");
+        assert_eq!(document.slices.len(), count);
+
+        // What export shows of every slice, counted by hand: each colour, and how many pixels show it.
+        let mut times: HashMap<[u8; 3], usize> = HashMap::new();
+        for index in 0..count {
+            let shown = export::picture(&document.source, &document.background, document.slices[index].rect, document.key_box(index));
+            for pixel in shown.bgra.chunks_exact(4).filter(|pixel| pixel[3] != 0) {
+                *times.entry([pixel[2], pixel[1], pixel[0]]).or_insert(0) += 1;
+            }
+        }
+        let key = document.background.key.expect("the samples have a key colour");
+        assert!(
+            !times.contains_key(&[key.0[2], key.0[1], key.0[0]]),
+            "{name}: the key colour is shown by no slice"
+        );
+
+        // The whole of it: every colour, each found by the palette.
+        let started = Instant::now();
+        let whole = document.palette_of(Source::Sheet, palette::MOST);
+        let taken = started.elapsed();
+        assert_eq!(whole.found, times.len(), "{name}");
+        assert_eq!(
+            whole.colours.iter().map(|colour| [colour.0[2], colour.0[1], colour.0[0]]).collect::<HashSet<_>>(),
+            times.keys().copied().collect::<HashSet<_>>(),
+            "{name}: every colour the slices show, and no other"
+        );
+        // The most shown first.
+        let most = |a: &crate::Colour, b: &crate::Colour| times[&[a.0[2], a.0[1], a.0[0]]] >= times[&[b.0[2], b.0[1], b.0[0]]];
+        assert!(whole.colours.windows(2).all(|pair| most(&pair[0], &pair[1])), "{name}: the most shown first");
+        println!(
+            "sample: {name}, {} colours among what its slices show, {taken:?} to find them",
+            whole.len()
+        );
+
+        // Kept to fewer: that many colours of the sheet, and how far the rest lie from the nearest of them.
+        for limit in [4usize, 8, 16, 32] {
+            if times.len() <= limit {
+                continue;
+            }
+            let kept = document.palette_of(Source::Sheet, limit);
+            assert_eq!(kept.len(), limit, "{name}");
+            let colours: Vec<[u8; 3]> = kept.colours.iter().map(|colour| [colour.0[2], colour.0[1], colour.0[0]]).collect();
+            assert!(colours.iter().all(|colour| times.contains_key(colour)), "{name}: colours of the sheet");
+            let (mut squared, mut worst) = (0u64, 0u32);
+            for (colour, shown) in &times {
+                let nearest = colours.iter().map(|kept| apart(*colour, *kept)).min().expect("a colour kept");
+                squared += u64::from(nearest) * *shown as u64;
+                worst = worst.max(nearest);
+            }
+            println!(
+                "sample: {name} in {limit} colours: squared error {} a pixel on average, {worst} at worst",
+                squared / times.values().sum::<usize>() as u64,
+            );
+        }
+
+        // Written in the indexed mode by sixteen colours: every picture an indexed PNG, none showing a colour
+        // the palette does not.
+        let kept = document.extract_palette(Source::Sheet, 16);
+        assert!(kept <= 16);
+        assert!(document.set_indexed(true));
+        let dir = std::env::temp_dir().join(format!(
+            "sprite-core-sample-indexed-{}-{}",
+            std::process::id(),
+            name.replace(' ', "-")
+        ));
+        let started = Instant::now();
+        let report = export::run(
+            &document,
+            &dir,
+            &ExportOptions::default(),
+            SheetName {
+                file: "sheet.png",
+                stem: name,
+            },
+        )
+        .expect("written out");
+        assert_eq!(report.frames.iter().flatten().count(), count);
+        println!(
+            "sample: {name}, {:?} to write {count} pictures in {kept} colours",
+            started.elapsed()
+        );
+        for path in report.frames.iter().flatten() {
+            let png = export::read_indexed(&std::fs::read(path).expect("the bytes"))
+                .expect("a PNG")
+                .expect("indexed");
+            assert!(
+                png.entries.len() <= kept + 1,
+                "{name}, {}: {} colours",
+                path.display(),
+                png.entries.len()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
