@@ -229,7 +229,7 @@ impl Layer {
 }
 
 /// The pixel that shows where `top` lies over `under`, each counting for as much of it as is opaque.
-fn over(under: [u8; 4], top: [u8; 4]) -> [u8; 4] {
+pub(crate) fn over(under: [u8; 4], top: [u8; 4]) -> [u8; 4] {
     let (under_alpha, top_alpha) = (u32::from(under[3]), u32::from(top[3]));
     let shown = top_alpha + under_alpha * (255 - top_alpha) / 255;
     if shown == 0 {

@@ -4,6 +4,7 @@
 //! thread and tests without a window. Pixels are BGRA, the byte order OpenCV
 //! reads and gpui draws.
 
+pub mod animation;
 pub mod background;
 pub mod colour;
 pub mod document;
@@ -16,6 +17,7 @@ pub mod slicer;
 pub mod tiles;
 pub mod viewport;
 
+pub use animation::{Animation, Moment, Skin};
 pub use background::Background;
 pub use colour::Colour;
 pub use document::Document;

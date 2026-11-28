@@ -8,6 +8,7 @@ description = "Sprite-sheet logic with no UI dependency: images, slicing, tiles.
 
 [dependencies]
 anyhow.workspace = true
+gif.workspace = true
 log.workspace = true
 opencv.workspace = true
 serde.workspace = true

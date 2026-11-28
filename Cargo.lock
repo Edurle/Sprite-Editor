@@ -5459,6 +5459,7 @@ name = "sprite-core"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "gif",
  "log",
  "opencv",
  "serde",

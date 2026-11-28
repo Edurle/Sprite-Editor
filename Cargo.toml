@@ -17,6 +17,8 @@ ely-core = { path = "/home/dzj/file/github/Ely-GPUI-Components/crates/ely-core",
 opencv = { version = "0.102", default-features = false, features = ["clang-runtime", "imgproc", "imgcodecs"] }
 # Only its Frame type, which gpui's RenderImage takes.
 image = { version = "0.25", default-features = false }
+# Animations as GIFs. It is already in the tree through image, so nothing new is fetched.
+gif = "0.14"
 
 sprite-core = { path = "crates/sprite-core" }
 anyhow = "1"
