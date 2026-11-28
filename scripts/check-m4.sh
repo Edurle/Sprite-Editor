@@ -64,11 +64,13 @@ else
         # an indexed PNG, and how many places its palette has. Sixteen colours, and one place
         # more for the pixels that show nothing.
         identify -format '%[png:IHDR.color_type] %[png:PLTE.number_colors]\n' "$colours"/*.png > "$out/m4-reading.txt"
+        # The colour type may come with its name behind it, as "3 (Indexed)" does here: the places of the
+        # palette are the last word of a line. Nothing read is no pass.
         awk '
-            { pictures++; if ($1 != 3) other++; if ($2 > most) most = $2 }
+            { pictures++; if ($1 != 3) other++; if ($NF + 0 > most) most = $NF + 0 }
             END {
                 printf "== ImageMagick: %d pictures, %d not indexed, the largest palette %d places\n", pictures, other, most
-                exit !(other == 0 && most <= 17)
+                exit !(pictures > 0 && other == 0 && most >= 1 && most <= 17)
             }' "$out/m4-reading.txt" || {
             echo "== FAIL"
             status=1
