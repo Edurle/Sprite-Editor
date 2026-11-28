@@ -1575,7 +1575,13 @@ fn exported(editor: &Entity<Editor>, cx: &mut VisualTestContext, index: usize) -
 
 #[gpui::test]
 fn a_slice_becomes_a_frame_that_takes_the_sheet_s_place_on_the_canvas(cx: &mut TestAppContext) {
-    let (editor, cx) = frame_open(cx, "made.png", 16.0);
+    let (editor, cx) = opened(cx, "made.png", 16.0);
+    let sheet_view = view(&canvas(&editor, cx), cx);
+    click_sheet(&editor, cx, 8.5, 7.5, Modifiers::default());
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
 
     // One frame, showing what export shows of the slice, by the name export would give it.
     assert_eq!(frames(&editor, cx), 1);
@@ -1608,6 +1614,7 @@ fn a_slice_becomes_a_frame_that_takes_the_sheet_s_place_on_the_canvas(cx: &mut T
     assert_eq!(shown(&canvas, cx).0, Some((50, 20)));
     assert_eq!(canvas.read_with(cx, |canvas, _| canvas.shows_frame()), None);
     assert_eq!(canvas.read_with(cx, |canvas, _| canvas.options().tool), Tool::Select);
+    assert_eq!(view(&canvas, cx), sheet_view, "the sheet is where it was left");
 
     // The stroke and the making of the frame are each a step.
     step_back(&editor, cx);
