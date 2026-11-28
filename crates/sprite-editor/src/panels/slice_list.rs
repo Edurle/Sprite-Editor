@@ -113,7 +113,7 @@ impl SliceList {
             thumb.used = frames;
             return thumb.image.clone();
         }
-        let picture = export::frame(&source, &read, rect, key);
+        let picture = export::picture(&source, &read, rect, key);
         let small = export::thumbnail(&picture, size);
         let buffer =
             ImageBuffer::from_raw(small.w.max(0) as u32, small.h.max(0) as u32, small.bgra)

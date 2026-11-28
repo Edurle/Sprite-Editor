@@ -55,7 +55,7 @@ impl Default for ExportOptions {
 
 /// The picture of one slice: its pixels with the key colour and the paper made transparent.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Frame {
+pub struct Picture {
     pub w: i32,
     pub h: i32,
     /// Blue, green, red, alpha, a row at a time.
@@ -64,9 +64,9 @@ pub struct Frame {
     pub content: Rect,
 }
 
-impl Frame {
+impl Picture {
     /// The same picture cut down to what it holds; `None` when it holds nothing.
-    pub fn trimmed(&self) -> Option<Frame> {
+    pub fn trimmed(&self) -> Option<Picture> {
         let content = self.content;
         if content.is_empty() {
             return None;
@@ -76,7 +76,7 @@ impl Frame {
             let from = ((y * self.w + content.x) * 4) as usize;
             bgra.extend_from_slice(&self.bgra[from..from + (content.w * 4) as usize]);
         }
-        Some(Frame {
+        Some(Picture {
             w: content.w,
             h: content.h,
             bgra,
@@ -131,7 +131,12 @@ pub fn shown(background: &Background, key: Option<Rect>, x: i32, y: i32, from: [
 ///
 /// A pixel is shown when it is not key colour, and either lies in the box of key colour or is not paper. So the
 /// paper's own colour stays where it is a sprite's outline, and an effect hanging past the frame stays too.
-pub fn frame(image: &SheetImage, background: &Background, rect: Rect, key: Option<Rect>) -> Frame {
+pub fn picture(
+    image: &SheetImage,
+    background: &Background,
+    rect: Rect,
+    key: Option<Rect>,
+) -> Picture {
     let rect = rect.clip_to(image.rect());
     let (w, h) = (rect.w.max(0), rect.h.max(0));
     let mut bgra = vec![0u8; (w * h * 4) as usize];
@@ -151,7 +156,7 @@ pub fn frame(image: &SheetImage, background: &Background, rect: Rect, key: Optio
             }
         }
     }
-    Frame {
+    Picture {
         w,
         h,
         bgra,
@@ -163,10 +168,10 @@ pub fn frame(image: &SheetImage, background: &Background, rect: Rect, key: Optio
 ///
 /// Enlarged, it grows by a whole number so that its pixels stay square; made small, each of its pixels is the mean
 /// of what it covers. What the picture holds is where it stands on the field.
-pub fn thumbnail(picture: &Frame, fit: (i32, i32)) -> Frame {
+pub fn thumbnail(picture: &Picture, fit: (i32, i32)) -> Picture {
     let (fw, fh) = (fit.0.max(1), fit.1.max(1));
     if picture.w <= 0 || picture.h <= 0 {
-        return Frame {
+        return Picture {
             w: fw,
             h: fh,
             bgra: vec![0u8; (fw * fh * 4) as usize],
@@ -207,7 +212,7 @@ pub fn thumbnail(picture: &Frame, fit: (i32, i32)) -> Frame {
         let to = (((oy + y) * fw + ox) * 4) as usize;
         field[to..to + (tw * 4) as usize].copy_from_slice(&small[from..from + (tw * 4) as usize]);
     }
-    Frame {
+    Picture {
         w: fw,
         h: fh,
         bgra: field,
@@ -217,7 +222,7 @@ pub fn thumbnail(picture: &Frame, fit: (i32, i32)) -> Frame {
 
 /// `picture` at `w x h`, smaller than it is: each pixel the mean of the pixels of the picture it covers, counted
 /// by how much of it they cover and by their own alpha.
-fn mean(picture: &Frame, w: i32, h: i32) -> Vec<u8> {
+fn mean(picture: &Picture, w: i32, h: i32) -> Vec<u8> {
     let columns: Vec<Vec<(i32, f32)>> = (0..w).map(|x| cover(x, w, picture.w)).collect();
     let mut out = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
@@ -465,9 +470,9 @@ pub fn write(
     let places = plan.slices.iter().zip(names.iter().map(String::as_str));
     for (slice, name) in places {
         let key = key_box(&plan.source, &plan.background, slice.rect);
-        let mut picture = frame(&plan.source, &plan.background, slice.rect, key);
+        let mut shown = picture(&plan.source, &plan.background, slice.rect, key);
         // Counted from the slice's corner, whatever is cut off the picture.
-        let held = picture.content;
+        let held = shown.content;
         let entry = Entry {
             name,
             x: slice.rect.x,
@@ -477,8 +482,8 @@ pub fn write(
             content: [held.x, held.y, held.w, held.h],
         };
         if options.size == FrameSize::Trim {
-            match picture.trimmed() {
-                Some(trimmed) => picture = trimmed,
+            match shown.trimmed() {
+                Some(trimmed) => shown = trimmed,
                 None => {
                     entries.push(entry);
                     frames.push(None);
@@ -487,7 +492,7 @@ pub fn write(
             }
         }
         let path = dir.join(format!("{name}.png"));
-        write_png(&path, &picture)?;
+        write_png(&path, &shown)?;
         frames.push(Some(path));
         entries.push(entry);
     }
@@ -520,7 +525,7 @@ pub fn run(
 }
 
 /// Writes `picture` to `path` as a PNG.
-fn write_png(path: &Path, picture: &Frame) -> Result<()> {
+fn write_png(path: &Path, picture: &Picture) -> Result<()> {
     let view = Mat::new_rows_cols_with_bytes::<Vec4b>(picture.h, picture.w, &picture.bgra)
         .context("the picture's pixels do not match its size")?;
     let written = imgcodecs::imwrite(path, &view, &Vector::new())
@@ -536,7 +541,7 @@ mod tests {
     use std::{fs, path::PathBuf, sync::Arc};
 
     use super::{
-        DEFAULT_TEMPLATE, ExportOptions, FrameSize, SheetName, check_template, frame, names, run,
+        DEFAULT_TEMPLATE, ExportOptions, FrameSize, SheetName, check_template, names, picture, run,
         thumbnail,
     };
     use crate::{
@@ -601,7 +606,7 @@ mod tests {
             Some(Rect::new(0, 0, 10, 8)),
             "the key colour stops short of it"
         );
-        let shown = frame(
+        let shown = picture(
             &doc.source,
             &doc.background,
             doc.slices[0].rect,
@@ -638,7 +643,7 @@ mod tests {
         assert_eq!(trimmed.content, Rect::new(0, 0, 10, 5));
         assert_eq!(trimmed.pixel(9, 0), Some([0x80, 0x40, 0x20, 255]));
 
-        let bare = frame(&doc.source, &doc.background, Rect::new(20, 15, 5, 3), None);
+        let bare = picture(&doc.source, &doc.background, Rect::new(20, 15, 5, 3), None);
         assert!(bare.content.is_empty(), "paper alone holds nothing");
         assert!(bare.bgra.chunks_exact(4).all(|pixel| pixel[3] == 0));
         assert!(bare.trimmed().is_none());
@@ -656,7 +661,7 @@ mod tests {
         };
 
         // Ink with paper enclosed in it: the paper goes, the ink stays, and there is no frame to keep it.
-        let shown = frame(&image, &read, Rect::new(3, 3, 8, 6), None);
+        let shown = picture(&image, &read, Rect::new(3, 3, 8, 6), None);
         assert_eq!(shown.pixel(0, 0).map(|pixel| pixel[3]), Some(255));
         assert_eq!(shown.pixel(3, 2).map(|pixel| pixel[3]), Some(0));
         assert_eq!(shown.content, Rect::new(0, 0, 8, 6));
@@ -769,7 +774,7 @@ mod tests {
         // The file reads back as it was written.
         let read = SheetImage::load(written[1]).expect("a PNG");
         assert_eq!((read.w, read.h), (10, 8));
-        let shown = frame(
+        let shown = picture(
             &doc.source,
             &doc.background,
             doc.slices[1].rect,
@@ -851,7 +856,7 @@ mod tests {
 
     #[test]
     fn a_thumbnail_fits_its_field_and_keeps_its_pixels_square() {
-        let picture = |w: i32, h: i32, colour: [u8; 4]| super::Frame {
+        let solid = |w: i32, h: i32, colour: [u8; 4]| super::Picture {
             w,
             h,
             bgra: colour
@@ -862,17 +867,17 @@ mod tests {
                 .collect(),
             content: Rect::new(0, 0, w, h),
         };
-        let pixel = |thumb: &super::Frame, x: i32, y: i32| thumb.pixel(x, y).expect("on the field");
+        let pixel = |thumb: &super::Picture, x: i32, y: i32| thumb.pixel(x, y).expect("on the field");
 
         // Twice a 2 x 2 picture goes four times into a 9 x 9 field: whole, and in the middle.
-        let small = thumbnail(&picture(2, 2, [10, 20, 30, 255]), (9, 9));
+        let small = thumbnail(&solid(2, 2, [10, 20, 30, 255]), (9, 9));
         assert_eq!((small.w, small.h), (9, 9));
         assert_eq!(small.content, Rect::new(0, 0, 8, 8));
         assert_eq!(pixel(&small, 0, 0), [10, 20, 30, 255]);
         assert_eq!(pixel(&small, 8, 8), [0, 0, 0, 0], "the field is clear");
 
         // A 10 x 6 picture in a 5 x 5 field comes to 5 x 3, each pixel the mean of four.
-        let mut wide = picture(10, 6, [0, 0, 0, 255]);
+        let mut wide = solid(10, 6, [0, 0, 0, 255]);
         for (at, colour) in wide.bgra.chunks_exact_mut(4).enumerate() {
             // The left half black and the right half white.
             let shade = if at % 10 < 5 { 0 } else { 255 };
@@ -884,7 +889,7 @@ mod tests {
         assert_eq!(pixel(&thumb, 4, 2), [255, 255, 255, 255]);
 
         // A transparent pixel counts for nothing in the mean.
-        let mut faint = picture(2, 1, [0, 0, 0, 0]);
+        let mut faint = solid(2, 1, [0, 0, 0, 0]);
         faint.bgra[..4].copy_from_slice(&[200, 0, 0, 255]);
         let thumb = thumbnail(&faint, (1, 1));
         assert_eq!(
@@ -894,7 +899,7 @@ mod tests {
         );
 
         assert_eq!(
-            thumbnail(&picture(0, 0, [0; 4]), (3, 2)).content,
+            thumbnail(&solid(0, 0, [0; 4]), (3, 2)).content,
             Rect::default(),
             "nothing to show"
         );
@@ -902,7 +907,7 @@ mod tests {
 
     #[test]
     fn a_picture_needs_pixels_enough_for_its_size() {
-        let empty = super::Frame {
+        let empty = super::Picture {
             w: 2,
             h: 2,
             bgra: Vec::new(),
