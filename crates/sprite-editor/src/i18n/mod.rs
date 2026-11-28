@@ -15,7 +15,7 @@ pub const ZH_CN: &str = "zh-CN";
 pub const EN_US: &str = "en-US";
 
 /// The first parts of the editor's keys; a string literal that starts with one is a key.
-const PREFIXES: [&str; 8] = [
+const PREFIXES: [&str; 13] = [
     "app.",
     "toolbar.",
     "status.",
@@ -24,6 +24,11 @@ const PREFIXES: [&str; 8] = [
     "info.",
     "panel.",
     "menu.",
+    "tools.",
+    "background.",
+    "slice.",
+    "props.",
+    "export.",
 ];
 
 /// Installs both catalogs and shows `locale`, or the system's language when that is `None` or unknown.

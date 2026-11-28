@@ -227,7 +227,12 @@ impl Document {
             .iter()
             .enumerate()
             .filter(|(_, slice)| slice.rect.contains(x, y))
-            .min_by_key(|(_, slice)| (slice.rect.area(), std::cmp::Reverse(slice.rect.x + slice.rect.y)))
+            .min_by_key(|(_, slice)| {
+                (
+                    slice.rect.area(),
+                    std::cmp::Reverse(slice.rect.x + slice.rect.y),
+                )
+            })
             .map(|(index, _)| index)
     }
 

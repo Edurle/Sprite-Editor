@@ -81,6 +81,17 @@ pub enum Tool {
     Eyedropper,
 }
 
+impl Tool {
+    /// Its name, as an element's.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Tool::Select => "tool-select",
+            Tool::New => "tool-new-slice",
+            Tool::Eyedropper => "tool-eyedropper",
+        }
+    }
+}
+
 /// How the editor wants the canvas to look and act.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {

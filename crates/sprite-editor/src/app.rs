@@ -22,8 +22,8 @@ use gpui::{
 };
 
 use sprite_core::{
-    DEFAULT_TEMPLATE, Document, ExportOptions, FrameSize, SheetImage, SliceParams, SliceRun,
-    background::Background, colour::Colour, export, slicer,
+    DEFAULT_TEMPLATE, Document, ExportOptions, FrameSize, Rect, SheetImage, SliceMode,
+    SliceParams, SliceRun, background::Background, colour::Colour, export, slicer,
 };
 
 use crate::{
@@ -34,6 +34,7 @@ use crate::{
     panels::{
         self,
         columns::{ColumnDrag, ColumnPress, Side, column},
+        slice_list::SliceList,
         toolbar::Bar,
     },
     settings::Settings,
@@ -71,6 +72,10 @@ pub struct Editor {
     path_input: Entity<TextInput>,
     /// The field holding the template the exported files are named by.
     template: Entity<TextInput>,
+    /// The field a selected slice's name is typed into.
+    name_input: Entity<TextInput>,
+    /// The list of the slices, in the column right of the canvas.
+    list: Entity<SliceList>,
     settings: Settings,
     /// The sheet on screen.
     path: Option<PathBuf>,
@@ -118,6 +123,9 @@ pub struct Editor {
     menu: Option<(u64, Point<Pixels>)>,
     /// Counts the requests to cut the sheet again, so a slow one cannot overwrite a later one.
     cut_serial: u64,
+    /// Whether the template in its field can name files, and why not when it cannot.
+    template_ok: bool,
+    template_problem: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -158,6 +166,10 @@ impl Editor {
             input.set_text(DEFAULT_TEMPLATE, cx);
             input
         });
+        let name_input = cx.new(|cx| {
+            TextInput::new(window, cx).placeholder_key("props.name_placeholder")
+        });
+        let list = cx.new(|cx| SliceList::new(doc.clone(), cx));
         let subscriptions = vec![
             // Follow the system's light and dark. A desktop may also hand the title bar over
             // while the window is up, so the shell is laid out again.
@@ -183,6 +195,17 @@ impl Editor {
             }),
             // The slices changed, or which of them is selected: every panel shows them.
             cx.observe(&doc, |_, _, cx| cx.notify()),
+            cx.subscribe(&template, |this, _, event: &InputEvent, cx| {
+                if *event == InputEvent::Changed {
+                    this.template_changed(cx);
+                }
+            }),
+            cx.subscribe_in(&name_input, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::Submit) {
+                    let _ = window;
+                    this.name_committed(cx);
+                }
+            }),
         ];
         let mut editor = Self {
             root,
@@ -190,6 +213,8 @@ impl Editor {
             toaster,
             path_input,
             template,
+            name_input,
+            list,
             settings,
             path: None,
             opening: None,
@@ -216,6 +241,8 @@ impl Editor {
             menu_at: None,
             menu: None,
             cut_serial: 0,
+            template_ok: true,
+            template_problem: None,
             _subscriptions: subscriptions,
         };
         if let Some(path) = &start.path {
@@ -237,6 +264,26 @@ impl Editor {
     /// The open sheet's slices.
     pub fn doc(&self) -> &Entity<Document> {
         &self.doc
+    }
+
+    /// The list of the slices.
+    pub fn list(&self) -> &Entity<SliceList> {
+        &self.list
+    }
+
+    /// The field a selected slice's name is typed into.
+    pub fn name_input(&self) -> &Entity<TextInput> {
+        &self.name_input
+    }
+
+    /// The field the file names are written by.
+    pub fn template(&self) -> &Entity<TextInput> {
+        &self.template
+    }
+
+    /// Whether there is something to write out and it can be written.
+    pub fn can_export(&self, cx: &App) -> bool {
+        self.export_shown(cx).ready
     }
 
     /// Whether the pointer has asked for a slice's menu since the editor was made.
@@ -411,6 +458,270 @@ impl Editor {
     pub fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
         self.tool = tool;
         cx.notify();
+    }
+
+    /// The name field was left or submitted: what it says is the selected slice's name.
+    pub fn name_committed(&mut self, cx: &mut Context<Self>) {
+        let typed = self.name_input.read(cx).text().trim().to_string();
+        self.doc.update(cx, |doc, cx| {
+            let Some(only) = doc.selection.first().copied() else {
+                return;
+            };
+            let now = doc.slices[only].name.as_deref().map(str::trim);
+            if now == Some(typed.as_str()) || (typed.is_empty() && now.is_none()) {
+                return;
+            }
+            doc.checkpoint();
+            let _ = doc.rename(only, Some(typed));
+            cx.notify();
+        });
+    }
+
+    /// Puts the selected slice's name in its field, unless the field is being typed in.
+    fn show_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (typed, typing) = {
+            let input = self.name_input.read(cx);
+            (input.text().to_string(), input.focus().is_focused(window))
+        };
+        if typing {
+            return;
+        }
+        let selected = self.doc.read(cx).selection.clone();
+        let shown = match selected.as_slice() {
+            [only] => self.doc.read(cx).slices[*only].name.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        if typed != shown {
+            self.name_input.update(cx, |input, cx| input.set_text(shown, cx));
+        }
+    }
+
+    /// The template field changed: whether it can name files follows.
+    fn template_changed(&mut self, cx: &mut Context<Self>) {
+        let typed = self.template.read(cx).text().to_string();
+        match export::check_template(&typed) {
+            Ok(()) => {
+                self.template_ok = true;
+                self.template_problem = None;
+            }
+            Err(_) => {
+                self.template_ok = false;
+                self.template_problem = Some(
+                    format!("{}{DEFAULT_TEMPLATE}", i18n::text(cx, "export.template_problem")).into(),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Changes how the sheet is read or cut as one step, and cuts it again if that changed anything.
+    fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Document)) {
+        let changed = self.doc.update(cx, |doc, cx| {
+            let before = (doc.background, doc.params, doc.ignored.clone());
+            doc.checkpoint();
+            change(doc);
+            let changed = before != (doc.background, doc.params, doc.ignored.clone());
+            cx.notify();
+            changed
+        });
+        if changed {
+            self.cut_again(cx);
+        }
+    }
+
+    /// Puts the eyedropper in hand, to read a colour off the sheet.
+    pub fn pick_colours(&mut self, cx: &mut Context<Self>) {
+        self.set_tool(Tool::Eyedropper, cx);
+    }
+
+    /// Reads the sheet as having no key colour.
+    pub fn clear_key(&mut self, cx: &mut Context<Self>) {
+        self.change(cx, |doc| doc.background.key = None);
+    }
+
+    pub fn set_tolerance(&mut self, value: f64, cx: &mut Context<Self>) {
+        let tolerance = value.round().clamp(0.0, 255.0) as u8;
+        self.change(cx, |doc| doc.background.tolerance = tolerance);
+    }
+
+    pub fn set_min_area(&mut self, value: f64, cx: &mut Context<Self>) {
+        let area = value.round().clamp(0.0, 1_000_000.0) as u32;
+        self.change(cx, |doc| doc.params.min_area = area);
+    }
+
+    /// Cuts by regions or by a grid; the grid starts as one of eight frames across and down.
+    pub fn set_grid_mode(&mut self, grid: bool, cx: &mut Context<Self>) {
+        self.change(cx, |doc| {
+            let mode = match doc.params.mode {
+                SliceMode::Grid { cols, rows, cell, gap, origin } if grid => {
+                    SliceMode::Grid { cols, rows, cell, gap, origin }
+                }
+                _ if grid => SliceMode::Grid {
+                    cols: 8,
+                    rows: 8,
+                    cell: (16, 16),
+                    gap: (0, 0),
+                    origin: (0, 0),
+                },
+                _ => SliceMode::Connected,
+            };
+            doc.params.mode = mode;
+        });
+    }
+
+    /// Cuts the sheet again as asked, without changing anything: one step if that changes anything.
+    pub fn cut_again_by_hand(&mut self, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, _| doc.checkpoint());
+        self.cut_again(cx);
+    }
+
+    /// Whether the frames are written whole or cut down to the sprite.
+    pub fn set_trim(&mut self, trim: bool, cx: &mut Context<Self>) {
+        self.export_size = if trim { FrameSize::Trim } else { FrameSize::Keep };
+        cx.notify();
+    }
+
+    /// Opens the folder dialog for the export, and exports to what it picks.
+    pub(crate) fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_export_dir(window, cx);
+    }
+
+    /// Cuts the one selected slice in two down from its top, at its middle.
+    pub fn split_selected_down(&mut self, cx: &mut Context<Self>) {
+        self.split_selected(true, cx);
+    }
+
+    /// Cuts the one selected slice in two across, at its middle.
+    pub fn split_selected_across(&mut self, cx: &mut Context<Self>) {
+        self.split_selected(false, cx);
+    }
+
+    fn split_selected(&mut self, vertical: bool, cx: &mut Context<Self>) {
+        let found = self.doc.read(cx).selection.first().copied().and_then(|index| {
+            let rect = self.doc.read(cx).slices.get(index)?.rect;
+            Some((index, if vertical { rect.x + rect.w / 2 } else { rect.y + rect.h / 2 }))
+        });
+        let Some((index, line)) = found else {
+            return;
+        };
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            if let Err(error) = doc.split(index, vertical, line) {
+                log::debug!("split: {error}");
+            }
+            cx.notify();
+        });
+    }
+
+    /// Gives the one selected slice another rectangle as typed.
+    fn change_rect(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Rect, (i32, i32))) {
+        self.doc.update(cx, |doc, cx| {
+            // The numbers are one slice's: with none selected, or several, there is nobody to change.
+            let [only] = doc.selection.as_slice() else {
+                return;
+            };
+            let only = *only;
+            let was = doc.slices[only].rect;
+            let mut rect = was;
+            change(&mut rect, (doc.source.w, doc.source.h));
+            if rect == was {
+                return;
+            }
+            doc.checkpoint();
+            let _ = doc.set_rect(only, rect);
+            cx.notify();
+        });
+    }
+
+    pub fn set_slice_x(&mut self, value: f64, cx: &mut Context<Self>) {
+        let x = value.round() as i32;
+        self.change_rect(cx, |rect, (w, _)| rect.x = x.clamp(0, w - 1));
+    }
+
+    pub fn set_slice_y(&mut self, value: f64, cx: &mut Context<Self>) {
+        let y = value.round() as i32;
+        self.change_rect(cx, |rect, (_, h)| rect.y = y.clamp(0, h - 1));
+    }
+
+    pub fn set_slice_width(&mut self, value: f64, cx: &mut Context<Self>) {
+        let width = value.round() as i32;
+        self.change_rect(cx, |rect, (w, _)| rect.w = width.clamp(1, w));
+    }
+
+    pub fn set_slice_height(&mut self, value: f64, cx: &mut Context<Self>) {
+        let height = value.round() as i32;
+        self.change_rect(cx, |rect, (_, h)| rect.h = height.clamp(1, h));
+    }
+
+    fn grid_part(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut (i32, i32, (i32, i32), (i32, i32), (i32, i32)))) {
+        self.change(cx, |doc| {
+            if let SliceMode::Grid { cols, rows, cell, gap, origin } = doc.params.mode {
+                let mut grid = (cols, rows, cell, gap, origin);
+                change(&mut grid);
+                let (cols, rows, cell, gap, origin) = grid;
+                doc.params.mode = SliceMode::Grid { cols, rows, cell, gap, origin };
+            }
+        });
+    }
+
+    pub fn set_cols(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.grid_part(cx, |grid| grid.0 = value.round().clamp(1.0, 4096.0) as i32);
+    }
+
+    pub fn set_rows(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.grid_part(cx, |grid| grid.1 = value.round().clamp(1.0, 4096.0) as i32);
+    }
+
+    pub fn set_cell_width(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.grid_part(cx, |grid| grid.2 .0 = value.round().clamp(1.0, 8192.0) as i32);
+    }
+
+    pub fn set_cell_height(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.grid_part(cx, |grid| grid.2 .1 = value.round().clamp(1.0, 8192.0) as i32);
+    }
+
+    pub fn set_gap_x(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.grid_part(cx, |grid| grid.3 .0 = value.round().clamp(0.0, 8192.0) as i32);
+    }
+
+    pub fn set_gap_y(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.grid_part(cx, |grid| grid.3 .1 = value.round().clamp(0.0, 8192.0) as i32);
+    }
+
+    pub fn set_origin_x(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.grid_part(cx, |grid| grid.4 .0 = value.round().clamp(-32768.0, 32767.0) as i32);
+    }
+
+    pub fn set_origin_y(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.grid_part(cx, |grid| grid.4 .1 = value.round().clamp(-32768.0, 32767.0) as i32);
+    }
+
+    /// What the background panel shows.
+    fn background_read(&self, cx: &App) -> panels::background::Read {
+        let doc = self.doc.read(cx);
+        panels::background::Read {
+            sheet: doc.background.sheet,
+            key: doc.background.key,
+            tolerance: doc.background.tolerance,
+            params: doc.params,
+            preview: self.preview,
+            show_ignored: self.show_ignored,
+            left_out: doc.ignored.len(),
+        }
+    }
+
+    /// What the export panel shows.
+    fn export_shown(&self, cx: &App) -> panels::export_panel::Shown {
+        panels::export_panel::Shown {
+            size: self.export_size,
+            slices: self.doc.read(cx).slices.len(),
+            problem: self.template_problem.clone(),
+            dir: self.export_dir.as_ref().map(|dir| dir.display().to_string().into()),
+            ready: self.sliced
+                && self.exporting.is_none()
+                && self.template_ok
+                && !self.doc.read(cx).slices.is_empty(),
+        }
     }
 
     /// The eyedropper read a colour: the paper or the key colour is read by it from now on, and the sheet is
@@ -824,7 +1135,7 @@ impl Editor {
         let Some(path) = self.path.clone() else {
             return;
         };
-        if self.doc.read(cx).slices.is_empty() {
+        if self.doc.read(cx).slices.is_empty() || self.exporting.is_some() {
             return;
         }
         let (file, stem) = sheet_names(&path);
@@ -908,9 +1219,21 @@ impl Editor {
     /// The columns between the toolbar and the status bar.
     fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.show_canvas_as_asked(cx);
+        let tool = self.tool;
+        let read = self.background_read(cx);
+        let shown = self.export_shown(cx);
+        let (list, name, doc, template) = (
+            self.list.clone(),
+            self.name_input.clone(),
+            self.doc.clone(),
+            self.template.clone(),
+        );
         let mut body = div().flex().h_full().min_w_0();
         if self.left_open {
-            body = body.child(column(Side::Left, self.left_width, cx).child(panels::sides::left(cx)));
+            body = body.child(
+                column(Side::Left, self.left_width, cx)
+                    .child(panels::sides::left(tool, &read, cx)),
+            );
         }
         // The menu's host is a plain box: it has to be told to fill the room, or the canvas in it is nothing wide.
         let menu = ContextMenu::new("canvas-menu", self.slice_menu(cx))
@@ -919,7 +1242,9 @@ impl Editor {
             .child(self.canvas.clone());
         body = body.child(div().flex_1().min_w_0().relative().child(menu));
         if self.right_open {
-            body = body.child(column(Side::Right, self.right_width, cx).child(panels::sides::right(cx)));
+            body = body.child(column(Side::Right, self.right_width, cx).child(panels::sides::right(
+                &list, &name, &doc, &shown, &template, cx,
+            )));
         }
         body.into_any_element()
     }
@@ -933,6 +1258,9 @@ impl Render for Editor {
         let bar = self.bar(cx);
         let readout = self.readout(cx);
         let path_input = self.path_input().clone();
+        if has_image {
+            self.show_name(window, cx);
+        }
         let body: AnyElement = if has_image {
             self.body(cx)
         } else {

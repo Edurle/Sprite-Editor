@@ -85,6 +85,26 @@ fn framed(name: &str) -> PathBuf {
     path
 }
 
+/// A sheet of green paper holding `count` frames of magenta side by side, too many for the list to hold; where
+/// it was written.
+fn many_frames(name: &str, count: i32) -> PathBuf {
+    let paper = image::Rgba([0x66, 0xFF, 0x66, 255]);
+    let frame = image::Rgba([0xFF, 0x00, 0xFF, 255]);
+    let png = image::RgbaImage::from_fn((2 + 11 * count) as u32, 12, |x, y| {
+        let (x, y) = (x as i32, y as i32);
+        let in_frame = (0..count).any(|index| {
+            let left = 2 + 11 * index;
+            (left..left + 10).contains(&x) && (2..10).contains(&y)
+        });
+        if in_frame { frame } else { paper }
+    });
+    let dir = scratch(&name.replace(".png", ""));
+    std::fs::create_dir_all(&dir).expect("make a folder");
+    let path = dir.join(name);
+    png.save(&path).expect("write a PNG");
+    path
+}
+
 /// An editor with `framed()` open and cut, with the editor and its window.
 fn cut_open<'a>(
     cx: &'a mut TestAppContext,
@@ -1138,3 +1158,169 @@ fn menu_asked(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> bool {
 }
 
 
+
+
+#[gpui::test]
+fn the_slice_list_starts_at_the_first_slice_and_follows_the_selection(cx: &mut TestAppContext) {
+    let path = many_frames("many.png", 20);
+    let (editor, cx) = editor(cx, args(&path, Some(2.0)));
+    cx.run_until_parked();
+    draw(cx);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    let list = editor.read_with(cx, |editor, _| editor.list().clone());
+    let state = list.read_with(cx, |list, _| list.state().clone());
+    assert_eq!(state.item_count(), 20);
+    // Twenty rows of fifty points in a window that holds fewer: the first row is at the top.
+    let (top, first, last) = list.read_with(cx, |list, _| {
+        let state = list.state();
+        (
+            state.viewport_bounds().origin.y,
+            state.bounds_for_item(0).map(|b| b.origin.y),
+            state.bounds_for_item(19),
+        )
+    });
+    assert_eq!(first, Some(top), "the list opens at its first slice");
+
+    // A slice selected on the canvas, far down the list, comes into view.
+    click_sheet(&editor, cx, (2.0 + 11.0 * 17.0 + 3.0) / 1.0 + 6.0, 5.5, Modifiers::default());
+    cx.run_until_parked();
+    draw(cx);
+    let shown = list.read_with(cx, |list, _| {
+        let state = list.state();
+        (state.viewport_bounds(), state.bounds_for_item(17))
+    });
+    assert!(shown.1.is_some(), "the eighteenth row is laid out: {shown:?}");
+    assert!(shown.1.is_some_and(|row| row.origin.y >= shown.0.origin.y), "{shown:?}");
+    assert!(last.is_none(), "the last row is out of view to begin with");
+}
+
+#[gpui::test]
+fn a_change_of_settings_cuts_the_sheet_again_as_one_step(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "settings.png");
+    // The minimum area above a frame's size leaves no frame.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_min_area(81.0, cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert!(slices(&editor, cx).is_empty(), "no frame has 81 pixels");
+    assert!(editor.read_with(cx, |editor, cx| editor.doc().read(cx).ignored.len()) == 3);
+    assert!(!editor.read_with(cx, |editor, cx| editor.can_export(cx)), "nothing to export");
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_min_area(64.0, cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(slices(&editor, cx), FRAMES);
+
+    // The grid, of four frames across and one down, with cells the frames' size.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_grid_mode(true, cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    let grid = slices(&editor, cx);
+    assert_eq!(grid.len(), 8, "four across and two down on a 50 x 20 sheet, the last column cut short: {grid:?}");
+
+    // Cells ten wide instead: five across, and the fifth column reaches the sheet's edge.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_cell_width(10.0, cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(slices(&editor, cx).len(), 10, "five across");
+    assert_eq!(slices(&editor, cx)[4], Rect::new(40, 0, 10, 16));
+
+    // Each change is a step: back past the grid, to the regions, then to no frames.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx).len(), 8);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), FRAMES);
+}
+
+#[gpui::test]
+fn the_properties_numbers_move_and_resize_the_selected_slice(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "numbers.png");
+    click_sheet(&editor, cx, 8.5, 7.5, Modifiers::default());
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_slice_x(10.0, cx);
+            editor.set_slice_y(1.0, cx);
+            editor.set_slice_width(20.0, cx);
+            editor.set_slice_height(30.0, cx);
+        })
+    });
+    cx.run_until_parked();
+    // Brought in from the right by the width, and kept on the sheet by the height.
+    assert_eq!(slices(&editor, cx)[0], Rect::new(10, 1, 20, 19));
+    assert_eq!(selection(&editor, cx), [0]);
+
+    // With two slices selected the numbers have no one slice to change.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.doc().update(cx, |doc, cx| {
+        doc.select([0, 1]);
+        cx.notify();
+    })));
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_slice_x(0.0, cx)));
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx)[0], Rect::new(10, 1, 20, 19));
+}
+
+#[gpui::test]
+fn a_name_typed_in_the_properties_is_the_slice_s_and_its_file_s(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "named.png");
+    click_sheet(&editor, cx, 8.5, 7.5, Modifiers::default());
+    let name = editor.read_with(cx, |editor, _| editor.name_input().clone());
+    cx.cx.update(|cx| {
+        name.update(cx, |name, cx| name.set_text("  victory  ".to_string(), cx));
+        editor.update(cx, |editor, cx| editor.name_committed(cx));
+    });
+    cx.run_until_parked();
+    let named = editor.read_with(cx, |editor, cx| {
+        let doc = editor.doc().read(cx);
+        (doc.slices[0].name.clone(), doc.slices[1].name.clone())
+    });
+    assert_eq!(named, (Some("victory".to_string()), None), "trimmed, and the other slices keep theirs");
+
+    // The field follows the selection, showing each slice's own name or its template.
+    click_sheet(&editor, cx, 20.5, 5.5, Modifiers::default());
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(name.read_with(cx, |name, _| name.text().to_string()), "");
+    click_sheet(&editor, cx, 8.5, 7.5, Modifiers::default());
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(name.read_with(cx, |name, _| name.text().to_string()), "victory");
+
+    let dir = scratch("named-frames");
+    std::fs::create_dir_all(&dir).expect("make a folder");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.export_to(dir.clone(), cx)));
+    cx.run_until_parked();
+    assert_eq!(files(&dir), ["named.json", "named_0002.png", "named_0003.png", "victory.png"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn an_export_waits_for_a_template_it_can_read(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "template.png");
+    assert!(editor.read_with(cx, |editor, cx| editor.can_export(cx)));
+    let template = editor.read_with(cx, |editor, _| editor.template().clone());
+    cx.cx.update(|cx| template.update(cx, |template, cx| template.set_text("{nope}".to_string(), cx)));
+    cx.run_until_parked();
+    assert!(!editor.read_with(cx, |editor, cx| editor.can_export(cx)), "no token of that name");
+    let dir = scratch("nowritten");
+    std::fs::create_dir_all(&dir).expect("make a folder");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.export_to(dir.clone(), cx)));
+    cx.run_until_parked();
+    assert!(files(&dir).is_empty(), "nothing is written with names that cannot be");
+
+    cx.cx.update(|cx| template.update(cx, |template, cx| template.set_text("{stem}_{index}".to_string(), cx)));
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_trim(true, cx)));
+    cx.run_until_parked();
+    assert!(editor.read_with(cx, |editor, cx| editor.can_export(cx)));
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.export_to(dir.clone(), cx)));
+    cx.run_until_parked();
+    assert_eq!(files(&dir), ["template.json", "template_1.png", "template_2.png", "template_3.png"]);
+    // Trimmed to the blob of ink.
+    let cut = sprite_core::SheetImage::load(&dir.join("template_1.png")).expect("a PNG");
+    assert_eq!((cut.w, cut.h), (4, 4));
+    let _ = std::fs::remove_dir_all(dir);
+}

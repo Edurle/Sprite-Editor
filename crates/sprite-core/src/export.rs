@@ -159,6 +159,115 @@ pub fn frame(image: &SheetImage, background: &Background, rect: Rect, key: Optio
     }
 }
 
+/// A picture no larger than `fit` on either side, on a transparent field of that size with the picture in its middle.
+///
+/// Enlarged, it grows by a whole number so that its pixels stay square; made small, each of its pixels is the mean
+/// of what it covers. What the picture holds is where it stands on the field.
+pub fn thumbnail(picture: &Frame, fit: (i32, i32)) -> Frame {
+    let (fw, fh) = (fit.0.max(1), fit.1.max(1));
+    if picture.w <= 0 || picture.h <= 0 {
+        return Frame {
+            w: fw,
+            h: fh,
+            bgra: vec![0u8; (fw * fh * 4) as usize],
+            content: Rect::default(),
+        };
+    }
+    let mut field = vec![0u8; (fw * fh * 4) as usize];
+    let ratio = (fw as f32 / picture.w as f32).min(fh as f32 / picture.h as f32);
+    let (tw, th) = if ratio >= 1.0 {
+        let times = ratio.floor() as i32;
+        (picture.w * times, picture.h * times)
+    } else {
+        let across = 1.max((picture.w as f32 * ratio).round() as i32);
+        let down = 1.max((picture.h as f32 * ratio).round() as i32);
+        (across, down)
+    };
+    let small = if (tw, th) == (picture.w, picture.h) {
+        picture.bgra.clone()
+    } else if tw > picture.w {
+        let times = tw / picture.w;
+        let mut grown = Vec::with_capacity((tw * th * 4) as usize);
+        for y in 0..th {
+            let from = ((y / times) * picture.w * 4) as usize;
+            let row = &picture.bgra[from..from + (picture.w * 4) as usize];
+            for pixel in row.chunks_exact(4) {
+                for _ in 0..times {
+                    grown.extend_from_slice(pixel);
+                }
+            }
+        }
+        grown
+    } else {
+        mean(picture, tw, th)
+    };
+    let (ox, oy) = ((fw - tw) / 2, (fh - th) / 2);
+    for y in 0..th {
+        let from = (y * tw * 4) as usize;
+        let to = (((oy + y) * fw + ox) * 4) as usize;
+        field[to..to + (tw * 4) as usize].copy_from_slice(&small[from..from + (tw * 4) as usize]);
+    }
+    Frame {
+        w: fw,
+        h: fh,
+        bgra: field,
+        content: Rect::new(ox, oy, tw, th),
+    }
+}
+
+/// `picture` at `w x h`, smaller than it is: each pixel the mean of the pixels of the picture it covers, counted
+/// by how much of it they cover and by their own alpha.
+fn mean(picture: &Frame, w: i32, h: i32) -> Vec<u8> {
+    let columns: Vec<Vec<(i32, f32)>> = (0..w).map(|x| cover(x, w, picture.w)).collect();
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let rows = cover(y, h, picture.h);
+        for x in 0..w {
+            let [mut blue, mut green, mut red, mut clear] = [0f32; 4];
+            for &(sy, down) in &rows {
+                for &(sx, across) in &columns[x as usize] {
+                    let at = ((sy * picture.w + sx) * 4) as usize;
+                    let pixel = &picture.bgra[at..at + 4];
+                    // What this pixel of the picture counts for: the share of the pixel it covers, by its alpha.
+                    let weight = down * across * f32::from(pixel[3]);
+                    blue += weight * f32::from(pixel[0]);
+                    green += weight * f32::from(pixel[1]);
+                    red += weight * f32::from(pixel[2]);
+                    clear += weight;
+                }
+            }
+            if clear > 0.0 {
+                let mean = |sum: f32| (sum / clear).round() as u8;
+                let at = ((y * w + x) * 4) as usize;
+                out[at..at + 4].copy_from_slice(&[
+                    mean(blue),
+                    mean(green),
+                    mean(red),
+                    clear.round() as u8,
+                ]);
+            }
+        }
+    }
+    out
+}
+
+/// The lines of a side of `length` that the line `at` of `count` lines covers, each with the share of `at` it takes.
+fn cover(at: i32, count: i32, length: i32) -> Vec<(i32, f32)> {
+    let (from, to) = (
+        at as f32 * length as f32 / count as f32,
+        (at + 1) as f32 * length as f32 / count as f32,
+    );
+    let mut lines = Vec::new();
+    let mut line = from.floor() as i32;
+    while (line as f32) < to && line < length {
+        let start = from.max(line as f32);
+        let end = to.min((line + 1) as f32);
+        lines.push((line.max(0), (end - start) / (to - from)));
+        line += 1;
+    }
+    lines
+}
+
 /// What a template may say about one slice.
 struct Tokens<'a> {
     stem: &'a str,
@@ -428,6 +537,7 @@ mod tests {
 
     use super::{
         DEFAULT_TEMPLATE, ExportOptions, FrameSize, SheetName, check_template, frame, names, run,
+        thumbnail,
     };
     use crate::{
         SheetImage,
@@ -618,7 +728,10 @@ mod tests {
         let mut doc = document();
         for name in ["a/b", ".."] {
             doc.rename(0, Some(name.to_string())).expect("a slice");
-            assert!(names(&doc.slices, DEFAULT_TEMPLATE, "hero").is_err(), "{name:?}");
+            assert!(
+                names(&doc.slices, DEFAULT_TEMPLATE, "hero").is_err(),
+                "{name:?}"
+            );
         }
         doc.rename(0, Some("   ".into())).expect("a slice");
         assert_eq!(doc.slices[0].name, None, "a blank name is no name");
@@ -734,6 +847,57 @@ mod tests {
         let mut doc = document();
         doc.rename(1, Some("hero_0003".into())).expect("a slice");
         assert!(run(&doc, &scratch(), &ExportOptions::default(), HERO).is_err());
+    }
+
+    #[test]
+    fn a_thumbnail_fits_its_field_and_keeps_its_pixels_square() {
+        let picture = |w: i32, h: i32, colour: [u8; 4]| super::Frame {
+            w,
+            h,
+            bgra: colour
+                .iter()
+                .copied()
+                .cycle()
+                .take((w * h * 4) as usize)
+                .collect(),
+            content: Rect::new(0, 0, w, h),
+        };
+        let pixel = |thumb: &super::Frame, x: i32, y: i32| thumb.pixel(x, y).expect("on the field");
+
+        // Twice a 2 x 2 picture goes four times into a 9 x 9 field: whole, and in the middle.
+        let small = thumbnail(&picture(2, 2, [10, 20, 30, 255]), (9, 9));
+        assert_eq!((small.w, small.h), (9, 9));
+        assert_eq!(small.content, Rect::new(0, 0, 8, 8));
+        assert_eq!(pixel(&small, 0, 0), [10, 20, 30, 255]);
+        assert_eq!(pixel(&small, 8, 8), [0, 0, 0, 0], "the field is clear");
+
+        // A 10 x 6 picture in a 5 x 5 field comes to 5 x 3, each pixel the mean of four.
+        let mut wide = picture(10, 6, [0, 0, 0, 255]);
+        for (at, colour) in wide.bgra.chunks_exact_mut(4).enumerate() {
+            // The left half black and the right half white.
+            let shade = if at % 10 < 5 { 0 } else { 255 };
+            colour.copy_from_slice(&[shade, shade, shade, 255]);
+        }
+        let thumb = thumbnail(&wide, (5, 5));
+        assert_eq!(thumb.content, Rect::new(0, 1, 5, 3));
+        assert_eq!(pixel(&thumb, 1, 2), [0, 0, 0, 255]);
+        assert_eq!(pixel(&thumb, 4, 2), [255, 255, 255, 255]);
+
+        // A transparent pixel counts for nothing in the mean.
+        let mut faint = picture(2, 1, [0, 0, 0, 0]);
+        faint.bgra[..4].copy_from_slice(&[200, 0, 0, 255]);
+        let thumb = thumbnail(&faint, (1, 1));
+        assert_eq!(
+            pixel(&thumb, 0, 0),
+            [200, 0, 0, 128],
+            "half covered, in that colour"
+        );
+
+        assert_eq!(
+            thumbnail(&picture(0, 0, [0; 4]), (3, 2)).content,
+            Rect::default(),
+            "nothing to show"
+        );
     }
 
     #[test]
