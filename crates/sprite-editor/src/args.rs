@@ -51,9 +51,9 @@ pub struct Args {
     /// With `project`: pack the frames of the project opened again into this folder, and hold them against the
     /// document's frames once cut back.
     pub pack: Option<PathBuf>,
-    /// Move a slice, ask to close the window, and see that whether to save first is asked and the window stays;
-    /// the question is then put away without an answer. With `shot`, the picture is of the question: for the
-    /// checks on leaving what is not saved.
+    /// Move a slice, ask to close the window, and see that whether to save first is asked and the window
+    /// stays; with `shot`, the picture is of the question, which has to be on screen. The question is then
+    /// put away without an answer: for the checks on leaving what is not saved.
     pub ask: bool,
 }
 
@@ -354,6 +354,11 @@ mod tests {
         assert!(args.palette && args.verify);
         assert_eq!(args.colours, Some(8));
         assert_eq!(args.png.as_deref(), Some(Path::new("indexed.png")));
+
+        let args = Args::from(words("a.png --scale 4 --ask --shot question.png")).expect("valid");
+        assert!(args.ask);
+        assert_eq!(args.shot.as_deref(), Some(Path::new("question.png")));
+        assert!(!args.verify);
     }
 
     #[test]
@@ -384,6 +389,9 @@ mod tests {
             "a.png --colours 256",
             "a.png --png indexed.png",
             "a.png --palette --scale 4 --png",
+            "--ask",
+            "--ask --shot question.png",
+            "a.png --ask --shot question.png --verify",
         ] {
             let error = Args::from(words(text)).expect_err(text);
             assert!(!error.to_string().is_empty(), "{text}");

@@ -220,24 +220,6 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
                 }
             }
         }
-        // Something is changed and the window is asked to close: it asks whether to save first, and the
-        // question is left up for the picture of the window, if one is asked for.
-        if args.ask {
-            match window.update(cx, |editor, window, cx| editor.ask_check(window, cx)) {
-                Ok(Ok(())) => println!("ask: a slice moved, the window asked to close: asked whether to save first, and it stayed"),
-                Ok(Err(error)) => {
-                    eprintln!("ask: FAIL: {error:#}");
-                    code |= 1;
-                }
-                Err(error) => {
-                    eprintln!("ask: the window is gone: {error}");
-                    code |= 1;
-                }
-            }
-        }
-        if std::env::var_os("SPRITE_EDITOR_PROBE_SLEEP").is_some() {
-            cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
-        }
         if let Some(dir) = &args.pack {
             code |= atlas(&window, dir, cx).await;
         }
@@ -247,7 +229,14 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
         if let Some(path) = &args.png {
             code |= indexed_png(&window, path, cx).await;
         }
-        if let Some(path) = &args.shot {
+        // Something is changed and the window is asked to close: whether to save first is asked, and the
+        // window stays for the answer. With a picture asked for, it is of the question, once on screen.
+        if args.ask {
+            code |= asking(&window, args.shot.as_deref(), cx).await;
+        }
+        if let Some(path) = &args.shot
+            && !args.ask
+        {
             // An animation is held against each of its moments in turn, a palette against the batch operation
             // previewed and done, and a project against each moment of the animation opened again; anything
             // else, against the one picture.
@@ -257,20 +246,6 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
                 code |= batch(&window, path, args.verify, cx).await;
             } else {
                 code |= screenshot(&window, path, args.verify, painted.as_deref(), cx).await;
-            }
-        }
-        // The question put away without an answer: nothing goes anywhere.
-        if args.ask {
-            match window.update(cx, |editor, _, cx| editor.put_away(cx)) {
-                Ok(Ok(())) => println!("ask: the question put away, the window and what is open as they were; PASS"),
-                Ok(Err(error)) => {
-                    eprintln!("ask: FAIL: {error:#}");
-                    code |= 1;
-                }
-                Err(error) => {
-                    eprintln!("ask: the window is gone: {error}");
-                    code |= 1;
-                }
             }
         }
         if let Some(seconds) = args.perf {
@@ -356,6 +331,21 @@ async fn still_capture(
         }
         last = next;
     }
+}
+
+/// Brings the canvas to draw again and to stand still, then reads the window; see [`changed`] and
+/// [`still_capture`]. `None` when that takes too long, and then it is said. A window the compositor takes
+/// slowly shows a change seconds after it was made, so a picture read after a count of milliseconds may be
+/// of what stood before: the picture is taken once frames have been drawn.
+async fn standing(
+    window: &WindowHandle<Editor>,
+    what: &str,
+    cx: &mut gpui::AsyncApp,
+) -> Option<(i32, i32, Vec<u8>)> {
+    if !changed(window, what, |_, cx| cx.notify(), cx).await {
+        return None;
+    }
+    still_capture(window, cx).await
 }
 
 /// Waits until the canvas shows what the editor asks of it, as the document has it, and two frames more have
@@ -465,7 +455,7 @@ async fn screenshot(
     painted: Option<&Path>,
     cx: &mut gpui::AsyncApp,
 ) -> i32 {
-    let Some((width, height, bgrx)) = capture(window, cx).await else {
+    let Some((width, height, bgrx)) = standing(window, "the picture", cx).await else {
         return 1;
     };
     if let Err(error) = write_png(path, width, height, &bgrx) {
@@ -523,6 +513,111 @@ async fn screenshot(
         if flat && close && entire { "PASS" } else { "FAIL" }
     );
     i32::from(!(flat && close && entire))
+}
+
+/// For the checks on leaving what is not saved. Something in what is open is changed, and the window is asked
+/// to close, as the system's close and the drawn close button ask: whether to save first has to be asked, and
+/// the window has to stay for the answer. With `shot`, the window is read as it stands before the question
+/// and again once the question is on screen: the picture kept is of the question, and the window has to stand
+/// under the question's scrim, darker along its edges than it stood, where the question's card does not
+/// reach; a picture of the window before the question says nothing. The question is then put away without an
+/// answer, and nothing goes anywhere. The status is 0 when all of this holds.
+async fn asking(window: &WindowHandle<Editor>, shot: Option<&Path>, cx: &mut gpui::AsyncApp) -> i32 {
+    // The window as it stands before the question, for what the question dims.
+    let before = match shot {
+        Some(_) => standing(window, "the window before the question", cx).await,
+        None => None,
+    };
+    let mut holds = true;
+    match window.update(cx, |editor, window, cx| editor.ask_check(window, cx)) {
+        Ok(Ok(())) => println!(
+            "ask: a slice moved, the window asked to close: asked whether to save first, and it stayed"
+        ),
+        Ok(Err(error)) => {
+            eprintln!("ask: FAIL: {error:#}");
+            holds = false;
+        }
+        Err(error) => {
+            eprintln!("ask: the window is gone: {error}");
+            return 1;
+        }
+    }
+    if let Some(path) = shot {
+        // As with any picture: once frames have been drawn, not after a count of milliseconds. The
+        // question's scrim takes a moment to darken, so the window is read again until it stands still.
+        match standing(window, "the question", cx).await {
+            Some((width, height, asked)) => {
+                if let Err(error) = write_png(path, width, height, &asked) {
+                    eprintln!("shot: {error}");
+                    holds = false;
+                } else {
+                    println!("shot: {width}x{height} written to {}", path.display());
+                }
+                // The same window, read before: what stands dimmed now stood undimmed then.
+                match before.filter(|(w, h, _)| (*w, *h) == (width, height)) {
+                    Some((_, _, before)) => {
+                        let (darker, lighter, sampled) = dimmed(&before, &asked, width, height);
+                        // Nearly every edge pixel darker, and none lighter. A picture of the window as it
+                        // stood, with the question not on screen, has no pixel darker.
+                        let under = sampled > 0 && darker * 10 >= sampled * 9 && lighter == 0;
+                        println!(
+                            "ask: the question on screen: the window stands under its scrim, {darker} of {sampled} pixels along its edges darker, {lighter} lighter"
+                        );
+                        if !under {
+                            eprintln!("ask: FAIL: the window does not stand under the question's scrim");
+                            holds = false;
+                        }
+                    }
+                    None => {
+                        eprintln!("ask: FAIL: the window was not read before the question, so nothing says the question is on screen");
+                        holds = false;
+                    }
+                }
+            }
+            None => {
+                eprintln!("ask: FAIL: the question was not read on screen");
+                holds = false;
+            }
+        }
+    }
+    // The question put away without an answer: nothing goes anywhere.
+    match window.update(cx, |editor, _, cx| editor.put_away(cx)) {
+        Ok(Ok(())) => println!("ask: the question put away without an answer, the window and what is open as they were"),
+        Ok(Err(error)) => {
+            eprintln!("ask: FAIL: {error:#}");
+            holds = false;
+        }
+        Err(error) => {
+            eprintln!("ask: the window is gone: {error}");
+            return 1;
+        }
+    }
+    println!("ask: {}", if holds { "PASS" } else { "FAIL" });
+    i32::from(!holds)
+}
+
+/// How the window's edges stand between two pictures of it: of the pixels sampled along its left and right
+/// edges, where a question's card does not reach, how many are darker in the second picture, how many
+/// lighter, and how many were sampled.
+fn dimmed(before: &[u8], after: &[u8], width: i32, height: i32) -> (usize, usize, usize) {
+    let (mut darker, mut lighter, mut sampled) = (0, 0, 0);
+    // Four pixels in from either edge, one every eight down.
+    for x in [4, width - 5] {
+        for y in (4..height - 4).step_by(8) {
+            let at = ((y * width + x) * 4) as usize;
+            let (was, stands) = (&before[at..at + 3], &after[at..at + 3]);
+            // A channel may round by one; four is a dimming and not a rounding.
+            sampled += 1;
+            darker += usize::from(shade(stands) <= shade(was) - 4);
+            lighter += usize::from(shade(stands) >= shade(was) + 4);
+        }
+    }
+    (darker, lighter, sampled)
+}
+
+/// A pixel's brightness, as the eye weighs red, green and blue. The picture came back blue, green, red.
+fn shade(bgr: &[u8]) -> i32 {
+    (i32::from(bgr[2]) * 30 + i32::from(bgr[1]) * 59 + i32::from(bgr[0]) * 11) / 100
 }
 
 /// Holds the window against each moment of the animation on show in turn: the canvas must show what the
@@ -1117,4 +1212,63 @@ fn write_png(path: &Path, width: i32, height: i32, bgrx: &[u8]) -> Result<(), St
         .collect();
     image::save_buffer(path, &rgb, width as u32, height as u32, image::ColorType::Rgb8)
         .map_err(|error| format!("write {}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dimmed, shade};
+
+    /// A picture of a window, as the window comes back: eight pixels of `edge` down either side and `middle`
+    /// between them, blue, green, red and a pad byte for each.
+    fn picture(width: i32, height: i32, edge: [u8; 3], middle: [u8; 3]) -> Vec<u8> {
+        (0..height)
+            .flat_map(|_| {
+                (0..width).map(move |x| {
+                    if x < 8 || x >= width - 8 {
+                        edge
+                    } else {
+                        middle
+                    }
+                })
+            })
+            .flat_map(|bgr| [bgr[0], bgr[1], bgr[2], 0])
+            .collect()
+    }
+
+    #[test]
+    fn the_eye_weighs_green_more_than_red_and_red_more_than_blue() {
+        assert_eq!(shade(&[0, 0, 255]), 76);
+        assert_eq!(shade(&[0, 255, 0]), 150);
+        assert_eq!(shade(&[255, 0, 0]), 28);
+    }
+
+    #[test]
+    fn a_window_dimmed_along_its_edges_stands_under_a_scrim() {
+        let white = [255, 255, 255];
+        let black = [0, 0, 0];
+        let stood = picture(1280, 800, white, black);
+        // A third of the way to black, as the scrim takes a light window; the card between stays light.
+        let asked = picture(1280, 800, [170, 170, 170], [248, 248, 248]);
+        let (darker, lighter, sampled) = dimmed(&stood, &asked, 1280, 800);
+        assert_eq!((darker, lighter), (sampled, 0));
+        // Four pixels in from either edge, one every eight down.
+        assert_eq!(sampled, 2 * (4..796).step_by(8).count());
+    }
+
+    #[test]
+    fn the_window_as_it_stood_is_not_under_a_scrim() {
+        let stood = picture(1280, 800, [255, 255, 255], [0, 0, 0]);
+        // The same picture twice, as a window read before its question came on screen.
+        assert_eq!(dimmed(&stood, &stood, 1280, 800), (0, 0, 198));
+        // Changed between its edges only, as by something that is no scrim: a card, a toast.
+        let changed = picture(1280, 800, [255, 255, 255], [255, 255, 255]);
+        assert_eq!(dimmed(&stood, &changed, 1280, 800), (0, 0, 198));
+        // A channel rounded by one is no dimming.
+        let rounded = picture(1280, 800, [254, 254, 254], [0, 0, 0]);
+        assert_eq!(dimmed(&stood, &rounded, 1280, 800), (0, 0, 198));
+        // Lighter is not under a scrim either.
+        let lit = picture(640, 400, [0, 0, 0], [0, 0, 0]);
+        let lit_er = picture(640, 400, [60, 60, 60], [0, 0, 0]);
+        assert_eq!(dimmed(&lit, &lit_er, 640, 400), (0, 98, 98));
+    }
 }
