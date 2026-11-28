@@ -9,3 +9,4 @@ pub mod panels;
 pub mod settings;
 #[cfg(target_os = "linux")]
 pub mod shot;
+pub mod slice;

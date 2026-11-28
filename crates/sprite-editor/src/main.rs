@@ -1,11 +1,31 @@
 //! Starts the sprite editor.
 
+use std::time::Instant;
+
 use ely_core::Assets;
 use gpui::{prelude::*, App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use sprite_editor::{args, i18n, keys, settings};
+use sprite_editor::{args, i18n, keys, settings, slice};
 
 fn main() {
-    let args = args::Args::parse().unwrap_or_else(|error| {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    // The subcommand needs no display, so it runs before the editor starts a graphical session.
+    if words.first().is_some_and(|word| word == "slice") {
+        let args = args::SliceArgs::from(words.into_iter().skip(1)).unwrap_or_else(|error| {
+            eprintln!("{error:#}\n\n{}", args::SliceArgs::USAGE);
+            std::process::exit(2);
+        });
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+        let started = Instant::now();
+        match slice::run(&args) {
+            Ok(sliced) => slice::report(&sliced, started),
+            Err(error) => {
+                eprintln!("sprite-editor: {error:#}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    let args = args::Args::from(words).unwrap_or_else(|error| {
         eprintln!("{}\n\n{}", error, args::Args::USAGE);
         std::process::exit(2);
     });

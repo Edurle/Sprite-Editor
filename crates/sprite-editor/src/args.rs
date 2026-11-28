@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
+use sprite_core::DEFAULT_TEMPLATE;
 
 /// How the editor starts.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -24,11 +25,6 @@ pub struct Args {
 impl Args {
     /// How to call the editor.
     pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify]] [--perf SECONDS] [--size WxH]";
-
-    /// Reads the process arguments.
-    pub fn parse() -> Result<Self> {
-        Self::from(std::env::args().skip(1))
-    }
 
     /// Reads arguments from `words`.
     pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
@@ -81,9 +77,90 @@ fn parse_size(text: &str) -> Result<(f32, f32)> {
     Ok((parse(w)?, parse(h)?))
 }
 
+/// What `sprite-editor slice` is asked: cut a sheet and write its frames out, with no window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliceArgs {
+    /// The sheet to cut.
+    pub sheet: PathBuf,
+    /// The folder to write the frames and the index into. It is made when it is not there.
+    pub out: PathBuf,
+    /// Regions under this many pixels are no frame.
+    pub min_area: u32,
+    /// How far each channel of a pixel may be from the paper or the key colour.
+    pub tolerance: u8,
+    /// Whether to write only what each slice holds, and not the whole slice.
+    pub trim: bool,
+    /// How the files are named.
+    pub name: String,
+}
+
+impl Default for SliceArgs {
+    fn default() -> Self {
+        Self {
+            sheet: PathBuf::new(),
+            out: PathBuf::new(),
+            min_area: 64,
+            tolerance: 0,
+            trim: false,
+            name: DEFAULT_TEMPLATE.to_string(),
+        }
+    }
+}
+
+impl SliceArgs {
+    /// How to call the subcommand.
+    pub const USAGE: &str = "Usage: sprite-editor slice SHEET --out DIR [--min-area N] [--tolerance N] [--trim] [--name TEMPLATE]";
+
+    /// Reads the subcommand's arguments from `words`: those after the word `slice`.
+    pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
+        let mut args = Self::default();
+        let mut words = words.into_iter();
+        while let Some(word) = words.next() {
+            let mut value = |option: &'static str| -> Result<String> {
+                words
+                    .next()
+                    .with_context(|| format!("{option} needs a value"))
+            };
+            let number = |option: &'static str, text: String| -> Result<u32> {
+                text.parse()
+                    .with_context(|| format!("{option} {text:?} is not a whole number"))
+            };
+            match word.as_str() {
+                "--out" => args.out = PathBuf::from(value("--out")?),
+                "--min-area" => {
+                    let text = value("--min-area")?;
+                    args.min_area = number("--min-area", text)?;
+                }
+                "--tolerance" => {
+                    let text = value("--tolerance")?;
+                    args.tolerance = u8::try_from(number("--tolerance", text)?)
+                        .context("--tolerance lies between 0 and 255")?;
+                }
+                "--trim" => args.trim = true,
+                "--name" => {
+                    args.name = value("--name")?;
+                    sprite_core::export::check_template(&args.name)?;
+                }
+                option if option.starts_with('-') => bail!("unknown option {option}"),
+                sheet if args.sheet.as_os_str().is_empty() => args.sheet = PathBuf::from(sheet),
+                _ => bail!("two sheets given; slice cuts one"),
+            }
+        }
+        if args.sheet.as_os_str().is_empty() {
+            bail!("slice needs the sheet to cut");
+        }
+        if args.out.as_os_str().is_empty() {
+            bail!("slice needs --out, the folder to write to");
+        }
+        Ok(args)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Args;
+    use super::{Args, SliceArgs};
+    use sprite_core::DEFAULT_TEMPLATE;
+    use std::path::Path;
 
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
@@ -92,9 +169,9 @@ mod tests {
     #[test]
     fn a_sheet_and_options_are_read() {
         let args = Args::from(words("a.png --scale 4 --shot out.png --verify --size 3840x2160")).expect("valid");
-        assert_eq!(args.path.as_deref(), Some(std::path::Path::new("a.png")));
+        assert_eq!(args.path.as_deref(), Some(Path::new("a.png")));
         assert_eq!(args.scale, Some(4.0));
-        assert_eq!(args.shot.as_deref(), Some(std::path::Path::new("out.png")));
+        assert_eq!(args.shot.as_deref(), Some(Path::new("out.png")));
         assert!(args.verify);
         assert_eq!(args.size, Some((3840.0, 2160.0)));
     }
@@ -115,6 +192,45 @@ mod tests {
             "--perf",
         ] {
             let error = Args::from(words(text)).expect_err(text);
+            assert!(!error.to_string().is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_slice_subcommand_reads_a_sheet_and_its_options() {
+        let args = SliceArgs::from(words("a.png --out frames")).expect("valid");
+        assert_eq!(
+            args,
+            SliceArgs {
+                sheet: "a.png".into(),
+                out: "frames".into(),
+                ..SliceArgs::default()
+            }
+        );
+        assert_eq!(SliceArgs::default().name, DEFAULT_TEMPLATE);
+
+        let args = SliceArgs::from(words(
+            "a.png --out frames --min-area 8 --tolerance 3 --trim --name {index:03}",
+        ))
+        .expect("valid");
+        assert_eq!((args.min_area, args.tolerance, args.trim), (8, 3, true));
+        assert_eq!(args.name, "{index:03}");
+    }
+
+    #[test]
+    fn the_slice_subcommand_refuses_what_it_cannot_cut() {
+        for text in [
+            "",
+            "a.png",
+            "--out frames",
+            "a.png b.png --out frames",
+            "a.png --out",
+            "a.png --out frames --min-area many",
+            "a.png --out frames --tolerance 300",
+            "a.png --out frames --name {nope}",
+            "a.png --out frames --nonsense",
+        ] {
+            let error = SliceArgs::from(words(text)).expect_err(text);
             assert!(!error.to_string().is_empty(), "{text}");
         }
     }

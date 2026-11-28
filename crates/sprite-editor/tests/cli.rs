@@ -1,0 +1,270 @@
+//! The `slice` subcommand, run as a program: with no window and no display.
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+
+use sprite_core::{
+    Background, Document, ExportOptions, FrameSize, SheetImage, SliceParams, colour::Colour,
+    export, rect::Rect,
+};
+
+/// The program under test, as cargo built it.
+const PROGRAM: &str = env!("CARGO_BIN_EXE_sprite-editor");
+
+/// The paper of the test sheet.
+const PAPER: Colour = Colour::rgb(0x66, 0xFF, 0x66);
+/// The colour of its frames.
+const KEY: Colour = Colour::rgb(0xFF, 0x00, 0xFF);
+/// The colour of the sprites in them.
+const INK: Colour = Colour::rgb(0x20, 0x40, 0x80);
+
+/// The frames of the test sheet.
+const FRAMES: [Rect; 3] = [
+    Rect::new(3, 3, 10, 8),
+    Rect::new(16, 3, 10, 8),
+    Rect::new(29, 3, 10, 8),
+];
+
+/// A path for a scratch file; each call gives a new one.
+fn scratch(name: &str) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "sprite-editor-cli-{}-{n}-{name}",
+        std::process::id()
+    ))
+}
+
+/// An empty folder nothing else uses.
+fn folder(name: &str) -> PathBuf {
+    let dir = scratch(name);
+    std::fs::create_dir_all(&dir).expect("make a folder");
+    dir
+}
+
+/// `image` written to a PNG called `name` in a folder of its own; its path.
+fn png_file(image: &SheetImage, name: &str) -> PathBuf {
+    let path = folder(name).join(name);
+    let png = image::RgbaImage::from_fn(image.w as u32, image.h as u32, |x, y| {
+        let at = ((y as i32 * image.w + x as i32) * 4) as usize;
+        image::Rgba([image.bgra[at + 2], image.bgra[at + 1], image.bgra[at], 255])
+    });
+    png.save(&path).expect("write a PNG");
+    path
+}
+
+/// `sheet()` written to a PNG called `hero.png`.
+fn sheet_file() -> PathBuf {
+    png_file(&sheet(), "hero.png")
+}
+
+/// Paints `rect` of `image` with `colour`.
+fn paint(image: &mut SheetImage, rect: Rect, colour: Colour) {
+    for y in rect.y..rect.bottom() {
+        for x in rect.x..rect.right() {
+            let at = ((y * image.w + x) * 4) as usize;
+            image.bgra[at..at + 4].copy_from_slice(&colour.0);
+        }
+    }
+}
+
+/// The test sheet: three frames of key colour on paper, a blob of ink in each.
+fn sheet() -> SheetImage {
+    let mut image = SheetImage::new(50, 20);
+    paint(&mut image, Rect::new(0, 0, 50, 20), PAPER);
+    for at in FRAMES {
+        paint(&mut image, at, KEY);
+        paint(&mut image, Rect::new(at.x + 2, at.y + 2, 4, 4), INK);
+    }
+    image
+}
+
+/// Runs the program with these arguments.
+fn program(words: &[&str]) -> Output {
+    Command::new(PROGRAM)
+        .args(words)
+        .output()
+        .expect("the program runs")
+}
+
+/// What the program said on its way out.
+fn said(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// The names of the files in `dir`, sorted.
+fn files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("a folder")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The bytes of every file in `dir`, by name.
+fn bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    files(dir)
+        .into_iter()
+        .map(|name| {
+            let bytes = std::fs::read(dir.join(&name)).expect("read a file");
+            (name, bytes)
+        })
+        .collect()
+}
+
+/// Cuts `sheet` into a fresh folder with these extra arguments; the folder and what the program said.
+fn cut(sheet: &Path, extra: &[&str]) -> (PathBuf, String) {
+    let out = folder("frames");
+    let mut words = vec![
+        "slice",
+        sheet.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    words.extend(extra.iter().copied());
+    let output = program(&words);
+    assert!(output.status.success(), "{}", said(&output));
+    (out, said(&output))
+}
+
+/// What the same cut writes through the core alone.
+fn core_bytes(options: ExportOptions) -> Vec<(String, Vec<u8>)> {
+    let image = sheet();
+    let background = Background::detect(&image).expect("a background");
+    let document =
+        Document::sliced(Arc::new(image), background, SliceParams::default()).expect("a document");
+    let dir = folder("core");
+    export::run(
+        &document,
+        &dir,
+        &options,
+        export::SheetName {
+            file: "hero.png",
+            stem: "hero",
+        },
+    )
+    .expect("written out");
+    let written = bytes(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    written
+}
+
+#[test]
+fn slice_writes_a_png_a_frame_and_an_index_with_no_window() {
+    let sheet = sheet_file();
+    let (out, said) = cut(&sheet, &[]);
+
+    assert_eq!(
+        files(&out),
+        [
+            "hero.json",
+            "hero_0001.png",
+            "hero_0002.png",
+            "hero_0003.png"
+        ]
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("hero.json")).expect("read")).expect("JSON");
+    assert_eq!(json["image"], "hero.png");
+    assert_eq!(json["size"], serde_json::json!([50, 20]));
+    assert_eq!(json["slices"].as_array().map(Vec::len), Some(3));
+    assert!(said.contains("3 frames written to"), "{said}");
+
+    let _ = std::fs::remove_dir_all(sheet.parent().unwrap());
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn the_command_line_and_the_core_write_the_same_bytes() {
+    let sheet = sheet_file();
+    let cases: [(&[&str], ExportOptions); 3] = [
+        (&[], ExportOptions::default()),
+        (
+            &["--trim"],
+            ExportOptions {
+                size: FrameSize::Trim,
+                ..ExportOptions::default()
+            },
+        ),
+        (
+            &["--name", "{stem}_{index:03}"],
+            ExportOptions {
+                template: "{stem}_{index:03}".to_string(),
+                ..ExportOptions::default()
+            },
+        ),
+    ];
+    for (extra, options) in cases {
+        let (out, _) = cut(&sheet, extra);
+        assert_eq!(bytes(&out), core_bytes(options), "{extra:?}");
+        let _ = std::fs::remove_dir_all(&out);
+    }
+    let _ = std::fs::remove_dir_all(sheet.parent().unwrap());
+}
+
+#[test]
+fn the_minimum_area_reaches_the_cut() {
+    // A speck of three pixels of ink beside the frames: too small to be a frame by default.
+    let mut specked = sheet();
+    paint(&mut specked, Rect::new(44, 4, 2, 1), INK);
+    paint(&mut specked, Rect::new(44, 5, 1, 1), INK);
+    let sheet = png_file(&specked, "specked.png");
+
+    let (out, said) = cut(&sheet, &[]);
+    assert_eq!(files(&out).len(), 4, "three frames and the index");
+    assert!(said.contains("1 regions too small left out"), "{said}");
+    let _ = std::fs::remove_dir_all(&out);
+
+    let (out, said) = cut(&sheet, &["--min-area", "3"]);
+    assert_eq!(files(&out).len(), 5, "the speck is a frame now");
+    assert!(said.contains("4 frames written to"), "{said}");
+
+    let _ = std::fs::remove_dir_all(sheet.parent().unwrap());
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn what_cannot_be_cut_says_why_and_fails() {
+    let out = scratch("nowhere");
+    let absent = scratch("absent.png");
+    let missing = program(&[
+        "slice",
+        absent.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(
+        said(&missing).contains("could not read the sheet"),
+        "{}",
+        said(&missing)
+    );
+
+    for words in [
+        vec!["slice"],
+        vec!["slice", "a.png"],
+        vec!["slice", "a.png", "--out"],
+        vec!["slice", "a.png", "--out", "frames", "--nonsense"],
+        vec!["slice", "a.png", "--out", "frames", "--name", "{nope}"],
+    ] {
+        let refused = program(&words);
+        assert_eq!(refused.status.code(), Some(2), "{words:?}");
+        assert!(
+            said(&refused).contains("Usage: sprite-editor slice"),
+            "{words:?}: {}",
+            said(&refused)
+        );
+    }
+}
