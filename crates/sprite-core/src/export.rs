@@ -1,0 +1,712 @@
+//! Writing the slices out: one PNG a slice, and a file saying where in the sheet each came from.
+
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context as _, Result, bail};
+use opencv::{
+    core::{Mat, Vec4b, Vector},
+    imgcodecs,
+};
+use serde::Serialize;
+
+use crate::{
+    SheetImage, background::Background, colour::Matcher, document::Document, rect::Rect, slicer,
+};
+
+/// What files are named when nothing else is asked.
+pub const DEFAULT_TEMPLATE: &str = "{stem}_{index:04}";
+
+/// How large the picture of a slice is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameSize {
+    /// The whole slice, so a sprite stays where it stood in its frame.
+    #[default]
+    Keep,
+    /// Only what the slice holds.
+    Trim,
+}
+
+/// How a document is written out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportOptions {
+    pub size: FrameSize,
+    /// How the files are named; see [`check_template`].
+    pub template: String,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            size: FrameSize::Keep,
+            template: DEFAULT_TEMPLATE.to_string(),
+        }
+    }
+}
+
+/// The picture of one slice: its pixels with the key colour and the paper made transparent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub w: i32,
+    pub h: i32,
+    /// Blue, green, red, alpha, a row at a time.
+    pub bgra: Vec<u8>,
+    /// What the slice holds, counted from the picture's corner; empty when it holds nothing.
+    pub content: Rect,
+}
+
+impl Frame {
+    /// The same picture cut down to what it holds; `None` when it holds nothing.
+    pub fn trimmed(&self) -> Option<Frame> {
+        let content = self.content;
+        if content.is_empty() {
+            return None;
+        }
+        let mut bgra = Vec::with_capacity((content.area() * 4) as usize);
+        for y in content.y..content.bottom() {
+            let from = ((y * self.w + content.x) * 4) as usize;
+            bgra.extend_from_slice(&self.bgra[from..from + (content.w * 4) as usize]);
+        }
+        Some(Frame {
+            w: content.w,
+            h: content.h,
+            bgra,
+            content: Rect::new(0, 0, content.w, content.h),
+        })
+    }
+
+    /// The pixel at (`x`, `y`), blue first; `None` outside the picture.
+    pub fn pixel(&self, x: i32, y: i32) -> Option<[u8; 4]> {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return None;
+        }
+        let at = ((y * self.w + x) * 4) as usize;
+        Some([
+            self.bgra[at],
+            self.bgra[at + 1],
+            self.bgra[at + 2],
+            self.bgra[at + 3],
+        ])
+    }
+}
+
+/// The pixel of `image` at (`x`, `y`), which must lie on it.
+fn pixel(image: &SheetImage, x: i32, y: i32) -> [u8; 4] {
+    image.pixel(x, y).expect("the caller keeps to the sheet")
+}
+
+/// The box of key colour inside `rect`, counted from the rect's corner; `None` when the sheet or the rect has none.
+pub fn key_box(image: &SheetImage, background: &Background, rect: Rect) -> Option<Rect> {
+    let key = Matcher::new(background.key?, background.tolerance);
+    let rect = rect.clip_to(image.rect());
+    let mut found: Option<Rect> = None;
+    for y in rect.y..rect.bottom() {
+        for x in rect.x..rect.right() {
+            if key.matches(pixel(image, x, y)) {
+                let at = Rect::new(x, y, 1, 1);
+                found = Some(found.map_or(at, |found| found.union(at)));
+            }
+        }
+    }
+    found.map(|found| found.translated(-rect.x, -rect.y))
+}
+
+/// The picture of the slice `rect` of `image`. `key` is the box of key colour in it, as [`key_box`] counts it.
+///
+/// A pixel is shown when it is not key colour, and either lies in the box of key colour or is not paper. So the
+/// paper's own colour stays where it is a sprite's outline, and an effect hanging past the frame stays too.
+pub fn frame(image: &SheetImage, background: &Background, rect: Rect, key: Option<Rect>) -> Frame {
+    let rect = rect.clip_to(image.rect());
+    let (w, h) = (rect.w.max(0), rect.h.max(0));
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let paper = Matcher::new(background.sheet, background.tolerance);
+    let key_colour = background
+        .key
+        .map(|key| Matcher::new(key, background.tolerance));
+    let mut content: Option<Rect> = None;
+    for y in 0..h {
+        for x in 0..w {
+            let from = pixel(image, rect.x + x, rect.y + y);
+            let is_key = key_colour.is_some_and(|key| key.matches(from));
+            let in_frame = key.is_some_and(|key| key.contains(x, y));
+            let shown = !is_key && (in_frame || !paper.matches(from)) && from[3] != 0;
+            let to = ((y * w + x) * 4) as usize;
+            bgra[to..to + 3].copy_from_slice(&from[..3]);
+            bgra[to + 3] = if shown { from[3] } else { 0 };
+            if shown {
+                let at = Rect::new(x, y, 1, 1);
+                content = Some(content.map_or(at, |content| content.union(at)));
+            }
+        }
+    }
+    Frame {
+        w,
+        h,
+        bgra,
+        content: content.unwrap_or_default(),
+    }
+}
+
+/// What a template may say about one slice.
+struct Tokens<'a> {
+    stem: &'a str,
+    index: usize,
+    row: usize,
+    col: usize,
+}
+
+/// `value` in decimals, padded with zeros to `width` when it has one.
+fn padded(value: usize, width: Option<usize>) -> String {
+    match width {
+        Some(width) => format!("{value:0width$}"),
+        None => value.to_string(),
+    }
+}
+
+/// `template` with its tokens filled in: `{stem}`, `{index}`, `{row}` and `{col}`, each followed by `:0` and a
+/// width to be padded with zeros, as in `{index:04}`.
+fn render(template: &str, tokens: &Tokens) -> Result<String> {
+    let mut out = String::with_capacity(template.len() + 8);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let close = after
+            .find('}')
+            .with_context(|| format!("{template:?} has a {{ with no }} after it"))?;
+        let token = &after[..close];
+        let (name, pad) = token.split_once(':').unwrap_or((token, ""));
+        let width = || -> Result<Option<usize>> {
+            match pad {
+                "" => Ok(None),
+                _ => pad
+                    .strip_prefix('0')
+                    .and_then(|zeros| zeros.parse::<usize>().ok())
+                    .filter(|width| *width > 0)
+                    .map(Some)
+                    .with_context(|| {
+                        format!(
+                            "{template:?}: to pad {name}, write :0 and a width, as in {name}:04"
+                        )
+                    }),
+            }
+        };
+        let value = match name {
+            "stem" => {
+                if !pad.is_empty() {
+                    bail!("{template:?}: stem takes no width");
+                }
+                tokens.stem.to_string()
+            }
+            "index" => padded(tokens.index, width()?),
+            "row" => padded(tokens.row, width()?),
+            "col" => padded(tokens.col, width()?),
+            other => bail!("{template:?}: {{{other}}} is no token; stem, index, row and col are"),
+        };
+        out.push_str(&value);
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Whether `template` can name a file; see [`render`] for what it may say.
+pub fn check_template(template: &str) -> Result<()> {
+    if template.trim().is_empty() {
+        bail!("the name template is empty");
+    }
+    render(
+        template,
+        &Tokens {
+            stem: "stem",
+            index: 1,
+            row: 1,
+            col: 1,
+        },
+    )?;
+    Ok(())
+}
+
+/// The file name of every slice without its extension, in the order of the document.
+///
+/// A slice with a name of its own goes by it. Otherwise the template does, with the slice's place in the reading
+/// order, its row and its column, each counted from one.
+pub fn names(doc: &Document, template: &str, stem: &str) -> Result<Vec<String>> {
+    let rects: Vec<Rect> = doc.slices.iter().map(|slice| slice.rect).collect();
+    let (mut rows, mut cols) = (vec![0usize; rects.len()], vec![0usize; rects.len()]);
+    for (row, members) in slicer::rows(&rects).into_iter().enumerate() {
+        for (col, index) in members.into_iter().enumerate() {
+            rows[index] = row;
+            cols[index] = col;
+        }
+    }
+    let mut names = Vec::with_capacity(rects.len());
+    for (index, slice) in doc.slices.iter().enumerate() {
+        let name = match &slice.name {
+            Some(name) => name.trim().to_string(),
+            None => render(
+                template,
+                &Tokens {
+                    stem,
+                    index: index + 1,
+                    row: rows[index] + 1,
+                    col: cols[index] + 1,
+                },
+            )?,
+        };
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+            bail!("{name:?} is no name for a file");
+        }
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// The sheet a document was opened from, as its files are named after it.
+pub struct SheetName<'a> {
+    /// The sheet's file name, as the index records it.
+    pub file: &'a str,
+    /// The file name without its extension, as the index file is named.
+    pub stem: &'a str,
+}
+
+/// What writing a document out came to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportReport {
+    /// The folder written to.
+    pub dir: PathBuf,
+    /// Each slice's picture in the order of the document; `None` where a slice holds nothing and was cut to it.
+    pub frames: Vec<Option<PathBuf>>,
+    /// The file saying where in the sheet each slice lies.
+    pub index: PathBuf,
+}
+
+/// What the index file holds.
+#[derive(Serialize)]
+struct Index<'a> {
+    image: &'a str,
+    size: [i32; 2],
+    slices: Vec<Entry<'a>>,
+}
+
+/// One slice in the index file.
+#[derive(Serialize)]
+struct Entry<'a> {
+    name: &'a str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    /// What the slice holds, counted from the slice's corner.
+    content: [i32; 4],
+}
+
+/// Writes every slice of `doc` under `dir` as a PNG, and beside them a file saying where in the sheet each lies.
+///
+/// The same document, options and sheet give the same bytes every time, so the command line and the window agree.
+pub fn run(
+    doc: &Document,
+    dir: &Path,
+    options: &ExportOptions,
+    sheet: SheetName,
+) -> Result<ExportReport> {
+    check_template(&options.template)?;
+    let names = names(doc, &options.template, sheet.stem)?;
+    let mut seen = HashSet::new();
+    for name in &names {
+        if !seen.insert(name) {
+            bail!("two slices would both be written as {name}.png");
+        }
+    }
+    fs::create_dir_all(dir).with_context(|| format!("could not make {}", dir.display()))?;
+
+    let mut frames = Vec::with_capacity(names.len());
+    let mut entries = Vec::with_capacity(names.len());
+    let places = doc.slices.iter().zip(names.iter().map(String::as_str));
+    for (index, (slice, name)) in places.enumerate() {
+        let mut picture = frame(&doc.source, &doc.background, slice.rect, doc.key_box(index));
+        // Counted from the slice's corner, whatever is cut off the picture.
+        let held = picture.content;
+        let entry = Entry {
+            name,
+            x: slice.rect.x,
+            y: slice.rect.y,
+            w: slice.rect.w,
+            h: slice.rect.h,
+            content: [held.x, held.y, held.w, held.h],
+        };
+        if options.size == FrameSize::Trim {
+            match picture.trimmed() {
+                Some(trimmed) => picture = trimmed,
+                None => {
+                    entries.push(entry);
+                    frames.push(None);
+                    continue;
+                }
+            }
+        }
+        let path = dir.join(format!("{name}.png"));
+        write_png(&path, &picture)?;
+        frames.push(Some(path));
+        entries.push(entry);
+    }
+
+    let index = Index {
+        image: sheet.file,
+        size: [doc.source.w, doc.source.h],
+        slices: entries,
+    };
+    let index_path = dir.join(format!("{}.json", sheet.stem));
+    let mut json = serde_json::to_string_pretty(&index)?;
+    json.push('\n');
+    fs::write(&index_path, json)
+        .with_context(|| format!("could not write {}", index_path.display()))?;
+    Ok(ExportReport {
+        dir: dir.to_path_buf(),
+        frames,
+        index: index_path,
+    })
+}
+
+/// Writes `picture` to `path` as a PNG.
+fn write_png(path: &Path, picture: &Frame) -> Result<()> {
+    let view = Mat::new_rows_cols_with_bytes::<Vec4b>(picture.h, picture.w, &picture.bgra)
+        .context("the picture's pixels do not match its size")?;
+    let written = imgcodecs::imwrite(path, &view, &Vector::new())
+        .with_context(|| format!("could not write {}", path.display()))?;
+    if !written {
+        bail!("could not write {}", path.display());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf, sync::Arc};
+
+    use super::{
+        DEFAULT_TEMPLATE, ExportOptions, FrameSize, SheetName, check_template, frame, names, run,
+    };
+    use crate::{
+        SheetImage,
+        background::Background,
+        document::Document,
+        rect::Rect,
+        slicer::SliceParams,
+        testkit::{self, INK, KEY, PAPER},
+    };
+
+    const HERO: SheetName = SheetName {
+        file: "hero.png",
+        stem: "hero",
+    };
+
+    /// A sheet of three frames in a row on paper, each with a blob of ink in it.
+    fn sheet() -> crate::SheetImage {
+        let mut image = testkit::sheet(50, 20, PAPER);
+        for at in [
+            Rect::new(3, 3, 10, 8),
+            Rect::new(16, 3, 10, 8),
+            Rect::new(29, 3, 10, 8),
+        ] {
+            testkit::fill(&mut image, at, KEY);
+            testkit::fill(&mut image, Rect::new(at.x + 2, at.y + 2, 4, 4), INK);
+        }
+        image
+    }
+
+    /// `sheet()` as a document.
+    fn document() -> Document {
+        let image = sheet();
+        let background = Background::detect(&image).expect("a background");
+        Document::sliced(Arc::new(image), background, SliceParams::default()).expect("a document")
+    }
+
+    /// A folder nothing else uses.
+    fn scratch() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("sprite-core-export-{}-{n}", std::process::id()))
+    }
+
+    #[test]
+    fn a_frame_shows_what_it_holds_and_nothing_else() {
+        // In the first frame, a pixel of the paper's colour walled in by the frame, and an effect hanging past it.
+        let mut image = sheet();
+        testkit::fill(&mut image, Rect::new(4, 4, 1, 1), PAPER);
+        testkit::fill(&mut image, Rect::new(13, 4, 1, 1), INK);
+        let background = Background::detect(&image).expect("a background");
+        let doc = Document::sliced(Arc::new(image), background, SliceParams::default())
+            .expect("a document");
+
+        assert_eq!(
+            doc.slices[0].rect,
+            Rect::new(3, 3, 11, 8),
+            "the effect hangs past the frame"
+        );
+        assert_eq!(
+            doc.key_box(0),
+            Some(Rect::new(0, 0, 10, 8)),
+            "the key colour stops short of it"
+        );
+        let shown = frame(
+            &doc.source,
+            &doc.background,
+            doc.slices[0].rect,
+            doc.key_box(0),
+        );
+        assert_eq!((shown.w, shown.h), (11, 8));
+        assert_eq!(shown.pixel(2, 2), Some([0x80, 0x40, 0x20, 255]), "ink");
+        assert_eq!(
+            shown.pixel(0, 0),
+            Some([0xFF, 0x00, 0xFF, 0]),
+            "key colour goes"
+        );
+        assert_eq!(
+            shown.pixel(1, 1),
+            Some([0x66, 0xFF, 0x66, 255]),
+            "the paper's colour inside the frame stays"
+        );
+        assert_eq!(
+            shown.pixel(10, 0),
+            Some([0x66, 0xFF, 0x66, 0]),
+            "paper past the frame goes"
+        );
+        assert_eq!(
+            shown.pixel(10, 1),
+            Some([0x80, 0x40, 0x20, 255]),
+            "the effect past the frame stays"
+        );
+        assert_eq!(shown.pixel(11, 0), None);
+        // From the paper's colour inside the frame at (1, 1) to the effect at (10, 1).
+        assert_eq!(shown.content, Rect::new(1, 1, 10, 5));
+
+        let trimmed = shown.trimmed().expect("it holds something");
+        assert_eq!((trimmed.w, trimmed.h), (10, 5));
+        assert_eq!(trimmed.content, Rect::new(0, 0, 10, 5));
+        assert_eq!(trimmed.pixel(9, 0), Some([0x80, 0x40, 0x20, 255]));
+
+        let bare = frame(&doc.source, &doc.background, Rect::new(20, 15, 5, 3), None);
+        assert!(bare.content.is_empty(), "paper alone holds nothing");
+        assert!(bare.bgra.chunks_exact(4).all(|pixel| pixel[3] == 0));
+        assert!(bare.trimmed().is_none());
+    }
+
+    #[test]
+    fn a_sheet_read_without_a_key_colour_shows_what_is_not_paper() {
+        let mut image = testkit::sheet(30, 16, PAPER);
+        testkit::fill(&mut image, Rect::new(3, 3, 8, 6), INK);
+        testkit::fill(&mut image, Rect::new(6, 5, 2, 2), PAPER);
+        let read = Background {
+            key: None,
+            tolerance: 0,
+            ..Background::detect(&image).expect("a background")
+        };
+
+        // Ink with paper enclosed in it: the paper goes, the ink stays, and there is no frame to keep it.
+        let shown = frame(&image, &read, Rect::new(3, 3, 8, 6), None);
+        assert_eq!(shown.pixel(0, 0).map(|pixel| pixel[3]), Some(255));
+        assert_eq!(shown.pixel(3, 2).map(|pixel| pixel[3]), Some(0));
+        assert_eq!(shown.content, Rect::new(0, 0, 8, 6));
+    }
+
+    #[test]
+    fn names_follow_the_template_and_a_name_of_their_own() {
+        let mut doc = document();
+        let cases = [
+            (
+                DEFAULT_TEMPLATE,
+                vec!["hero_0001", "hero_0002", "hero_0003"],
+            ),
+            ("{index}", vec!["1", "2", "3"]),
+            (
+                "{stem}_{row}{col}_{index:03}",
+                vec!["hero_11_001", "hero_12_002", "hero_13_003"],
+            ),
+        ];
+        for (template, expected) in cases {
+            let expected: Vec<String> = expected.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                names(&doc, template, "hero").expect("names"),
+                expected,
+                "{template}"
+            );
+        }
+        assert!(
+            names(&doc, "frame", "hero").is_ok(),
+            "the same name twice is for writing out to refuse"
+        );
+
+        doc.rename(1, Some(" victory ".into())).expect("a slice");
+        assert_eq!(
+            names(&doc, DEFAULT_TEMPLATE, "hero").expect("names"),
+            ["hero_0001", "victory", "hero_0003"]
+        );
+    }
+
+    #[test]
+    fn a_template_says_only_what_is_known() {
+        for good in [
+            DEFAULT_TEMPLATE,
+            "{stem}",
+            "{index}",
+            "{row:02}{col:02}",
+            "plain",
+            "a{stem}b{index:01}c",
+        ] {
+            check_template(good).unwrap_or_else(|error| panic!("{good}: {error}"));
+        }
+        for bad in [
+            "",
+            "  ",
+            "{index",
+            "{}",
+            "{nope}",
+            "{index:4}",
+            "{index:0}",
+            "{stem:02}",
+            "{index:x}",
+        ] {
+            assert!(check_template(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_no_file_name_is_refused() {
+        let mut doc = document();
+        for name in ["a/b", ".."] {
+            doc.rename(0, Some(name.to_string())).expect("a slice");
+            assert!(names(&doc, DEFAULT_TEMPLATE, "hero").is_err(), "{name:?}");
+        }
+        doc.rename(0, Some("   ".into())).expect("a slice");
+        assert_eq!(doc.slices[0].name, None, "a blank name is no name");
+    }
+
+    #[test]
+    fn writing_out_gives_a_png_a_slice_and_an_index() {
+        let doc = document();
+        let dir = scratch();
+        let report = run(&doc, &dir, &ExportOptions::default(), HERO).expect("written");
+
+        assert_eq!(report.dir, dir);
+        assert_eq!(report.index, dir.join("hero.json"));
+        let written: Vec<&PathBuf> = report.frames.iter().flatten().collect();
+        assert_eq!(
+            written
+                .iter()
+                .map(|path| path.file_name().unwrap().to_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["hero_0001.png", "hero_0002.png", "hero_0003.png"]
+        );
+
+        // The index says where each slice lies in the sheet and what it holds.
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report.index).expect("read")).expect("JSON");
+        assert_eq!(json["image"], "hero.png");
+        assert_eq!(json["size"], serde_json::json!([50, 20]));
+        assert_eq!(
+            json["slices"][1],
+            serde_json::json!({
+                "name": "hero_0002", "x": 16, "y": 3, "w": 10, "h": 8, "content": [2, 2, 4, 4]
+            })
+        );
+
+        // The file reads back as it was written.
+        let read = SheetImage::load(written[1]).expect("a PNG");
+        assert_eq!((read.w, read.h), (10, 8));
+        let shown = frame(
+            &doc.source,
+            &doc.background,
+            doc.slices[1].rect,
+            doc.key_box(1),
+        );
+        assert_eq!(read.bgra, shown.bgra);
+
+        // Writing the same document again gives the same bytes.
+        let again = scratch();
+        let repeated = run(&doc, &again, &ExportOptions::default(), HERO).expect("written");
+        for (first, second) in report.frames.iter().zip(&repeated.frames) {
+            let (first, second) = (
+                first.as_ref().expect("written"),
+                second.as_ref().expect("written"),
+            );
+            assert_eq!(
+                fs::read(first).expect("bytes"),
+                fs::read(second).expect("bytes"),
+                "{}",
+                first.display()
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&report.index).expect("bytes"),
+            fs::read_to_string(&repeated.index).expect("bytes")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&again);
+    }
+
+    #[test]
+    fn cutting_to_what_is_held_skips_a_slice_that_holds_nothing() {
+        let mut doc = document();
+        doc.add(Rect::new(20, 14, 6, 4))
+            .expect("a slice over bare paper");
+
+        let dir = scratch();
+        let report = run(
+            &doc,
+            &dir,
+            &ExportOptions {
+                size: FrameSize::Trim,
+                ..ExportOptions::default()
+            },
+            HERO,
+        )
+        .expect("written");
+        assert_eq!(report.frames.len(), 4);
+        assert!(
+            report.frames[3].is_none(),
+            "nothing to write for bare paper"
+        );
+        let cut = SheetImage::load(report.frames[1].as_ref().expect("written")).expect("a PNG");
+        assert_eq!((cut.w, cut.h), (4, 4), "cut down to the ink");
+
+        // The index still says where the whole slice lies, and what it holds inside it.
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report.index).expect("read")).expect("JSON");
+        assert_eq!(json["slices"][1]["w"], 10);
+        assert_eq!(
+            json["slices"][1]["content"],
+            serde_json::json!([2, 2, 4, 4])
+        );
+        assert_eq!(
+            json["slices"][3]["content"],
+            serde_json::json!([0, 0, 0, 0])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_slices_that_would_share_a_file_are_refused() {
+        let mut doc = document();
+        doc.rename(1, Some("hero_0003".into())).expect("a slice");
+        assert!(run(&doc, &scratch(), &ExportOptions::default(), HERO).is_err());
+    }
+
+    #[test]
+    fn a_picture_needs_pixels_enough_for_its_size() {
+        let empty = super::Frame {
+            w: 2,
+            h: 2,
+            bgra: Vec::new(),
+            content: Rect::default(),
+        };
+        let path = scratch();
+        assert!(super::write_png(&path, &empty).is_err());
+        assert!(!path.exists());
+    }
+}

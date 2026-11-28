@@ -6,12 +6,15 @@
 
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use super::{
     SheetImage,
     background::Background,
+    document::Document,
+    export::{self, ExportOptions, SheetName},
     slicer::{self, SliceParams, SliceRun},
 };
 
@@ -128,5 +131,70 @@ fn blue_mary_slices_into_815_whether_or_not_enclosed_lines_cut() {
                 "slicing took {sliced:?}"
             );
         }
+    }
+}
+
+/// Both sheets write out whole, and no picture that comes back shows an opaque pixel of its key colour.
+#[test]
+fn the_samples_write_out_with_no_key_colour_left_showing() {
+    let Some(brodan) = sheet("Brodan") else {
+        return;
+    };
+    let blue = sheet("Blue Mary").expect("the fixtures come together");
+    for (name, image, count) in [("Brodan", brodan, 33), ("Blue Mary", blue, 815)] {
+        let background = Background::detect(&image).expect("a background");
+        let document = Document::sliced(Arc::new(image), background, SliceParams::default())
+            .expect("a document");
+        assert_eq!(document.slices.len(), count);
+
+        let dir = std::env::temp_dir().join(format!(
+            "sprite-core-sample-{}-{}",
+            std::process::id(),
+            name.replace(' ', "-")
+        ));
+        let started = Instant::now();
+        let report = export::run(
+            &document,
+            &dir,
+            &ExportOptions::default(),
+            SheetName {
+                file: "sheet.png",
+                stem: name,
+            },
+        )
+        .expect("written out");
+        println!(
+            "sample: {name}, {:?} to write {count} frames",
+            started.elapsed()
+        );
+
+        let key = document
+            .background
+            .key
+            .expect("the samples have a key colour");
+        for (index, path) in report.frames.iter().enumerate() {
+            let written = SheetImage::load(path.as_ref().expect("a frame")).expect("a PNG");
+            assert_eq!(
+                (written.w, written.h),
+                (document.slices[index].rect.w, document.slices[index].rect.h),
+                "{name}, frame {index}"
+            );
+            for (at, pixel) in written.bgra.chunks_exact(4).enumerate() {
+                assert!(
+                    pixel[3] == 0 || pixel[..3] != key.0[..3],
+                    "{name}, frame {index} shows its key colour at pixel {at}"
+                );
+            }
+        }
+
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report.index).expect("the index reads"))
+                .expect("JSON");
+        assert_eq!(
+            json["size"],
+            serde_json::json!([document.source.w, document.source.h])
+        );
+        assert_eq!(json["slices"].as_array().map(Vec::len), Some(count));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

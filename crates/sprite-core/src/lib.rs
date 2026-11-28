@@ -6,6 +6,8 @@
 
 pub mod background;
 pub mod colour;
+pub mod document;
+pub mod export;
 pub mod image;
 pub mod rect;
 pub mod slicer;
@@ -14,6 +16,8 @@ pub mod viewport;
 
 pub use background::Background;
 pub use colour::Colour;
+pub use document::Document;
+pub use export::{DEFAULT_TEMPLATE, ExportOptions, FrameSize};
 pub use image::SheetImage;
 pub use rect::Rect;
 pub use slicer::{Slice, SliceMode, SliceParams, SliceRun};

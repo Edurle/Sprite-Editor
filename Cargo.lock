@@ -5461,6 +5461,8 @@ dependencies = [
  "anyhow",
  "log",
  "opencv",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

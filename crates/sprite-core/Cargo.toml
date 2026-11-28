@@ -10,3 +10,5 @@ description = "Sprite-sheet logic with no UI dependency: images, slicing, tiles.
 anyhow.workspace = true
 log.workspace = true
 opencv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
