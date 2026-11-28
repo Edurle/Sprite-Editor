@@ -14,7 +14,8 @@ use super::{
     SheetImage,
     background::Background,
     document::Document,
-    export::{self, ExportOptions, SheetName},
+    export::{self, ExportOptions, FrameSize, SheetName},
+    frame::Frame,
     slicer::{self, SliceParams, SliceRun},
 };
 
@@ -196,5 +197,72 @@ fn the_samples_write_out_with_no_key_colour_left_showing() {
         );
         assert_eq!(json["slices"].as_array().map(Vec::len), Some(count));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Frames of the real sheets save as they show and read back the same: one made of a slice, one of the whole sheet.
+#[test]
+fn the_samples_frames_save_as_they_show() {
+    let Some(brodan) = sheet("Brodan") else {
+        return;
+    };
+    let blue = sheet("Blue Mary").expect("the fixtures come together");
+    for (name, image) in [("Brodan", brodan), ("Blue Mary", blue)] {
+        let background = Background::detect(&image).expect("a background");
+        let mut document =
+            Document::sliced(Arc::new(image), background, SliceParams::default()).expect("a document");
+        document.checkpoint();
+        let of_slice = document.frame_from_slice(0, "of a slice".into()).expect("a frame");
+        document.add_frame(of_slice);
+        document.checkpoint();
+        document.add_frame(document.frame_from_sheet("of the sheet".into()).expect("a frame"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "sprite-core-sample-frames-{}-{}",
+            std::process::id(),
+            name.replace(' ', "-")
+        ));
+        let started = Instant::now();
+        let report = export::write_frames(&export::FramePlan::of(&document), &dir, FrameSize::Keep)
+            .expect("written out");
+        println!(
+            "sample: {name}, {:?} to save a frame of a slice and one of the whole sheet, {} x {}",
+            started.elapsed(),
+            document.frames[1].w,
+            document.frames[1].h
+        );
+        assert_eq!(report.frames.len(), 2);
+        for (index, path) in report.frames.iter().enumerate() {
+            let back = Frame::load(path.as_ref().expect("a frame")).expect("a PNG");
+            assert_eq!(
+                back.picture().bgra,
+                document.frames[index].picture().bgra,
+                "{name}, frame {index}"
+            );
+        }
+
+        // The frame of the first slice is what export gives for it, and it is the first frame export writes.
+        let exports = std::env::temp_dir().join(format!(
+            "sprite-core-sample-slices-{}-{}",
+            std::process::id(),
+            name.replace(' ', "-")
+        ));
+        let written = export::run(
+            &document,
+            &exports,
+            &ExportOptions::default(),
+            SheetName {
+                file: "sheet.png",
+                stem: name,
+            },
+        )
+        .expect("written out");
+        assert_eq!(
+            std::fs::read(written.frames[0].as_ref().expect("a frame")).expect("bytes"),
+            std::fs::read(report.frames[0].as_ref().expect("a frame")).expect("bytes"),
+            "{name}: the frame of a slice and the slice's picture are one"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&exports);
     }
 }

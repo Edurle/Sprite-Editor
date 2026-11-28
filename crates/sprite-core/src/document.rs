@@ -1083,7 +1083,7 @@ impl Document {
     /// Calls the frame at `index` `name`, unless that is no name for a file.
     pub fn rename_frame(&mut self, index: usize, name: &str) -> Result<()> {
         let name = name.trim();
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        if !export::is_file_name(name) {
             bail!("{name:?} is no name for a file");
         }
         let frame = self

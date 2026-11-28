@@ -358,6 +358,24 @@ pub fn check_template(template: &str) -> Result<()> {
 /// A slice with a name of its own goes by it. Otherwise the template does, with the slice's place in the reading
 /// order, its row and its column, each counted from one.
 pub fn names(slices: &[Slice], template: &str, stem: &str) -> Result<Vec<String>> {
+    let numbered = numbered(slices);
+    (0..slices.len())
+        .map(|index| one_name(slices, index, &numbered, template, stem))
+        .collect()
+}
+
+/// The file name of the slice at `index` as [`names`] gives it: what a frame made of the slice is called.
+pub fn name_of(
+    slices: &[Slice],
+    index: usize,
+    template: &str,
+    stem: &str,
+) -> Result<String> {
+    one_name(slices, index, &numbered(slices), template, stem)
+}
+
+/// Each slice's row and its column in the reading order, counted from zero.
+fn numbered(slices: &[Slice]) -> (Vec<usize>, Vec<usize>) {
     let rects: Vec<Rect> = slices.iter().map(|slice| slice.rect).collect();
     let (mut rows, mut cols) = (vec![0usize; rects.len()], vec![0usize; rects.len()]);
     for (row, members) in slicer::rows(&rects).into_iter().enumerate() {
@@ -366,26 +384,41 @@ pub fn names(slices: &[Slice], template: &str, stem: &str) -> Result<Vec<String>
             cols[index] = col;
         }
     }
-    let mut names = Vec::with_capacity(rects.len());
-    for (index, slice) in slices.iter().enumerate() {
-        let name = match &slice.name {
-            Some(name) => name.trim().to_string(),
-            None => render(
-                template,
-                &Tokens {
-                    stem,
-                    index: index + 1,
-                    row: rows[index] + 1,
-                    col: cols[index] + 1,
-                },
-            )?,
-        };
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
-            bail!("{name:?} is no name for a file");
-        }
-        names.push(name);
+    (rows, cols)
+}
+
+/// The name of one slice: its own, or the template's with its place, row and column.
+fn one_name(
+    slices: &[Slice],
+    index: usize,
+    numbered: &(Vec<usize>, Vec<usize>),
+    template: &str,
+    stem: &str,
+) -> Result<String> {
+    let slice = slices
+        .get(index)
+        .with_context(|| format!("there is no slice at place {index} to name"))?;
+    let name = match &slice.name {
+        Some(name) => name.trim().to_string(),
+        None => render(
+            template,
+            &Tokens {
+                stem,
+                index: index + 1,
+                row: numbered.0[index] + 1,
+                col: numbered.1[index] + 1,
+            },
+        )?,
+    };
+    if !is_file_name(&name) {
+        bail!("{name:?} is no name for a file");
     }
-    Ok(names)
+    Ok(name)
+}
+
+/// Whether `name` can be a file's name.
+pub(crate) fn is_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
 }
 
 /// The sheet a document was opened from, as its files are named after it.
@@ -524,6 +557,91 @@ pub fn run(
     write(&Plan::of(doc), dir, options, sheet)
 }
 
+/// A document's frames as their writer takes them: a copy of what each shows and its name, so that writing can go
+/// to another thread.
+#[derive(Clone, Debug)]
+pub struct FramePlan {
+    frames: Vec<(String, Picture)>,
+}
+
+impl FramePlan {
+    /// Every frame of `doc`, in their order.
+    pub fn of(doc: &Document) -> Self {
+        Self {
+            frames: (0..doc.frames.len())
+                .filter_map(|index| Self::one(doc, index))
+                .map(|plan| plan.frames)
+                .flatten()
+                .collect(),
+        }
+    }
+
+    /// The frame of `doc` at `index`, when there is one.
+    pub fn one(doc: &Document, index: usize) -> Option<Self> {
+        let frame = doc.frames.get(index)?;
+        Some(Self {
+            frames: vec![(frame.name.clone(), frame.picture())],
+        })
+    }
+
+    /// How many frames it holds.
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+}
+
+/// What writing frames out came to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FramesReport {
+    /// The folder written to.
+    pub dir: PathBuf,
+    /// Each frame's picture in the order of the plan; `None` where a frame shows nothing and was cut to it.
+    pub frames: Vec<Option<PathBuf>>,
+}
+
+/// Writes every frame of `plan` under `dir` as a PNG, by its name: whole, or cut down to what it shows when `size`
+/// says so.
+///
+/// Two frames with one name are refused, and then nothing is written.
+pub fn write_frames(plan: &FramePlan, dir: &Path, size: FrameSize) -> Result<FramesReport> {
+    let mut seen = HashSet::new();
+    for (name, _) in &plan.frames {
+        if !is_file_name(name) {
+            bail!("{name:?} is no name for a file");
+        }
+        if !seen.insert(name.as_str()) {
+            bail!("two frames would both be written as {name}.png");
+        }
+    }
+    fs::create_dir_all(dir).with_context(|| format!("could not make {}", dir.display()))?;
+
+    let mut frames = Vec::with_capacity(plan.frames.len());
+    for (name, picture) in &plan.frames {
+        let cut;
+        let picture = if size == FrameSize::Trim {
+            match picture.trimmed() {
+                Some(trimmed) => {
+                    cut = trimmed;
+                    &cut
+                }
+                None => {
+                    frames.push(None);
+                    continue;
+                }
+            }
+        } else {
+            picture
+        };
+        let path = dir.join(format!("{name}.png"));
+        write_png(&path, picture)?;
+        frames.push(Some(path));
+    }
+    Ok(FramesReport {
+        dir: dir.to_path_buf(),
+        frames,
+    })
+}
+
 /// Writes `picture` to `path` as a PNG.
 pub(crate) fn write_png(path: &Path, picture: &Picture) -> Result<()> {
     let view = Mat::new_rows_cols_with_bytes::<Vec4b>(picture.h, picture.w, &picture.bgra)
@@ -541,13 +659,14 @@ mod tests {
     use std::{fs, path::PathBuf, sync::Arc};
 
     use super::{
-        DEFAULT_TEMPLATE, ExportOptions, FrameSize, SheetName, check_template, names, picture, run,
-        thumbnail,
+        DEFAULT_TEMPLATE, ExportOptions, FramePlan, FrameSize, FramesReport, SheetName, check_template,
+        name_of, names, picture, run, thumbnail, write_frames,
     };
     use crate::{
         SheetImage,
         background::Background,
         document::Document,
+        frame::Frame,
         rect::Rect,
         slicer::SliceParams,
         testkit::{self, INK, KEY, PAPER},
@@ -903,6 +1022,118 @@ mod tests {
             Rect::default(),
             "nothing to show"
         );
+    }
+
+    #[test]
+    fn the_name_of_one_slice_is_its_name_among_all_of_them() {
+        let mut doc = document();
+        doc.rename(1, Some("victory".into())).expect("a slice");
+        let all = names(&doc.slices, DEFAULT_TEMPLATE, "hero").expect("names");
+        for (index, name) in all.iter().enumerate() {
+            assert_eq!(
+                name_of(&doc.slices, index, DEFAULT_TEMPLATE, "hero").expect("a name"),
+                *name,
+                "slice {index}"
+            );
+        }
+        assert_eq!(
+            name_of(&doc.slices, 1, "plain", "hero").expect("a name"),
+            "victory",
+            "a name of its own, whatever the template"
+        );
+        assert!(name_of(&doc.slices, 9, "plain", "hero").is_err(), "no such slice");
+        assert!(name_of(&doc.slices, 0, "{nope}", "hero").is_err(), "no such token");
+    }
+
+    #[test]
+    fn frames_are_written_by_their_names_whole_or_cut_to_what_shows() {
+        let mut doc = document();
+        doc.checkpoint();
+        let frame = doc
+            .frame_from_slice(1, name_of(&doc.slices, 1, DEFAULT_TEMPLATE, "hero").expect("a name"))
+            .expect("a frame");
+        doc.add_frame(frame);
+        let shown = doc.frame_picture(0).expect("a frame").bgra.clone();
+        assert_eq!(FramePlan::of(&doc).len(), 1);
+        assert_eq!(FramePlan::one(&doc, 0).expect("a plan").len(), 1);
+        assert!(FramePlan::one(&doc, 5).is_none());
+
+        // Whole, by the name export would give the slice it was made of: the same bytes, in fact.
+        let dir = scratch();
+        let report = write_frames(&FramePlan::of(&doc), &dir, FrameSize::Keep).expect("written");
+        assert_eq!(
+            report,
+            FramesReport {
+                dir: dir.clone(),
+                frames: vec![Some(dir.join("hero_0002.png"))],
+            }
+        );
+        let back = SheetImage::load(report.frames[0].as_ref().expect("written")).expect("a PNG");
+        assert_eq!(back.bgra, shown, "as it shows");
+        let exports = scratch();
+        fs::create_dir_all(&exports).expect("a folder");
+        run(&doc, &exports, &ExportOptions::default(), HERO).expect("written out");
+        assert_eq!(
+            fs::read(dir.join("hero_0002.png")).expect("bytes"),
+            fs::read(exports.join("hero_0002.png")).expect("bytes"),
+            "what export writes for the slice"
+        );
+
+        // Cut down to what shows: the blob of ink.
+        let cut = scratch();
+        let report = write_frames(&FramePlan::of(&doc), &cut, FrameSize::Trim).expect("written");
+        let trimmed = SheetImage::load(report.frames[0].as_ref().expect("written")).expect("a PNG");
+        assert_eq!((trimmed.w, trimmed.h), (4, 4));
+
+        // Written again, the same bytes.
+        let again = scratch();
+        write_frames(&FramePlan::of(&doc), &again, FrameSize::Keep).expect("written");
+        assert_eq!(
+            fs::read(dir.join("hero_0002.png")).expect("bytes"),
+            fs::read(again.join("hero_0002.png")).expect("bytes")
+        );
+        for dir in [dir, exports, cut, again] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn two_frames_with_one_name_are_refused_and_nothing_is_written() {
+        let mut doc = document();
+        for index in [0, 1] {
+            doc.checkpoint();
+            let frame = doc.frame_from_slice(index, "same".into()).expect("a frame");
+            doc.add_frame(frame);
+        }
+        let dir = scratch();
+        assert!(write_frames(&FramePlan::of(&doc), &dir, FrameSize::Keep).is_err());
+        assert!(!dir.exists(), "refused before anything was made");
+        doc.rename_frame(1, "other").expect("a frame");
+        assert_eq!(
+            write_frames(&FramePlan::of(&doc), &dir, FrameSize::Keep)
+                .expect("written")
+                .frames
+                .len(),
+            2
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_frame_that_shows_nothing_is_cut_to_nothing() {
+        let mut doc = document();
+        doc.checkpoint();
+        doc.add_frame(Frame::new(4, 4, "blank").expect("a frame"));
+        let cut = scratch();
+        let report = write_frames(&FramePlan::of(&doc), &cut, FrameSize::Trim).expect("written");
+        assert_eq!(report.frames, [None]);
+        assert_eq!(fs::read_dir(&cut).expect("a folder").count(), 0, "no file");
+        let whole = scratch();
+        let report = write_frames(&FramePlan::of(&doc), &whole, FrameSize::Keep).expect("written");
+        let blank = SheetImage::load(report.frames[0].as_ref().expect("written")).expect("a PNG");
+        assert!(blank.bgra.chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 0]));
+        let _ = fs::remove_dir_all(cut);
+        let _ = fs::remove_dir_all(whole);
     }
 
     #[test]
