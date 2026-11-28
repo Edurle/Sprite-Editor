@@ -20,7 +20,7 @@ use crate::{
     background::Background,
     colour::Matcher,
     document::Document,
-    palette::{Lookup, Palette},
+    palette::{self, Lookup, Palette},
     rect::Rect,
     slicer::{self, Slice},
 };
@@ -482,6 +482,12 @@ impl Plan {
             palette: doc.palette.clone().filter(|_| doc.indexed),
         }
     }
+
+    /// The palette of what the slices show, kept to `limit` colours: found on a thread of its own, out of the
+    /// document's reach.
+    pub fn palette(&self, limit: usize) -> Palette {
+        palette::of_sheet(&self.source, &self.background, &self.slices, limit)
+    }
 }
 
 /// Writes every slice of `plan` under `dir` as a PNG, and beside them a file saying where in the sheet each lies.
@@ -594,9 +600,18 @@ impl FramePlan {
         })
     }
 
-    /// Whether the pictures are written by a palette's colours, and that palette.
-    pub fn palette(&self) -> Option<&Palette> {
+    /// The palette the pictures are written by, while the document is indexed.
+    pub fn written_by(&self) -> Option<&Palette> {
         self.palette.as_ref()
+    }
+
+    /// The palette of what the frames show, kept to `limit` colours: found on a thread of its own, out of the
+    /// document's reach.
+    pub fn palette(&self, limit: usize) -> Palette {
+        palette::of_shown(
+            self.frames.iter().map(|(_, picture)| picture.bgra.as_slice()),
+            limit,
+        )
     }
 
     /// How many frames it holds.
@@ -1527,7 +1542,18 @@ mod tests {
         doc.checkpoint();
         doc.add_frame(doc.frame_from_slice(0, "hero_0001".into()).expect("a frame"));
         assert!(super::Plan::of(&doc).palette.is_none());
-        assert!(FramePlan::one(&doc, 0).expect("a frame").palette().is_none());
+        assert!(FramePlan::one(&doc, 0).expect("a frame").written_by().is_none());
+        // The lookups made for a thread of their own, out of the document's reach, find what the document finds.
+        for limit in [255, 1] {
+            assert_eq!(
+                super::Plan::of(&doc).palette(limit),
+                doc.palette_of(Source::Sheet, limit)
+            );
+            assert_eq!(
+                FramePlan::of(&doc).palette(limit),
+                doc.palette_of(Source::Frames, limit)
+            );
+        }
         doc.extract_palette(Source::Sheet, 255);
         assert_eq!(doc.palette.as_ref().map(|palette| palette.colours.clone()), Some(vec![INK]));
         assert!(
@@ -1536,10 +1562,10 @@ mod tests {
         );
         assert!(doc.set_indexed(true));
         assert_eq!(super::Plan::of(&doc).palette, doc.palette);
-        assert_eq!(FramePlan::of(&doc).palette(), doc.palette.as_ref());
-        assert_eq!(FramePlan::one(&doc, 0).expect("a frame").palette(), doc.palette.as_ref());
+        assert_eq!(FramePlan::of(&doc).written_by(), doc.palette.as_ref());
+        assert_eq!(FramePlan::one(&doc, 0).expect("a frame").written_by(), doc.palette.as_ref());
         assert!(doc.set_indexed(false));
-        assert!(FramePlan::of(&doc).palette().is_none());
+        assert!(FramePlan::of(&doc).written_by().is_none());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::{
     export,
     frame::Frame,
     paint::{self, Surface},
-    palette::{self, Palette, Source, Tally},
+    palette::{self, Palette, Source},
     rect::Rect,
     slicer::{self, Slice, SliceParams, SliceRun},
     batch::{self, Batch},
@@ -320,11 +320,6 @@ fn write(pixels: &mut [u8], w: i32, rect: Rect, what: &[u8]) {
         let to = ((y * w + rect.x) * 4) as usize;
         pixels[to..to + row.len()].copy_from_slice(row);
     }
-}
-
-/// The pixels of a BGRA buffer, blue, green, red, alpha each.
-fn pixels(bgra: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
-    bgra.chunks_exact(4).map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
 }
 
 /// A layer's pixels as an edit of them sees: what it sets is kept for the step under way, block by block.
@@ -1388,30 +1383,20 @@ impl Document {
     // palette itself changes no pixel until a frame is taken to it.
 
     /// The palette of `source`, kept to `limit` colours: what export shows of the slices, one at a time, or what
-    /// the top layer of each frame shows. Nothing in the document stands otherwise.
+    /// each frame shows. Nothing in the document stands otherwise.
     pub fn palette_of(&self, source: Source, limit: usize) -> Palette {
-        let mut tally = Tally::default();
         match source {
-            Source::Sheet => {
-                for (index, slice) in self.slices.iter().enumerate() {
-                    let picture = export::picture(
-                        &self.source,
-                        &self.background,
-                        slice.rect,
-                        self.key_box(index),
-                    );
-                    tally.count(pixels(&picture.bgra));
-                }
-            }
+            // The boxes of key colour are looked for again: this is for a thread of its own, out of the document's reach.
+            Source::Sheet => palette::of_sheet(&self.source, &self.background, &self.slices, limit),
             Source::Frames => {
-                for frame in &self.frames {
-                    if let Some(layer) = frame.top() {
-                        tally.count(pixels(&layer.bgra));
-                    }
-                }
+                let shown: Vec<Vec<u8>> = self
+                    .frames
+                    .iter()
+                    .map(|frame| frame.picture().bgra)
+                    .collect();
+                palette::of_shown(shown.iter().map(Vec::as_slice), limit)
             }
         }
-        tally.palette(limit)
     }
 
     /// Makes `palette` the palette from now on. In the indexed mode every frame is taken to its colours. How

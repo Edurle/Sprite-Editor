@@ -28,7 +28,7 @@ pub use document::Document;
 pub use export::{DEFAULT_TEMPLATE, ExportOptions, FrameSize};
 pub use frame::Frame;
 pub use image::SheetImage;
-pub use palette::Palette;
+pub use palette::{Palette, Source};
 pub use rect::Rect;
 pub use reel::Reel;
 pub use slicer::{Slice, SliceMode, SliceParams, SliceRun};

@@ -2,13 +2,54 @@
 
 use std::collections::HashMap;
 
-use crate::{colour::Colour, paint::Surface, rect::Rect};
+use crate::{
+    SheetImage,
+    background::Background,
+    colour::Colour,
+    export,
+    paint::Surface,
+    rect::Rect,
+    slicer::Slice,
+};
 
 /// The most colours a palette holds. A PNG's palette has 256 places, and one is kept for the pixels that show
 /// nothing.
 pub const MOST: usize = 255;
 
-/// Where a palette is taken from: what export shows of the sheet's slices, or what the top layer of each frame shows.
+/// The pixels of a BGRA buffer, blue, green, red, alpha each.
+pub(crate) fn pixels(bgra: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
+    bgra
+        .chunks_exact(4)
+        .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
+}
+
+/// The palette of what export shows of the `slices` of a sheet, kept to `limit` colours.
+pub fn of_sheet(
+    sheet: &SheetImage,
+    background: &Background,
+    slices: &[Slice],
+    limit: usize,
+) -> Palette {
+    let mut tally = Tally::default();
+    for slice in slices {
+        let key = export::key_box(sheet, background, slice.rect);
+        let shown = export::picture(sheet, background, slice.rect, key);
+        tally.count(pixels(&shown.bgra));
+    }
+    tally.palette(limit)
+}
+
+/// The palette of what each of the `pictures` shows, each blue, green, red, alpha a pixel, kept to `limit`
+/// colours.
+pub fn of_shown<'a>(pictures: impl IntoIterator<Item = &'a [u8]>, limit: usize) -> Palette {
+    let mut tally = Tally::default();
+    for picture in pictures {
+        tally.count(pixels(picture));
+    }
+    tally.palette(limit)
+}
+
+/// Where a palette is taken from: what export shows of the sheet's slices, or what each frame shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Sheet,
