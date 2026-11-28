@@ -29,8 +29,8 @@ pub use check::Verify;
 use crate::keys::{
     self, Delete, Deselect, NextSlice, NudgeDown, NudgeDownFar, NudgeLeft, NudgeLeftFar, NudgeRight,
     NudgeRightFar, NudgeUp, NudgeUpFar, PrevSlice, Redo, ToolEraser, ToolEllipse, ToolEyedropper,
-    ToolFill, ToolLine, ToolMarquee, ToolMove, ToolPencil, ToolRectangle, Undo, ZoomActual, ZoomFit,
-    ZoomIn, ZoomOut,
+    ToolFill, ToolLine, ToolMarquee, ToolMove, ToolPencil, ToolRectangle, TogglePlay, Undo,
+    ZoomActual, ZoomFit, ZoomIn, ZoomOut,
 };
 
 /// Room around a fitted sheet, in device pixels.
@@ -60,6 +60,8 @@ pub enum CanvasEvent {
     Tool(Tool),
     /// There is nothing left to step back from in the frame on show, and the editor may leave it.
     LeaveFrame,
+    /// P: play the animation on show, or pause it. Whether one is on show is the editor's to know.
+    TogglePlay,
     /// The frame the canvas showed is gone from the document.
     FrameGone,
 }
@@ -2230,6 +2232,7 @@ impl Render for Canvas {
             .on_action(cx.listener(|this, _: &ToolMarquee, _, cx| this.take_tool(Tool::Marquee, cx)))
             .on_action(cx.listener(|this, _: &ToolMove, _, cx| this.take_tool(Tool::Move, cx)))
             .on_action(cx.listener(|this, _: &ToolEyedropper, _, cx| this.take_tool(Tool::Eyedropper, cx)))
+            .on_action(cx.listener(|_, _: &TogglePlay, _, cx| cx.emit(CanvasEvent::TogglePlay)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.space_key(&KeyPress::Down(event), true, cx)
             }))

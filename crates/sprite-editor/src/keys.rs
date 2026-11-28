@@ -8,7 +8,7 @@ actions!(
         Open, Export, Undo, Redo, Delete, NudgeUp, NudgeDown, NudgeLeft, NudgeRight, NudgeUpFar,
         NudgeDownFar, NudgeLeftFar, NudgeRightFar, NextSlice, PrevSlice, Deselect, ZoomIn, ZoomOut,
         ZoomActual, ZoomFit, ToolPencil, ToolEraser, ToolFill, ToolLine, ToolRectangle, ToolEllipse,
-        ToolMarquee, ToolMove, ToolEyedropper
+        ToolMarquee, ToolMove, ToolEyedropper, TogglePlay
     ]
 );
 
@@ -58,5 +58,7 @@ pub fn bind_canvas(cx: &mut App) {
         KeyBinding::new("m", ToolMarquee, Some(CONTEXT)),
         KeyBinding::new("v", ToolMove, Some(CONTEXT)),
         KeyBinding::new("i", ToolEyedropper, Some(CONTEXT)),
+        // The animation on show: P plays and pauses it.
+        KeyBinding::new("p", TogglePlay, Some(CONTEXT)),
     ]);
 }

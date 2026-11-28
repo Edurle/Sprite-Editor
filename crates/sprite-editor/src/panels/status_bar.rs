@@ -31,6 +31,16 @@ pub fn view(readout: &Readout, cx: &mut Context<Editor>) -> impl IntoElement {
             )),
         );
     }
+    // An animation on show says which of its moments is on show.
+    if let Some((at, n)) = readout.moment {
+        bar = bar.left(
+            StatusBarItem::new("status-moment").label(i18n::text_with(
+                cx,
+                "status.moment",
+                &[("at", &(at + 1).to_string()), ("n", &n.to_string())],
+            )),
+        );
+    }
     if let Some(cursor) = readout.cursor {
         let [blue, green, red, _] = cursor.bgra;
         let swatch = div()

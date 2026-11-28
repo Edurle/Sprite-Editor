@@ -24,6 +24,8 @@ pub struct Shown {
     pub frames: usize,
     /// Whether a frame is on show, to be saved on its own.
     pub frame: bool,
+    /// Whether an animation is on show, to be written as a GIF and as a strip.
+    pub animation: bool,
     /// Whether something is being written, which keeps anything else from being.
     pub busy: bool,
     /// Why the names would not do, when they would not.
@@ -99,6 +101,21 @@ pub fn view(
             .disabled(!shown.ready)
             .on_click(clicked_in(cx, Editor::export)),
         )
+        // The animation on show goes to the same folder too, as it stands.
+        .when(shown.animation, |body| {
+            body.child(pair(
+                Button::new("export-gif", i18n::text(cx, "anim.gif"))
+                    .icon(IconName::Video)
+                    .size(ControlSize::Sm)
+                    .disabled(shown.busy)
+                    .on_click(clicked_in(cx, Editor::save_gif)),
+                Button::new("export-strip", i18n::text(cx, "anim.strip"))
+                    .icon(IconName::Rows2)
+                    .size(ControlSize::Sm)
+                    .disabled(shown.busy)
+                    .on_click(clicked_in(cx, Editor::save_strip)),
+            ))
+        })
         // The frames go to the same folder, by their names.
         .when(shown.frame, |body| {
             body.child(
@@ -133,4 +150,12 @@ fn field(id: &'static str, label: SharedString, control: impl IntoElement) -> An
     ely_core::forms::FormField::new((gpui::ElementId::from(id), "field"), label)
         .child(control)
         .into_any_element()
+}
+
+/// Two things side by side, each with its share of the width.
+fn pair(first: impl IntoElement, second: impl IntoElement) -> gpui::Div {
+    h_stack()
+        .gap_2()
+        .child(div().flex_1().min_w_0().child(first))
+        .child(div().flex_1().min_w_0().child(second))
 }

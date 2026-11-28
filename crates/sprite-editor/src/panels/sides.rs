@@ -19,10 +19,15 @@ use crate::{
     canvas::Tool,
     i18n,
     panels::{
-        background, brush, export_panel, frame, frame_list::FrameList, properties,
-        slice_list::SliceList, tools,
+        animation, animation_list::AnimationList, background, brush, export_panel, frame,
+        frame_list::FrameList, onion, properties, slice_list::SliceList, timeline::Timeline, tools,
     },
 };
+
+/// A thing with its share of the width.
+fn wrap(thing: impl IntoElement) -> gpui::Div {
+    div().flex_1().min_w_0().child(thing)
+}
 
 /// A titled panel whose body can be taller than the panel, and scrolls down. `which` tells one from another.
 fn scrolling(which: u64, title: SharedString, body: impl IntoElement) -> AnyElement {
@@ -33,9 +38,11 @@ fn scrolling(which: u64, title: SharedString, body: impl IntoElement) -> AnyElem
         .into_any_element()
 }
 
-/// The column left of the canvas: the tools, the brush on a frame, and the background the sheet is read by.
+/// The column left of the canvas: the tools, the brush and the onion skin on a frame, and the background the
+/// sheet is read by.
 pub fn left(
     frame: bool,
+    skin: Option<&onion::Shown>,
     tool: Tool,
     brush: &brush::Brush,
     read: &background::Read,
@@ -44,10 +51,13 @@ pub fn left(
     let mut column = v_stack().size_full().gap_3().p_3().child(
         Panel::new(i18n::text(cx, "panel.tools"))
             .flex_none()
-            .child(tools::view(frame, tool, cx)),
+            .child(tools::view(frame, skin.is_some(), tool, cx)),
     );
     if frame {
         column = column.child(brush::view(brush, cx));
+    }
+    if let Some(skin) = skin {
+        column = column.child(onion::view(skin, cx));
     }
     column.child(scrolling(
         0,
@@ -60,34 +70,42 @@ pub fn left(
 pub struct Right<'a> {
     pub slices: &'a Entity<SliceList>,
     pub frames: &'a Entity<FrameList>,
-    /// Which of the two lists it shows.
+    pub animations: &'a Entity<AnimationList>,
+    pub timeline: &'a Entity<Timeline>,
+    /// Which of the lists it shows.
     pub list: List,
     pub name: &'a Entity<TextInput>,
     pub frame_name: &'a Entity<TextInput>,
     pub doc: &'a Entity<Document>,
-    /// The frame on show, when one is.
+    /// The frame on show, when one is and no animation is.
     pub frame: Option<usize>,
+    /// The animation on show, when one is, as its panel shows it.
+    pub animation: Option<animation::Shown<'a>>,
     pub export: &'a export_panel::Shown,
     pub template: &'a Entity<TextInput>,
 }
 
-/// The column right of the canvas: the slices or the frames, the properties of the slice selected or of the frame
-/// on show, and the export.
+/// The column right of the canvas: the slices, the frames or the animations, the properties of the slice
+/// selected, of the frame on show or of the animation on show, and the export.
 pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
-    let (counts, selected, shown) = {
+    let (counts, selected, frame_shown) = {
         let doc = given.doc.read(cx);
         (
-            (doc.slices.len(), doc.frames.len()),
+            (doc.slices.len(), doc.frames.len(), doc.animations.len()),
             doc.selection.len(),
+            // With an animation on show, the frame of its moment is not a frame on show of its own.
             given
                 .frame
+                .filter(|_| given.animation.is_none())
                 .and_then(|index| doc.frames.get(index))
                 .map(|frame| (frame.w, frame.h)),
         )
     };
-    let under = match shown {
+    let under: AnyElement = match (&given.animation, frame_shown) {
+        // An animation on show: its name, the way through it, and what can be done to its moment.
+        (Some(shown), _) => animation::view(shown, cx).into_any_element(),
         // A frame on show: its name, its size, and what can be done to it whole.
-        Some(size) => frame::view(
+        (None, Some(size)) => frame::view(
             given.frame_name,
             &frame::Shown {
                 size,
@@ -96,7 +114,7 @@ pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
             cx,
         )
         .into_any_element(),
-        None => properties::view(given.name, given.doc, cx).into_any_element(),
+        (None, None) => properties::view(given.name, given.doc, cx).into_any_element(),
     };
     v_stack()
         .size_full()
@@ -106,26 +124,33 @@ pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
             given.list,
             counts,
             selected,
+            given.animation.is_some(),
             given.slices,
             given.frames,
+            given.animations,
+            given.timeline,
             cx,
         ))
         .child(under)
         .child(export_panel::view(given.export, given.template, cx))
 }
 
-/// The titled panel holding the slices or the frames, with a way to change between them.
+/// The titled panel holding the slices, the frames or the animations, with a way to change between them.
 fn listing(
     list: List,
-    counts: (usize, usize),
+    counts: (usize, usize, usize),
     selected: usize,
+    animated: bool,
     slices: &Entity<SliceList>,
     frames: &Entity<FrameList>,
+    animations: &Entity<AnimationList>,
+    timeline: &Entity<Timeline>,
     cx: &mut Context<Editor>,
 ) -> AnyElement {
     let (said, count) = match list {
         List::Slices => ("slice.title", counts.0),
         List::Frames => ("frames.title", counts.1),
+        List::Animations => ("anim.title", counts.2),
     };
     let mut panel = Panel::new(i18n::text_with(cx, said, &[("n", &count.to_string())]))
         .flex_1()
@@ -137,40 +162,87 @@ fn listing(
             h_stack()
                 .gap_2()
                 .p_2()
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Button::new("frames-from-slice", i18n::text(cx, "frames.from_slice"))
+                .child(wrap(
+                    Button::new("frames-from-slice", i18n::text(cx, "frames.from_slice"))
+                        .icon(IconName::Crop)
+                        .size(ControlSize::Sm)
+                        .full_width()
+                        .disabled(selected != 1)
+                        .on_click(clicked(cx, Editor::make_frame)),
+                ))
+                .child(wrap(
+                    Button::new("frames-from-sheet", i18n::text(cx, "frames.from_sheet"))
+                        .icon(IconName::Image)
+                        .size(ControlSize::Sm)
+                        .full_width()
+                        .on_click(clicked(cx, Editor::make_frame_of_sheet)),
+                )),
+        );
+        if counts.1 > 0 {
+            panel = panel.child(
+                div().px_2().pb_2().child(
+                    Button::new("frames-to-animation", i18n::text(cx, "anim.of_frames"))
+                        .icon(IconName::SkipForward)
+                        .size(ControlSize::Sm)
+                        .full_width()
+                        .on_click(clicked(cx, Editor::make_animation_of_frames)),
+                ),
+            );
+        }
+    }
+    let rows: AnyElement = if list == List::Animations {
+        if animated {
+            // The timeline of the animation on show, and the way back to all of them.
+            panel = panel.child(
+                div().p_2().child(
+                    Button::new("timeline-back", i18n::text(cx, "timeline.list"))
+                        .icon(IconName::ArrowLeft)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .full_width()
+                        .on_click(clicked(cx, Editor::show_animation_list)),
+                ),
+            );
+            timeline.clone().into_any_element()
+        } else {
+            // Two ways to make an animation: of the selected slices, or of every one.
+            panel = panel.child(
+                h_stack()
+                    .gap_2()
+                    .p_2()
+                    .child(wrap(
+                        Button::new("animations-from-slices", i18n::text(cx, "anim.from_slices"))
                             .icon(IconName::Crop)
                             .size(ControlSize::Sm)
                             .full_width()
-                            .disabled(selected != 1)
-                            .on_click(clicked(cx, Editor::make_frame)),
-                    ),
-                )
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Button::new("frames-from-sheet", i18n::text(cx, "frames.from_sheet"))
+                            .disabled(selected == 0)
+                            .on_click(clicked(cx, Editor::make_animation_of_selection)),
+                    ))
+                    .child(wrap(
+                        Button::new("animations-from-all", i18n::text(cx, "anim.from_all"))
                             .icon(IconName::Image)
                             .size(ControlSize::Sm)
                             .full_width()
-                            .on_click(clicked(cx, Editor::make_frame_of_sheet)),
-                    ),
-                ),
-        );
-    }
-    let rows: AnyElement = if list == List::Slices {
-        slices.clone().into_any_element()
-    } else {
+                            .disabled(counts.0 == 0)
+                            .on_click(clicked(cx, Editor::make_animation_of_all)),
+                    )),
+            );
+            animations.clone().into_any_element()
+        }
+    } else if list == List::Frames {
         frames.clone().into_any_element()
+    } else {
+        slices.clone().into_any_element()
     };
     panel
         .child(div().size_full().child(rows))
         .into_any_element()
 }
 
-/// Two buttons, the slices and the frames; the one on show is marked.
+/// Three buttons, the slices, the frames and the animations; the one on show is marked.
 fn switcher(list: List, cx: &mut Context<Editor>) -> gpui::Div {
-    let (to_slices, to_frames) = (
+    let (to_slices, to_frames, to_animations) = (
+        clicked_value(cx, Editor::show_list),
         clicked_value(cx, Editor::show_list),
         clicked_value(cx, Editor::show_list),
     );
@@ -181,13 +253,25 @@ fn switcher(list: List, cx: &mut Context<Editor>) -> gpui::Div {
             "list-slices",
             i18n::text(cx, "slice.tab"),
             list == List::Slices,
-            move |event: &ClickEvent, window: &mut Window, cx| to_slices(List::Slices, event, window, cx),
+            move |event: &ClickEvent, window: &mut Window, cx| {
+                to_slices(List::Slices, event, window, cx)
+            },
         ))
         .child(toggle(
             "list-frames",
             i18n::text(cx, "frames.tab"),
             list == List::Frames,
-            move |event: &ClickEvent, window: &mut Window, cx| to_frames(List::Frames, event, window, cx),
+            move |event: &ClickEvent, window: &mut Window, cx| {
+                to_frames(List::Frames, event, window, cx)
+            },
+        ))
+        .child(toggle(
+            "list-animations",
+            i18n::text(cx, "anim.tab"),
+            list == List::Animations,
+            move |event: &ClickEvent, window: &mut Window, cx| {
+                to_animations(List::Animations, event, window, cx)
+            },
         ))
 }
 
@@ -198,7 +282,7 @@ fn toggle(
     on: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    div().flex_1().min_w_0().child(
+    wrap(
         Button::new(id, name)
             .variant(if on {
                 ButtonVariant::Secondary

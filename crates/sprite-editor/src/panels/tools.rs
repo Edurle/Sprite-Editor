@@ -12,7 +12,8 @@ use gpui::{AnyElement, ClickEvent, Context, IntoElement, ParentElement, SharedSt
 use crate::{app::Editor, canvas::Tool, i18n, panels::clicked_value};
 
 /// The tools of the editor, `tool` the one in hand. On a frame they draw; on the sheet they see to the slices.
-pub fn view(frame: bool, tool: Tool, cx: &mut Context<Editor>) -> impl IntoElement {
+/// With an animation on show the hint names its keys too.
+pub fn view(frame: bool, animated: bool, tool: Tool, cx: &mut Context<Editor>) -> impl IntoElement {
     let subtle = cx.theme().colors.fg_subtle;
     let tools: Vec<(Tool, &str, IconName)> = if frame {
         vec![
@@ -45,7 +46,9 @@ pub fn view(frame: bool, tool: Tool, cx: &mut Context<Editor>) -> impl IntoEleme
         };
         column = column.child(choice(which, name, icon, tool, cx));
     }
-    let hint = if frame {
+    let hint = if animated {
+        i18n::text(cx, "tools.reel_keys")
+    } else if frame {
         i18n::text(cx, "tools.keys")
     } else {
         i18n::text(cx, "tools.hint")

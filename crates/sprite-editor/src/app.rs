@@ -4,7 +4,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use ely_core::{
@@ -24,7 +24,13 @@ use gpui::{
 
 use sprite_core::{
     DEFAULT_TEMPLATE, Document, ExportOptions, FrameSize, Rect, SheetImage, Skin, SliceMode, SliceParams,
-    SliceRun, background::Background, colour::Colour, export::{self, FramePlan, FramesReport}, slicer,
+    SliceRun,
+    animation::{Animation, DEFAULT_MS, LEAST_MS, MOST_MS},
+    background::Background,
+    colour::Colour,
+    export::{self, FramePlan, FramesReport},
+    reel::{self, Reel},
+    slicer,
 };
 
 use crate::{
@@ -34,9 +40,11 @@ use crate::{
     keys::{Export, Open},
     panels::{
         self,
+        animation_list::AnimationList,
         columns::{ColumnDrag, ColumnPress, Side, column},
         frame_list::FrameList,
         slice_list::SliceList,
+        timeline::Timeline,
         toolbar::Bar,
     },
     settings::Settings,
@@ -56,12 +64,34 @@ const COLUMN_MOST: f32 = 520.0;
 pub enum List {
     Slices,
     Frames,
+    Animations,
 }
 
 /// What is to be written once a folder is chosen for it.
 enum Writing {
     Frames(FramePlan),
     Frame(FramePlan),
+    Reel(Reel, ReelForm),
+}
+
+/// The form an animation is written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReelForm {
+    Gif,
+    Strip,
+}
+
+/// How an animation's playing went, to be held against its times.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayReport {
+    /// How many moments had their time on screen measured: every one whose time ran out, the first
+    /// among them.
+    pub moments: usize,
+    /// How long they stayed on screen in all, in seconds.
+    pub seconds: f64,
+    /// How far each moment's time on screen was from its own, in milliseconds: the mean, and the most.
+    pub mean_off_ms: f64,
+    pub most_off_ms: f64,
 }
 
 /// `colour` as the colour picker has it.
@@ -98,6 +128,8 @@ pub struct Readout {
     pub slices: Option<usize>,
     /// How many of them are selected.
     pub selected: usize,
+    /// With an animation on show, which of its moments is on show, and how many there are.
+    pub moment: Option<(usize, usize)>,
 }
 
 /// The window's root view.
@@ -118,6 +150,11 @@ pub struct Editor {
     list: Entity<SliceList>,
     /// The list of the frames, in the same column.
     frames: Entity<FrameList>,
+    /// The list of the animations, in the same column, and the timeline of the one on show.
+    animations: Entity<AnimationList>,
+    timeline: Entity<Timeline>,
+    /// The field the animation on show's name is typed into.
+    animation_name: Entity<TextInput>,
     /// Which of the two lists that column shows.
     listing: List,
     settings: Settings,
@@ -172,6 +209,11 @@ pub struct Editor {
     /// Whether the onion skin shows, and how.
     skin_on: bool,
     skin: Skin,
+    /// The animation on show playing: the task that carries it from moment to moment, let go of to stop it.
+    playing: Option<Task<()>>,
+    /// When the moment on show came on show, and how long each moment before it stayed, with its own time.
+    since: Instant,
+    stays: Vec<(Duration, u32)>,
     /// The colour the pencil, the fill and the shapes draw in.
     colour: Colour,
     /// Whether the rectangle and the ellipse are drawn filled.
@@ -232,9 +274,14 @@ impl Editor {
         let frame_name = cx.new(|cx| {
             TextInput::new(window, cx).placeholder_key("frame.name_placeholder")
         });
+        let animation_name = cx.new(|cx| {
+            TextInput::new(window, cx).placeholder_key("anim.name_placeholder")
+        });
         let list = cx.new(|cx| SliceList::new(doc.clone(), cx));
         let editor = cx.weak_entity();
-        let frames = cx.new(|cx| FrameList::new(doc.clone(), editor, cx));
+        let frames = cx.new(|cx| FrameList::new(doc.clone(), editor.clone(), cx));
+        let animations = cx.new(|cx| AnimationList::new(doc.clone(), editor.clone(), cx));
+        let timeline = cx.new(|cx| Timeline::new(doc.clone(), editor, cx));
         let subscriptions = vec![
             // Follow the system's light and dark. A desktop may also hand the title bar over
             // while the window is up, so the shell is laid out again.
@@ -265,6 +312,7 @@ impl Editor {
                 CanvasEvent::LeaveFrame => this.show_sheet(cx),
                 CanvasEvent::FrameGone => this.show_stands(cx),
                 CanvasEvent::StepFrame(forward) => this.step_frame(*forward, cx),
+                CanvasEvent::TogglePlay => this.toggle_play(cx),
             }),
             cx.subscribe(&path_input, |this, _, event: &InputEvent, cx| {
                 if *event == InputEvent::Submit {
@@ -292,6 +340,12 @@ impl Editor {
                     this.frame_name_committed(cx);
                 }
             }),
+            cx.subscribe_in(&animation_name, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::Submit) {
+                    let _ = window;
+                    this.animation_name_committed(cx);
+                }
+            }),
         ];
         let mut editor = Self {
             root,
@@ -301,8 +355,11 @@ impl Editor {
             template,
             name_input,
             frame_name,
+            animation_name,
             list,
             frames,
+            animations,
+            timeline,
             listing: List::Slices,
             settings,
             path: None,
@@ -336,6 +393,9 @@ impl Editor {
                 after: 1,
                 opacity: 50,
             },
+            playing: None,
+            since: Instant::now(),
+            stays: Vec::new(),
             colour: Colour([0, 0, 0, 255]),
             filled: false,
             writing: None,
@@ -392,6 +452,26 @@ impl Editor {
         &self.frames
     }
 
+    /// The list of the animations.
+    pub fn animations(&self) -> &Entity<AnimationList> {
+        &self.animations
+    }
+
+    /// The timeline of the animation on show.
+    pub fn timeline(&self) -> &Entity<Timeline> {
+        &self.timeline
+    }
+
+    /// The field the animation on show's name is typed into.
+    pub fn animation_name(&self) -> &Entity<TextInput> {
+        &self.animation_name
+    }
+
+    /// Whether the animation on show is playing.
+    pub fn playing(&self) -> bool {
+        self.playing.is_some()
+    }
+
     /// The frame on show in place of the sheet, by its place among the document's frames. While an animation is
     /// on show, the frame of its moment.
     pub fn frame(&self) -> Option<usize> {
@@ -430,13 +510,16 @@ impl Editor {
 
     /// Shows the slices or the frames in the column right of the canvas.
     pub fn show_list(&mut self, list: List, cx: &mut Context<Self>) {
-        if self.listing != list {
-            self.listing = list;
-            if list == List::Slices {
-                self.show_sheet(cx);
-            }
-            cx.notify();
+        if self.listing == list {
+            return;
         }
+        self.listing = list;
+        // A frame put on show stays on show in the list of the frames, as it did in the list of the slices
+        // before it. An animation is shown in its own list alone, and the list of the slices is of the sheet.
+        if self.animation.is_some() || list == List::Slices {
+            self.show_sheet(cx);
+        }
+        cx.notify();
     }
 
     /// Whether there is something to write out and it can be written.
@@ -511,6 +594,10 @@ impl Editor {
                 .or_else(|| canvas.image().map(|image| (image.w, image.h))),
             cursor: canvas.hover(),
             percent: canvas.percent(),
+            moment: self.animation.map(|animation| {
+                let count = doc.animations.get(animation).map_or(0, |animation| animation.moments.len());
+                (self.moment.min(count.saturating_sub(1)), count)
+            }),
             slices: self
                 .path
                 .as_ref()
@@ -703,20 +790,26 @@ impl Editor {
         cx.notify();
     }
 
-    /// What a frame made of the slice at `index` is called: what export would name the slice.
-    fn frame_name_of(&self, index: usize, cx: &App) -> anyhow::Result<String> {
-        let doc = self.doc.read(cx);
-        let (_, stem) = self.path.as_deref().map_or_else(
-            || ("sheet".to_string(), "sheet".to_string()),
-            sheet_names,
-        );
+    /// How a frame made now is named: by the template as it stands while it can name files, and by the sheet's
+    /// own name.
+    fn naming(&self, cx: &App) -> (String, String) {
+        let stem = self
+            .path
+            .as_deref()
+            .map_or("sheet".to_string(), |path| sheet_names(path).1);
         let template = self.template.read(cx).text().to_string();
         let template = if self.template_ok {
             template
         } else {
             DEFAULT_TEMPLATE.to_string()
         };
-        export::name_of(&doc.slices, index, &template, &stem)
+        (template, stem)
+    }
+
+    /// What a frame made of the slice at `index` is called: what export would name the slice.
+    fn frame_name_of(&self, index: usize, cx: &App) -> anyhow::Result<String> {
+        let (template, stem) = self.naming(cx);
+        export::name_of(&self.doc.read(cx).slices, index, &template, &stem)
     }
 
     /// Makes a frame of the one selected slice, showing what export shows of it, and shows it in place of the
@@ -771,13 +864,98 @@ impl Editor {
         }
     }
 
+    /// An animation's name that none of the document's has: the sheet's own name, with a number after it as far
+    /// as it takes.
+    fn free_animation_name(&self, cx: &App) -> String {
+        let stem = self
+            .path
+            .as_deref()
+            .map_or("sheet".to_string(), |path| sheet_names(path).1);
+        let taken: Vec<&str> = self
+            .doc
+            .read(cx)
+            .animations
+            .iter()
+            .map(|animation| animation.name.as_str())
+            .collect();
+        (1..)
+            .map(|n| if n == 1 { stem.clone() } else { format!("{stem}_{n}") })
+            .find(|name| !taken.contains(&name.as_str()))
+            .expect("the names run out before the numbers do")
+    }
+
+    /// Makes a frame of each slice at `slices`, named as export would name it, and an animation of the frames in
+    /// that order, each moment for the usual time; and shows it. One step.
+    fn animate_slices(&mut self, slices: Vec<usize>, cx: &mut Context<Self>) {
+        if slices.is_empty() {
+            return;
+        }
+        let name = self.free_animation_name(cx);
+        let (template, stem) = self.naming(cx);
+        let made: anyhow::Result<usize> = self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            let mut frames = Vec::with_capacity(slices.len());
+            for index in slices {
+                let named = export::name_of(&doc.slices, index, &template, &stem)?;
+                let frame = doc.frame_from_slice(index, named)?;
+                frames.push(doc.add_frame(frame));
+            }
+            let at = doc.add_animation(Animation::new(name, frames, DEFAULT_MS)?)?;
+            cx.notify();
+            Ok(at)
+        });
+        self.animation_made(made, cx);
+    }
+
+    /// Makes an animation of a frame of each selected slice, and shows it. One step.
+    pub fn make_animation_of_selection(&mut self, cx: &mut Context<Self>) {
+        let selected = self.doc.read(cx).selection.clone();
+        self.animate_slices(selected, cx);
+    }
+
+    /// Makes an animation of a frame of every slice, in reading order, and shows it. One step.
+    pub fn make_animation_of_all(&mut self, cx: &mut Context<Self>) {
+        let every: Vec<usize> = (0..self.doc.read(cx).slices.len()).collect();
+        self.animate_slices(every, cx);
+    }
+
+    /// Makes an animation of the frames the document holds, in their order, and shows it. One step.
+    pub fn make_animation_of_frames(&mut self, cx: &mut Context<Self>) {
+        let name = self.free_animation_name(cx);
+        let made: anyhow::Result<usize> = self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            let frames: Vec<usize> = (0..doc.frames.len()).collect();
+            let at = doc.add_animation(Animation::new(name, frames, DEFAULT_MS)?)?;
+            cx.notify();
+            Ok(at)
+        });
+        self.animation_made(made, cx);
+    }
+
+    /// Shows the animation that was made, or says why none was.
+    fn animation_made(&mut self, made: anyhow::Result<usize>, cx: &mut Context<Self>) {
+        match made {
+            Ok(at) => self.show_animation(at, cx),
+            Err(error) => {
+                log::error!("animation: {error:#}");
+                self.toast(
+                    i18n::text_with(
+                        cx,
+                        "error.animation_failed",
+                        &[("message", &format!("{error:#}"))],
+                    ),
+                    cx,
+                );
+            }
+        }
+    }
+
     /// Shows the frame at `index` in place of the sheet, with the tools that work on it and its list.
     pub fn show_frame(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.doc.read(cx).frames.get(index).is_none() {
             return;
         }
-        self.animation = None;
-        self.moment = 0;
+        self.leave_animation();
         self.frame = Some(index);
         self.listing = List::Frames;
         if !self.tool.on_frame() {
@@ -806,10 +984,11 @@ impl Editor {
         }
     }
 
-    /// No animation is on show from now on.
+    /// No animation is on show from now on, and none is playing.
     fn leave_animation(&mut self) {
         self.animation = None;
         self.moment = 0;
+        self.playing = None;
     }
 
     /// Shows the frame after the one on show, round the list, or the one before it. Nothing with no frames.
@@ -862,16 +1041,23 @@ impl Editor {
         let Some(first) = first else {
             return;
         };
+        self.playing = None;
         self.animation = Some(index);
         self.moment = 0;
         self.frame = Some(first);
-        self.listing = List::Frames;
+        self.listing = List::Animations;
         if !self.tool.on_frame() {
             self.tool = self.tool.elsewhere();
         }
         let start = self.frame_start();
         self.canvas.update(cx, |canvas, cx| canvas.show_frame(start, cx));
         cx.notify();
+    }
+
+    /// Leaves the animation on show for the list of all of them, and shows the sheet.
+    pub fn show_animation_list(&mut self, cx: &mut Context<Self>) {
+        self.listing = List::Animations;
+        self.show_sheet(cx);
     }
 
     /// Shows the moment at `at` of the animation on show, as far along as the animation goes.
@@ -914,21 +1100,282 @@ impl Editor {
     }
 
     /// How many moments before the one on show the skin shows, at most five.
-    pub fn set_skin_before(&mut self, before: u8, cx: &mut Context<Self>) {
-        self.skin.before = before.min(SKIN_MOST);
+    pub fn set_skin_before(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.skin.before = value.round().clamp(0.0, f64::from(SKIN_MOST)) as u8;
         cx.notify();
     }
 
     /// How many moments after the one on show the skin shows, at most five.
-    pub fn set_skin_after(&mut self, after: u8, cx: &mut Context<Self>) {
-        self.skin.after = after.min(SKIN_MOST);
+    pub fn set_skin_after(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.skin.after = value.round().clamp(0.0, f64::from(SKIN_MOST)) as u8;
         cx.notify();
     }
 
     /// How much of the frames around shows, in per cent.
-    pub fn set_skin_opacity(&mut self, opacity: u8, cx: &mut Context<Self>) {
-        self.skin.opacity = opacity.min(100);
+    pub fn set_skin_opacity(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.skin.opacity = value.round().clamp(0.0, 100.0) as u8;
         cx.notify();
+    }
+
+    /// The first moment of the animation on show.
+    pub fn first_moment(&mut self, cx: &mut Context<Self>) {
+        self.show_moment(0, cx);
+    }
+
+    /// The last moment of the animation on show.
+    pub fn last_moment(&mut self, cx: &mut Context<Self>) {
+        let last = self
+            .shown_animation(cx)
+            .map_or(0, |animation| animation.moments.len().saturating_sub(1));
+        self.show_moment(last, cx);
+    }
+
+    /// The moment before the one on show, round the animation.
+    pub fn previous_moment(&mut self, cx: &mut Context<Self>) {
+        self.step_frame(false, cx);
+    }
+
+    /// The moment after the one on show, round the animation.
+    pub fn next_moment(&mut self, cx: &mut Context<Self>) {
+        self.step_frame(true, cx);
+    }
+
+    /// Changes the moment on show of the animation on show as one step.
+    fn change_moment(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Document, usize, usize)) {
+        let Some(animation) = self.animation else {
+            return;
+        };
+        let at = self.moment;
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            change(doc, animation, at);
+            cx.notify();
+        });
+    }
+
+    /// Lets the moment on show show for `ms`. One step, and none when that is how long it shows already.
+    pub fn set_moment_ms(&mut self, value: f64, cx: &mut Context<Self>) {
+        let ms = value.round().clamp(f64::from(LEAST_MS), f64::from(MOST_MS)) as u32;
+        let now = self
+            .shown_animation(cx)
+            .and_then(|animation| animation.moments.get(self.moment))
+            .map(|moment| moment.ms);
+        if now == Some(ms) {
+            return;
+        }
+        self.change_moment(cx, |doc, animation, at| {
+            if let Err(error) = doc.set_moment_ms(animation, at, ms) {
+                log::debug!("moment time: {error}");
+            }
+        });
+    }
+
+    /// Takes the moment on show out and puts it back one place sooner. One step.
+    pub fn earlier_moment(&mut self, cx: &mut Context<Self>) {
+        if self.moment == 0 {
+            return;
+        }
+        let to = self.moment - 1;
+        self.change_moment(cx, |doc, animation, at| {
+            if let Err(error) = doc.move_moment(animation, at, to) {
+                log::debug!("moment moved: {error}");
+            }
+        });
+        // The moment on show went with it.
+        self.moment = to;
+        cx.notify();
+    }
+
+    /// Takes the moment on show out and puts it back one place later. One step.
+    pub fn later_moment(&mut self, cx: &mut Context<Self>) {
+        let Some(last) = self
+            .shown_animation(cx)
+            .map(|animation| animation.moments.len().saturating_sub(1))
+        else {
+            return;
+        };
+        if self.moment >= last {
+            return;
+        }
+        let to = self.moment + 1;
+        self.change_moment(cx, |doc, animation, at| {
+            if let Err(error) = doc.move_moment(animation, at, to) {
+                log::debug!("moment moved: {error}");
+            }
+        });
+        self.moment = to;
+        cx.notify();
+    }
+
+    /// Puts another moment after the one on show, showing the same frame for as long. One step.
+    pub fn duplicate_moment(&mut self, cx: &mut Context<Self>) {
+        self.change_moment(cx, |doc, animation, at| {
+            if let Err(error) = doc.duplicate_moment(animation, at) {
+                log::debug!("moment copied: {error}");
+            }
+        });
+    }
+
+    /// Takes the moment on show out of the animation. One step.
+    pub fn remove_moment(&mut self, cx: &mut Context<Self>) {
+        self.change_moment(cx, |doc, animation, at| {
+            if let Err(error) = doc.remove_moment(animation, at) {
+                log::debug!("moment removed: {error}");
+            }
+        });
+    }
+
+    /// Whether, the last moment shown, the animation on show starts again. One step when that changes.
+    pub fn set_repeating(&mut self, repeat: bool, cx: &mut Context<Self>) {
+        self.change_moment(cx, |doc, animation, _| {
+            if let Err(error) = doc.set_repeating(animation, repeat) {
+                log::debug!("animation repeat: {error}");
+            }
+        });
+    }
+
+    /// Plays the animation on show: each moment for its time, round again where it repeats, and stopped at its
+    /// end otherwise. The onion skin is not drawn while it plays.
+    pub fn play(&mut self, cx: &mut Context<Self>) {
+        if self.playing.is_some() || self.shown_animation(cx).is_none() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            // Each moment ends when it is due to, counted from the one before it rather than from when this
+            // woke, so that no time is lost to waking; a moment found overdue is not waited for. The time is
+            // the executor's, which keeps the clock a test turns.
+            let mut due = cx.background_executor().now();
+            while let Some(ms) = this
+                .update(cx, |editor, cx| editor.moment_ms(cx))
+                .ok()
+                .flatten()
+            {
+                due += Duration::from_millis(u64::from(ms));
+                let now = cx.background_executor().now();
+                if due > now {
+                    cx.background_executor().timer(due - now).await;
+                }
+                if this.update(cx, |editor, cx| editor.advance(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.playing = Some(task);
+        self.since = cx.background_executor().now();
+        self.stays.clear();
+        cx.notify();
+    }
+
+    /// Stops the animation playing, where it stands.
+    pub fn pause(&mut self, cx: &mut Context<Self>) {
+        if self.playing.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Plays the animation on show, or pauses it.
+    pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if self.playing.is_some() {
+            self.pause(cx);
+        } else {
+            self.play(cx);
+        }
+    }
+
+    /// How long the moment on show is to show, while the animation plays.
+    fn moment_ms(&self, cx: &App) -> Option<u32> {
+        if self.playing.is_none() {
+            return None;
+        }
+        self.shown_animation(cx)?
+            .moments
+            .get(self.moment)
+            .map(|moment| moment.ms)
+    }
+
+    /// The moment on show's time is up: on to the next, round again where the animation repeats, and stopped
+    /// at its end otherwise. Called by the playback.
+    fn advance(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let (last, repeats) = match self.shown_animation(cx) {
+            Some(animation) => (animation.moments.len().saturating_sub(1), animation.repeat),
+            None => {
+                self.pause(cx);
+                return;
+            }
+        };
+        let ms = self.moment_ms(cx);
+        if self.playing.is_some() && let Some(ms) = ms {
+            let since = std::mem::replace(&mut self.since, now);
+            self.stays.push((now.duration_since(since), ms));
+        }
+        if self.moment < last {
+            self.show_moment(self.moment + 1, cx);
+        } else if repeats {
+            self.show_moment(0, cx);
+        } else {
+            self.pause(cx);
+        }
+    }
+
+    /// How the animation's playing went: how many moments had their time, how long they stayed on screen in
+    /// all, and how far each stayed from its own time. `None` before a moment's time has run out.
+    pub fn play_report(&self) -> Option<PlayReport> {
+        let seconds = |stay: &Duration| stay.as_secs_f64();
+        let offs: Vec<f64> = self
+            .stays
+            .iter()
+            .map(|(stay, ms)| (seconds(stay) * 1000.0 - f64::from(*ms)).abs())
+            .collect();
+        (!self.stays.is_empty()).then(|| PlayReport {
+            moments: offs.len(),
+            seconds: self.stays.iter().map(|(stay, _)| seconds(stay)).sum(),
+            mean_off_ms: offs.iter().sum::<f64>() / offs.len() as f64,
+            most_off_ms: offs.iter().cloned().fold(0.0, f64::max),
+        })
+    }
+
+    /// The animation on show's name field was left or submitted: what it says is its name, if it is a name.
+    pub fn animation_name_committed(&mut self, cx: &mut Context<Self>) {
+        let typed = self.animation_name.read(cx).text().trim().to_string();
+        let Some(only) = self.animation else {
+            return;
+        };
+        if self
+            .doc
+            .read(cx)
+            .animations
+            .get(only)
+            .is_some_and(|animation| animation.name == typed)
+        {
+            return;
+        }
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            if let Err(error) = doc.rename_animation(only, &typed) {
+                log::debug!("animation name: {error}");
+            }
+            cx.notify();
+        });
+    }
+
+    /// Puts the animation on show's name in its field, unless the field is being typed in.
+    fn show_animation_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (typed, typing) = {
+            let input = self.animation_name.read(cx);
+            (input.text().to_string(), input.focus().is_focused(window))
+        };
+        if typing {
+            return;
+        }
+        let shown = self
+            .animation
+            .and_then(|index| self.doc.read(cx).animations.get(index))
+            .map_or_default(|animation| animation.name.clone());
+        if typed != shown {
+            self.animation_name
+                .update(cx, |input, cx| input.set_text(shown, cx));
+        }
     }
 
     /// The frame on show's name field was left or submitted: what it says is the frame's name, if it is a name.
@@ -1277,6 +1724,7 @@ impl Editor {
             slices: self.doc.read(cx).slices.len(),
             frames: self.doc.read(cx).frames.len(),
             frame: self.frame.is_some(),
+            animation: self.animation.is_some(),
             busy: self.exporting.is_some(),
             problem: self.template_problem.clone(),
             dir: self.export_dir.as_ref().map(|dir| dir.display().to_string().into()),
@@ -1707,6 +2155,7 @@ impl Editor {
         match self.writing.take() {
             Some(Writing::Frame(plan)) => self.write_frames(plan, dir, true, cx),
             Some(Writing::Frames(plan)) => self.write_frames(plan, dir, false, cx),
+            Some(Writing::Reel(reel, form)) => self.write_reel(reel, form, dir, cx),
             _ => self.export_to(dir, cx),
         }
     }
@@ -1879,6 +2328,116 @@ impl Editor {
         }
     }
 
+    /// Writes the animation on show as a GIF into the folder the slices were last exported to, or to one chosen
+    /// now.
+    pub fn save_gif(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_reel(ReelForm::Gif, window, cx);
+    }
+
+    /// The same as a strip: one picture with its moments in a row, and a file beside it.
+    pub fn save_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_reel(ReelForm::Strip, window, cx);
+    }
+
+    fn save_reel(&mut self, form: ReelForm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting.is_some() {
+            return;
+        }
+        let Some(reel) = self.reel(cx) else {
+            return;
+        };
+        match self.export_dir.clone() {
+            Some(dir) => self.write_reel(reel, form, dir, cx),
+            None => self.choose_folder_for(Some(Writing::Reel(reel, form)), window, cx),
+        }
+    }
+
+    /// Writes the animation on show as `form` into `dir` without asking. For the checks, which have no one to
+    /// answer a dialog.
+    pub fn save_reel_to(&mut self, form: ReelForm, dir: PathBuf, cx: &mut Context<Self>) {
+        let Some(reel) = self.reel(cx) else {
+            return;
+        };
+        self.export_dir = Some(dir.clone());
+        self.write_reel(reel, form, dir, cx);
+    }
+
+    /// The animation on show as its writers take it.
+    fn reel(&self, cx: &App) -> Option<Reel> {
+        match Reel::of(self.doc.read(cx), self.animation?) {
+            Ok(reel) => Some(reel),
+            Err(error) => {
+                log::error!("animation: {error:#}");
+                None
+            }
+        }
+    }
+
+    /// Writes `reel` as `form` into `dir` on a background thread, and says so when it is written.
+    fn write_reel(&mut self, reel: Reel, form: ReelForm, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.exporting.is_some() {
+            return;
+        }
+        let written = format!("{}.{}", reel.name, if form == ReelForm::Gif { "gif" } else { "png" });
+        let to = dir.clone();
+        let writer = cx.background_spawn(async move {
+            match form {
+                ReelForm::Gif => reel::write_gif(&reel, &dir.join(format!("{}.gif", reel.name))),
+                ReelForm::Strip => reel::write_strip(&reel, &dir).map(|_| ()),
+            }
+        });
+        self.exporting = Some(cx.spawn(async move |this, cx| {
+            let result = writer.await;
+            let _ = this.update(cx, |editor, cx| editor.reel_written(result, written, to, cx));
+        }));
+    }
+
+    fn reel_written(
+        &mut self,
+        written: anyhow::Result<()>,
+        name: String,
+        dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.exporting = None;
+        match written {
+            Ok(()) => {
+                let dir = dir.display().to_string();
+                log::info!("animation: {name} written to {dir}");
+                let message =
+                    i18n::text_with(cx, "anim.written", &[("name", &name), ("dir", &dir)]);
+                self.toaster.update(cx, |toaster, cx| {
+                    toaster.push(Toast::new(message).severity(Severity::Success), cx);
+                });
+            }
+            Err(error) => {
+                log::error!("animation: {error:#}");
+                self.toast(
+                    i18n::text_with(cx, "error.export_failed", &[("message", &format!("{error:#}"))]),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// What the animation panel shows of the animation on show.
+    fn animation_shown(&self, cx: &App) -> Option<panels::animation::Shown<'_>> {
+        let doc = self.doc.read(cx);
+        let animation = doc.animations.get(self.animation?)?;
+        Some(panels::animation::Shown {
+            name: &self.animation_name,
+            at: self.moment.min(animation.moments.len().saturating_sub(1)),
+            count: animation.moments.len(),
+            total_ms: animation.total_ms(),
+            ms: animation
+                .moments
+                .get(self.moment)
+                .map_or(DEFAULT_MS, |moment| moment.ms),
+            repeat: animation.repeat,
+            playing: self.playing.is_some(),
+        })
+    }
+
     fn toast(&mut self, message: SharedString, cx: &mut Context<Self>) {
         self.toaster.update(cx, |toaster, cx| {
             toaster.push(Toast::new(message).severity(Severity::Danger), cx);
@@ -1895,7 +2454,8 @@ impl Editor {
                     stage: self.animation.map(|animation| Stage {
                         animation,
                         moment: self.moment,
-                        skin: self.skin_on.then_some(self.skin),
+                        // The skin is for stepping through an animation, not for watching it play.
+                        skin: (self.skin_on && self.playing.is_none()).then_some(self.skin),
                     }),
                     colour: self.colour,
                     filled: self.filled,
@@ -1911,23 +2471,47 @@ impl Editor {
     /// The columns between the toolbar and the status bar.
     fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.show_canvas_as_asked(cx);
+        // The lists mark what is on show, and bring it into view.
+        let (animation, moment) = (self.animation, self.moment);
+        let frame = self.frame.filter(|_| animation.is_none());
+        self.frames.update(cx, |frames, cx| frames.show(frame, cx));
+        self.animations
+            .update(cx, |animations, cx| animations.show(animation, cx));
+        self.timeline.update(cx, |timeline, cx| {
+            timeline.show(animation, animation.map(|_| moment), cx)
+        });
         let tool = self.tool;
         let read = self.background_read(cx);
         let shown = self.export_shown(cx);
         let brush = self.brush();
-        let (list, name, frame_name, frames, doc, template) = (
+        let skin = self
+            .animation
+            .map(|_| panels::onion::Shown {
+                on: self.skin_on,
+                skin: self.skin,
+            });
+        let animated = self.animation_shown(cx);
+        let (list, name, frame_name, frames, animations, timeline, doc, template) = (
             self.list.clone(),
             self.name_input.clone(),
             self.frame_name.clone(),
             self.frames.clone(),
+            self.animations.clone(),
+            self.timeline.clone(),
             self.doc.clone(),
             self.template.clone(),
         );
         let mut body = div().flex().h_full().min_w_0();
         if self.left_open {
             body = body.child(
-                column(Side::Left, self.left_width, cx)
-                    .child(panels::sides::left(self.frame.is_some(), tool, &brush, &read, cx)),
+                column(Side::Left, self.left_width, cx).child(panels::sides::left(
+                    self.frame.is_some(),
+                    skin.as_ref(),
+                    tool,
+                    &brush,
+                    &read,
+                    cx,
+                )),
             );
         }
         // The menu's host is a plain box: it has to be told to fill the room, or the canvas in it is nothing wide.
@@ -1940,11 +2524,14 @@ impl Editor {
             let given = panels::sides::Right {
                 slices: &list,
                 frames: &frames,
+                animations: &animations,
+                timeline: &timeline,
                 list: self.listing,
                 name: &name,
                 frame_name: &frame_name,
                 doc: &doc,
                 frame: self.frame,
+                animation: animated,
                 export: &shown,
                 template: &template,
             };
@@ -1967,6 +2554,7 @@ impl Render for Editor {
         if has_image {
             self.show_name(window, cx);
             self.show_frame_name(window, cx);
+            self.show_animation_name(window, cx);
         }
         let body: AnyElement = if has_image {
             self.body(cx)

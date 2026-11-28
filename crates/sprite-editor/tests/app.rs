@@ -11,18 +11,19 @@ use std::{
 
 use ely_core::theme::ActiveTheme;
 use gpui::{
-    point, px, CursorStyle, Decorations, Entity, ExternalPaths, FileDropEvent, Modifiers,
+    Context, point, px, CursorStyle, Decorations, Entity, ExternalPaths, FileDropEvent, Modifiers,
     MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, Tiling,
     VisualTestContext,
 };
 use sprite_core::{Colour, Rect, Skin, Viewport, animation::Animation, export};
 use sprite_editor::{
-    app::Editor,
+    app::{Editor, List, PlayReport, ReelForm},
     args::Args,
     canvas::{Canvas, Tool},
     i18n,
     panels::columns::Side,
 };
+use sprite_core::reel;
 
 /// A path for a scratch file; each call gives a new name.
 fn scratch(name: &str) -> PathBuf {
@@ -2379,7 +2380,7 @@ fn the_onion_skin_shows_on_the_canvas_as_it_is_set(cx: &mut TestAppContext) {
     );
 
     // Reaching only forward, then only back, as far as five, which from the second moment is one.
-    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_skin_before(0, cx)));
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_skin_before(0.0, cx)));
     draw(cx);
     assert_eq!(
         shown_pixels(&editor, cx),
@@ -2387,8 +2388,8 @@ fn the_onion_skin_shows_on_the_canvas_as_it_is_set(cx: &mut TestAppContext) {
     );
     cx.cx.update(|cx| {
         editor.update(cx, |editor, cx| {
-            editor.set_skin_after(0, cx);
-            editor.set_skin_before(5, cx)
+            editor.set_skin_after(0.0, cx);
+            editor.set_skin_before(5.0, cx)
         })
     });
     draw(cx);
@@ -2400,8 +2401,8 @@ fn the_onion_skin_shows_on_the_canvas_as_it_is_set(cx: &mut TestAppContext) {
     // Whole, with the one after back.
     cx.cx.update(|cx| {
         editor.update(cx, |editor, cx| {
-            editor.set_skin_opacity(100, cx);
-            editor.set_skin_after(1, cx)
+            editor.set_skin_opacity(100.0, cx);
+            editor.set_skin_after(1.0, cx)
         })
     });
     draw(cx);
@@ -2476,4 +2477,377 @@ fn what_happens_to_the_animation_in_the_document_happens_to_what_is_on_show(cx: 
     step_back(&editor, cx);
     assert_eq!(on_show(&editor, cx), (None, 0, None));
     assert_eq!(editor.read_with(cx, |editor, cx| editor.doc().read(cx).animations.len()), 1);
+}
+
+/// Where the moments of the animation at `index` point, and how long each shows.
+fn moments_of(
+    editor: &Entity<Editor>,
+    cx: &mut VisualTestContext,
+    index: usize,
+) -> Vec<(usize, u32)> {
+    editor.read_with(cx, |editor, cx| {
+        editor.doc().read(cx).animations[index]
+            .moments
+            .iter()
+            .map(|moment| (moment.frame, moment.ms))
+            .collect()
+    })
+}
+
+/// How many animations the document holds.
+fn animations(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> usize {
+    editor.read_with(cx, |editor, cx| editor.doc().read(cx).animations.len())
+}
+
+/// What the animation at `index` is called.
+fn animation_named(
+    editor: &Entity<Editor>,
+    cx: &mut VisualTestContext,
+    index: usize,
+) -> String {
+    editor.read_with(cx, |editor, cx| {
+        editor.doc().read(cx).animations[index].name.clone()
+    })
+}
+
+/// Whether the animation on show repeats, when there is one.
+fn repeats(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Option<bool> {
+    editor.read_with(cx, |editor, cx| {
+        editor
+            .animation()
+            .and_then(|index| editor.doc().read(cx).animations.get(index))
+            .map(|animation| animation.repeat)
+    })
+}
+
+/// Moves the editor's way with `what`, and lets the canvas follow.
+fn tell(
+    editor: &Entity<Editor>,
+    cx: &mut VisualTestContext,
+    what: fn(&mut Editor, &mut Context<Editor>),
+) {
+    cx.cx.update(|cx| editor.update(cx, what));
+    cx.run_until_parked();
+    draw(cx);
+}
+
+/// Lets `ms` pass for the editor, and lets it do what the time brings.
+fn pass(cx: &mut VisualTestContext, ms: u64) {
+    cx.executor().advance_clock(std::time::Duration::from_millis(ms));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+}
+
+#[gpui::test]
+fn an_animation_is_made_of_the_selected_slices_and_shown_on_its_timeline(cx: &mut TestAppContext) {
+    let (editor, cx) = opened(cx, "selected.png", 16.0);
+    click_sheet(&editor, cx, 8.5, 7.5, Modifiers::default());
+    click_sheet(
+        &editor,
+        cx,
+        33.5,
+        7.5,
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+    );
+    assert_eq!(selection(&editor, cx), [0, 2]);
+
+    // Two frames, of the two slices, named as export would name them; and an animation of them in
+    // their order, each moment for a tenth of a second, on show from its first.
+    tell(&editor, cx, |editor, cx| editor.make_animation_of_selection(cx));
+    let named: Vec<String> = editor.read_with(cx, |editor, cx| {
+        editor
+            .doc()
+            .read(cx)
+            .frames
+            .iter()
+            .map(|frame| frame.name.clone())
+            .collect()
+    });
+    assert_eq!(named, ["selected_0001", "selected_0003"]);
+    assert_eq!(animations(&editor, cx), 1);
+    assert_eq!(moments_of(&editor, cx, 0), [(0, 100), (1, 100)]);
+    assert_eq!(on_show(&editor, cx), (Some(0), 0, Some(0)));
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((10, 8)), "all one size here");
+
+    // The column right of the canvas shows the timeline of the animation on show.
+    let timeline = editor.read_with(cx, |editor, _| editor.timeline().clone());
+    assert_eq!(timeline.read_with(cx, |timeline, _| timeline.state().item_count()), 2);
+
+    // Another, of every slice: named apart from the first, as the sheet is with a number after.
+    tell(&editor, cx, |editor, cx| editor.make_animation_of_all(cx));
+    assert_eq!(animations(&editor, cx), 2);
+    assert_eq!(animation_named(&editor, cx, 0), "selected");
+    assert_eq!(animation_named(&editor, cx, 1), "selected_2");
+    assert_eq!(on_show(&editor, cx), (Some(1), 0, Some(2)));
+    assert_eq!(moments_of(&editor, cx, 1), [(2, 100), (3, 100), (4, 100)]);
+    let timeline = editor.read_with(cx, |editor, _| editor.timeline().clone());
+    assert_eq!(timeline.read_with(cx, |timeline, _| timeline.state().item_count()), 3);
+
+    // Making one is a step: its frames and the animation go together.
+    step_back(&editor, cx);
+    assert_eq!((animations(&editor, cx), frames(&editor, cx)), (1, 2));
+    assert_eq!(on_show(&editor, cx), (None, 0, None), "the sheet stays on show");
+
+    // The way back to all of them leaves the animation on show, and shows the sheet.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_animation(0, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(on_show(&editor, cx), (Some(0), 0, Some(0)));
+    tell(&editor, cx, |editor, cx| editor.show_animation_list(cx));
+    assert_eq!(on_show(&editor, cx), (None, 0, None));
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)));
+    // Back among all of them, the list lays them out.
+    let list = editor.read_with(cx, |editor, _| editor.animations().clone());
+    assert_eq!(list.read_with(cx, |list, _| list.state().item_count()), 1);
+}
+
+#[gpui::test]
+fn the_timeline_s_edits_are_each_a_step(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "edited.png", 16.0);
+    at_moment(&editor, cx, 1);
+    let walked_down = [(0, 100), (1, 250), (2, 100), (1, 100)];
+
+    // The moment on show shows for as long as typed, at least ten milliseconds.
+    tell(&editor, cx, |editor, cx| editor.set_moment_ms(250.0, cx));
+    assert_eq!(moments_of(&editor, cx, 0), walked_down);
+    step_back(&editor, cx);
+    assert_eq!(moments_of(&editor, cx, 0), [(0, 100), (1, 100), (2, 100), (1, 100)]);
+    // Telling it the time it already shows for is no step: what there is to bring back stays.
+    tell(&editor, cx, |editor, cx| editor.set_moment_ms(100.0, cx));
+    assert!(editor.read_with(cx, |editor, cx| editor.doc().read(cx).can_redo()));
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.redo(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(moments_of(&editor, cx, 0), walked_down);
+    tell(&editor, cx, |editor, cx| editor.set_moment_ms(1.0, cx));
+    assert_eq!(moments_of(&editor, cx, 0), [(0, 100), (1, 10), (2, 100), (1, 100)]);
+    step_back(&editor, cx);
+    assert_eq!(moments_of(&editor, cx, 0), walked_down);
+
+    // Earlier, and back later: the moment on show goes with it.
+    tell(&editor, cx, |editor, cx| editor.earlier_moment(cx));
+    assert_eq!(moments_of(&editor, cx, 0), [(1, 250), (0, 100), (2, 100), (1, 100)]);
+    assert_eq!(on_show(&editor, cx), (Some(0), 0, Some(1)));
+    assert_eq!(
+        shown_pixels(&editor, cx),
+        stage_pixels(&editor, cx, 0, None),
+        "the canvas follows"
+    );
+    tell(&editor, cx, |editor, cx| editor.later_moment(cx));
+    assert_eq!(moments_of(&editor, cx, 0), walked_down);
+    assert_eq!(on_show(&editor, cx), (Some(0), 1, Some(1)));
+    // At the ends there is nowhere to go.
+    tell(&editor, cx, |editor, cx| editor.last_moment(cx));
+    tell(&editor, cx, |editor, cx| editor.later_moment(cx));
+    assert_eq!(moments_of(&editor, cx, 0), walked_down);
+    assert_eq!(on_show(&editor, cx).1, 3);
+    tell(&editor, cx, |editor, cx| editor.first_moment(cx));
+    tell(&editor, cx, |editor, cx| editor.earlier_moment(cx));
+    assert_eq!(moments_of(&editor, cx, 0), walked_down);
+    assert_eq!(on_show(&editor, cx).1, 0);
+
+    // A copy after it, the same frame for as long; and taking one out lets the next into its place.
+    at_moment(&editor, cx, 1);
+    tell(&editor, cx, |editor, cx| editor.duplicate_moment(cx));
+    assert_eq!(
+        moments_of(&editor, cx, 0),
+        [(0, 100), (1, 250), (1, 250), (2, 100), (1, 100)]
+    );
+    tell(&editor, cx, |editor, cx| editor.remove_moment(cx));
+    assert_eq!(moments_of(&editor, cx, 0), walked_down);
+    assert_eq!(on_show(&editor, cx), (Some(0), 1, Some(1)));
+
+    // Whether it repeats.
+    assert_eq!(repeats(&editor, cx), Some(true));
+    tell(&editor, cx, |editor, cx| editor.set_repeating(false, cx));
+    assert_eq!(repeats(&editor, cx), Some(false));
+    step_back(&editor, cx);
+    assert_eq!(repeats(&editor, cx), Some(true));
+}
+
+#[gpui::test]
+fn the_animation_plays_by_the_clock_and_goes_round_or_stops_at_its_end(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "played.png", 16.0);
+    // The test turns the clock: left to itself the scheduler runs on to whatever timer is next, which with
+    // an animation repeating never comes to an end.
+    cx.executor().allow_parking();
+    // Not repeating, it plays to its last moment and stops there.
+    tell(&editor, cx, |editor, cx| editor.set_repeating(false, cx));
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.play(cx)));
+    cx.run_until_parked();
+    assert!(editor.read_with(cx, |editor, _| editor.playing()));
+
+    // Nothing moves before the first moment's time is up.
+    pass(cx, 99);
+    assert_eq!(on_show(&editor, cx).1, 0);
+    for at in [1, 2, 3] {
+        pass(cx, if at == 1 { 1 } else { 100 });
+        assert_eq!(on_show(&editor, cx).1, at, "moment {at}");
+        assert!(editor.read_with(cx, |editor, _| editor.playing()));
+    }
+    pass(cx, 100);
+    assert_eq!(on_show(&editor, cx).1, 3, "stopped at the end");
+    assert!(!editor.read_with(cx, |editor, _| editor.playing()));
+    // Each of the four moments stayed on show for its own time, to the millisecond.
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.play_report()),
+        Some(PlayReport {
+            moments: 4,
+            seconds: 0.4,
+            mean_off_ms: 0.0,
+            most_off_ms: 0.0,
+        })
+    );
+
+    // Repeating, it goes round from the last to the first, for as long as it plays.
+    tell(&editor, cx, |editor, cx| editor.set_repeating(true, cx));
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.play(cx)));
+    cx.run_until_parked();
+    for at in [0, 1, 2, 3, 0, 1] {
+        pass(cx, 100);
+        assert_eq!(on_show(&editor, cx).1, at, "moment {at}");
+    }
+
+    // P pauses it, and P plays it on from where it stands.
+    cx.simulate_keystrokes("p");
+    cx.run_until_parked();
+    assert!(!editor.read_with(cx, |editor, _| editor.playing()));
+    pass(cx, 500);
+    assert_eq!(on_show(&editor, cx).1, 1);
+    cx.simulate_keystrokes("p");
+    cx.run_until_parked();
+    assert!(editor.read_with(cx, |editor, _| editor.playing()));
+    pass(cx, 100);
+    assert_eq!(on_show(&editor, cx).1, 2);
+
+    // The skin shows when the animation stands, and not while it plays.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_skin(true, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(canvas(&editor, cx).read_with(cx, |canvas, _| canvas.options().stage.unwrap().skin.is_none()));
+    cx.simulate_keystrokes("p");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(canvas(&editor, cx).read_with(cx, |canvas, _| canvas.options().stage.unwrap().skin.is_some()));
+
+    // Leaving the animation stops it; and with none on show, P is nothing.
+    tell(&editor, cx, |editor, cx| editor.play(cx));
+    assert!(editor.read_with(cx, |editor, _| editor.playing()));
+    tell(&editor, cx, |editor, cx| editor.show_sheet(cx));
+    assert!(!editor.read_with(cx, |editor, _| editor.playing()));
+    cx.simulate_keystrokes("p");
+    cx.run_until_parked();
+    assert!(!editor.read_with(cx, |editor, _| editor.playing()));
+}
+
+#[gpui::test]
+fn the_animation_on_show_writes_a_gif_and_a_strip_that_read_back_as_it_stands(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "written.png", 16.0);
+    let dir = scratch("reel");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_reel_to(ReelForm::Gif, dir.clone(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    let gif = dir.join("walk.gif");
+    assert!(gif.is_file(), "written by the animation's name");
+    assert_eq!(
+        sprite_core::reel::read(&gif).expect("read back"),
+        reel::Read {
+            size: (10, 10),
+            repeat: true,
+            ms: vec![100; 4],
+        }
+    );
+    // And it says so.
+    let toaster = editor.read_with(cx, |editor, _| editor.toaster().clone());
+    let said = toaster.read_with(cx, |toaster, _| toaster.shown());
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].1, Some(ely_core::primitives::Severity::Success));
+    assert_eq!(said[0].0.to_string(), "Wrote walk.gif to ".to_string() + &dir.display().to_string());
+
+    // A strip: the picture, and the file beside it.
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| editor.save_reel_to(ReelForm::Strip, dir.clone(), cx))
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    let strip = sprite_core::SheetImage::load(&dir.join("walk.png")).expect("a PNG");
+    assert_eq!((strip.w, strip.h), (40, 10));
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("walk.json")).expect("read"))
+            .expect("JSON");
+    assert_eq!(json["moments"].as_array().map(Vec::len), Some(4));
+
+    // The time the timeline gives a moment is the time the GIF gives its frame.
+    tell(&editor, cx, |editor, cx| editor.set_moment_ms(250.0, cx));
+    tell(&editor, cx, |editor, cx| editor.set_repeating(false, cx));
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| editor.save_reel_to(ReelForm::Gif, dir.clone(), cx))
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    let back = sprite_core::reel::read(&gif).expect("read back");
+    assert_eq!(back.ms, [250, 100, 100, 100]);
+    assert!(!back.repeat);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn an_animation_is_named_by_its_field_unless_that_is_no_name_for_a_file(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "named.png", 16.0);
+    let typed = |cx: &mut TestAppContext, text: &str, commit: fn(&mut Editor, &mut Context<Editor>)| {
+        cx.update(|cx| {
+            let field = editor.read_with(cx, |editor, _| editor.animation_name().clone());
+            field.update(cx, |input, cx| input.set_text(text, cx));
+            editor.update(cx, commit);
+        });
+    };
+    typed(cx, "  run  ", |editor, cx| editor.animation_name_committed(cx));
+    assert_eq!(animation_named(&editor, cx, 0), "run", "trimmed");
+    for bad in ["", "a/b", ".."] {
+        typed(cx, bad, |editor, cx| editor.animation_name_committed(cx));
+        assert_eq!(animation_named(&editor, cx, 0), "run", "{bad:?} refused");
+    }
+    step_back(&editor, cx);
+    assert_eq!(animation_named(&editor, cx, 0), "walk");
+}
+
+#[gpui::test]
+fn the_frames_are_made_into_an_animation_and_changing_list_leaves_it(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "ordered.png", 8.0);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame_of_sheet(cx)));
+    cx.run_until_parked();
+    assert_eq!(frames(&editor, cx), 2);
+
+    // The frames the document holds, in their order.
+    tell(&editor, cx, |editor, cx| editor.make_animation_of_frames(cx));
+    assert_eq!(moments_of(&editor, cx, 0), [(0, 100), (1, 100)]);
+    assert_eq!(on_show(&editor, cx), (Some(0), 0, Some(0)));
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)), "the larger frame's size");
+
+    // Only the frames keep a frame on show: going to their list, or to the slices', leaves the animation.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_list(List::Frames, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(on_show(&editor, cx), (None, 0, None));
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)));
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_animation(0, cx)));
+    cx.run_until_parked();
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_list(List::Slices, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(on_show(&editor, cx), (None, 0, None));
+    // With no slice selected there is nothing to make one of.
+    cx.cx.update(|cx| {
+        let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+        doc.update(cx, |doc, cx| {
+            doc.select(Vec::new());
+            cx.notify();
+        })
+    });
+    tell(&editor, cx, |editor, cx| editor.make_animation_of_selection(cx));
+    assert_eq!(animations(&editor, cx), 1);
 }
