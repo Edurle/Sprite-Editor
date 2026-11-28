@@ -245,6 +245,8 @@ pub struct Options {
     pub colour: Colour,
     /// Whether the rectangle and the ellipse are drawn filled.
     pub filled: bool,
+    /// How far a pixel may be from the colour the fill starts at, each channel from its own, and be filled with it.
+    pub fill_tolerance: u8,
     /// Show the key colour and the paper inside the frames the way export writes them: transparent.
     pub preview: bool,
     /// Mark the regions the slicer left out as too small to be a frame.
@@ -263,6 +265,7 @@ impl Default for Options {
             frame: None,
             colour: Colour([0, 0, 0, 255]),
             filled: false,
+            fill_tolerance: 0,
             preview: false,
             show_ignored: false,
             overlay: true,
@@ -1524,7 +1527,7 @@ impl Canvas {
             Tool::Fill => {
                 self.doc.update(cx, |doc, cx| {
                     doc.checkpoint();
-                    doc.fill(index, pixel, colour, clip);
+                    doc.fill_near(index, pixel, colour, self.options.fill_tolerance, clip);
                     cx.notify();
                 });
                 Press::Fill

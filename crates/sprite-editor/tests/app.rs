@@ -3156,3 +3156,37 @@ fn a_frame_is_saved_as_an_indexed_png_in_the_indexed_mode(cx: &mut TestAppContex
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[gpui::test]
+fn the_fill_takes_the_colours_near_where_it_starts_within_the_tolerance(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "tolerant.png", 8.0);
+    // Along the top row: two greys of one shade, two a little lighter, one lighter still, and one far off.
+    let grey = |shade: u8| [shade, shade, shade, 255];
+    take(&editor, cx, Tool::Pencil);
+    for (x, shade) in [(0, 100), (1, 100), (2, 105), (3, 105), (4, 110), (5, 200)] {
+        paint_with(&editor, cx, Colour::rgb(shade, shade, shade));
+        click_pixel(&editor, cx, x, 0);
+    }
+    let at = |cx: &mut VisualTestContext, x: i32| pixel(&frame_pixels(&editor, cx, 0), 10, x, 0);
+
+    // With no tolerance the fill takes the one colour it starts at, and stops at the next.
+    take(&editor, cx, Tool::Fill);
+    paint_with(&editor, cx, RED);
+    click_pixel(&editor, cx, 0, 0);
+    assert_eq!(
+        (at(cx, 0), at(cx, 1), at(cx, 2)),
+        (RED.0, RED.0, grey(105))
+    );
+
+    // Within ten of where it starts: the greys near it go too, and the one far off stays.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_fill_tolerance(10.0, cx)));
+    assert_eq!(editor.read_with(cx, |editor, _| editor.fill_tolerance()), 10);
+    click_pixel(&editor, cx, 2, 0);
+    assert_eq!(
+        (at(cx, 1), at(cx, 2), at(cx, 3), at(cx, 4), at(cx, 5)),
+        (RED.0, RED.0, RED.0, RED.0, grey(200))
+    );
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(shown_pixels(&editor, cx), frame_shown(&editor, cx), "the canvas shows what was filled");
+}
+

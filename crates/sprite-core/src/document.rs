@@ -1272,6 +1272,21 @@ impl Document {
         })
     }
 
+    /// Fills, with `colour`, the pixels within `tolerance` of the colour at `at`, each channel from its own,
+    /// that are joined to it edge to edge, as the fill tool does with a tolerance.
+    pub fn fill_near(
+        &mut self,
+        frame: usize,
+        at: (i32, i32),
+        colour: Colour,
+        tolerance: u8,
+        clip: Option<Rect>,
+    ) -> Rect {
+        self.edit(frame, |edit| {
+            paint::fill_within(edit, at, colour.0, tolerance, clip);
+        })
+    }
+
     /// Draws a rectangle of `colour` from one corner of `rect` to the other: its four sides, or all of it when
     /// `filled`.
     pub fn rectangle(

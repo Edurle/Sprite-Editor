@@ -263,6 +263,8 @@ pub struct Editor {
     colour: Colour,
     /// Whether the rectangle and the ellipse are drawn filled.
     filled: bool,
+    /// How far a pixel may be from the colour the fill starts at, each channel from its own, and be filled with it.
+    fill_tolerance: u8,
     /// What the folder dialog being shown is to choose a folder for.
     writing: Option<Writing>,
     /// The slice the pointer asked a menu for, and the request to open it: a number new each time, and where.
@@ -472,6 +474,7 @@ impl Editor {
             stays: Vec::new(),
             colour: Colour([0, 0, 0, 255]),
             filled: false,
+            fill_tolerance: 0,
             writing: None,
             menu_at: None,
             menu: None,
@@ -594,6 +597,17 @@ impl Editor {
     /// Whether the rectangle and the ellipse are drawn filled.
     pub fn filled(&self) -> bool {
         self.filled
+    }
+
+    /// How far a pixel may be from the colour the fill starts at, each channel from its own, and be filled with it.
+    pub fn fill_tolerance(&self) -> u8 {
+        self.fill_tolerance
+    }
+
+    /// How far a pixel may be from the colour the fill starts at, from nothing to the whole range of a channel.
+    pub fn set_fill_tolerance(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.fill_tolerance = value.round().clamp(0.0, 255.0) as u8;
+        cx.notify();
     }
 
     /// Shows the slices or the frames in the column right of the canvas.
@@ -2318,6 +2332,7 @@ impl Editor {
         panels::brush::Brush {
             colour: self.colour,
             filled: self.filled,
+            tolerance: self.fill_tolerance,
         }
     }
 
@@ -3130,6 +3145,7 @@ impl Editor {
                     }),
                     colour: self.colour,
                     filled: self.filled,
+                    fill_tolerance: self.fill_tolerance,
                     preview: self.preview,
                     show_ignored: self.show_ignored,
                     overlay: !self.bare,

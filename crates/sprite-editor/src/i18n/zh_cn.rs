@@ -65,6 +65,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("panel.brush", "画笔"),
     ("panel.frame", "帧"),
     ("brush.filled", "实心图形"),
+    ("brush.tolerance", "填充容差：像素离填充起点的颜色多远还算同一种颜色"),
     ("frame.name", "名称"),
     ("frame.name_placeholder", "它的文件就叫这个名字"),
     ("frame.size", "{w} × {h} px"),

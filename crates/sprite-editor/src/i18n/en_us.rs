@@ -74,6 +74,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("panel.brush", "BRUSH"),
     ("panel.frame", "FRAME"),
     ("brush.filled", "Filled shapes"),
+    ("brush.tolerance", "Fill tolerance: how far a pixel may be from the colour the fill starts at"),
     ("frame.name", "Name"),
     ("frame.name_placeholder", "Its file is written by this name"),
     ("frame.size", "{w} × {h} px"),

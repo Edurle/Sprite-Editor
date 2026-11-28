@@ -3,7 +3,7 @@
 //! Each takes a [`Surface`], which says what stands at a pixel and changes it, and stays off every pixel outside
 //! `clip` when there is one. What they say back is the box of the pixels they changed.
 
-use crate::rect::Rect;
+use crate::{colour::{Colour, Matcher}, rect::Rect};
 
 /// What a rasterizer draws on.
 pub trait Surface {
@@ -135,6 +135,20 @@ pub fn fill<S: Surface>(
     colour: [u8; 4],
     clip: Option<Rect>,
 ) -> Rect {
+    fill_within(surface, at, colour, 0, clip)
+}
+
+/// Fills, with `colour`, the pixels that (`x`, `y`) is among, those joined to it edge to edge: each within
+/// `tolerance` of the colour the pixel has when the fill begins, every channel from its own.
+///
+/// Nothing changes when the pixel is already `colour` or lies outside `clip`.
+pub fn fill_within<S: Surface>(
+    surface: &mut S,
+    at: (i32, i32),
+    colour: [u8; 4],
+    tolerance: u8,
+    clip: Option<Rect>,
+) -> Rect {
     let (w, h) = surface.size();
     let bounds = clip.unwrap_or(Rect::new(0, 0, w, h)).clip_to(Rect::new(0, 0, w, h));
     let Some(seed) = surface.get(at.0, at.1) else {
@@ -143,8 +157,14 @@ pub fn fill<S: Surface>(
     if seed == colour || !bounds.contains(at.0, at.1) {
         return Rect::default();
     }
-    // A pixel still to fill: the seed's colour, and inside the bounds.
-    let alike = |surface: &S, x: i32, y: i32| bounds.contains(x, y) && surface.get(x, y) == Some(seed);
+    // A pixel still to fill: within the tolerance of the seed's colour, and inside the bounds.
+    let within = Matcher::new(Colour(seed), tolerance);
+    let alike = |surface: &S, x: i32, y: i32| {
+        bounds.contains(x, y)
+            && surface
+                .get(x, y)
+                .is_some_and(|pixel| pixel != colour && within.matches(pixel))
+    };
     let mut changed = Rect::default();
     let mut stack = vec![at];
     while let Some((x, y)) = stack.pop() {
@@ -152,8 +172,9 @@ pub fn fill<S: Surface>(
             continue;
         }
         // Back to the left end of the run of pixels, then along it to the right, filling as it goes and
-        // marking where the runs above and below begin. What is filled is no longer the seed's colour, so
-        // nothing is marked twice.
+        // marking where the runs above and below begin. What is filled is no longer alike, the colour it
+        // took being left out of it, so nothing is marked twice: where the colour is itself within the
+        // tolerance, as it may be, it would be marked for ever otherwise.
         let mut left = x;
         while left > bounds.x && alike(surface, left - 1, y) {
             left -= 1;
@@ -210,7 +231,7 @@ fn swap<S: Surface>(surface: &mut S, a: (i32, i32), b: (i32, i32)) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLEAR, ellipse, fill, flip, line, rectangle};
+    use super::{CLEAR, ellipse, fill, fill_within, flip, line, rectangle};
     use crate::{
         colour::Colour,
         paint::Surface,
@@ -554,6 +575,57 @@ mod tests {
             bitmap.get(0, 1),
             Some(GROUND),
             "the same colour, but outside the clip"
+        );
+    }
+
+    #[test]
+    fn a_fill_within_a_tolerance_takes_the_colours_near_the_seed_s() {
+        let grey = |shade: u8| [shade, shade, shade, 255];
+        // Three bands of grey a little apart, then one a step further than ten, then one far off.
+        let mut bitmap = Bitmap::new(8, 1, grey(100));
+        for x in 3..5 {
+            bitmap.set(x, 0, grey(105));
+        }
+        bitmap.set(5, 0, grey(110));
+        bitmap.set(6, 0, grey(111));
+        bitmap.set(7, 0, grey(200));
+        assert_eq!(
+            fill_within(&mut bitmap, (0, 0), OTHER, 10, None),
+            Rect::new(0, 0, 6, 1),
+            "within ten of the seed: the three bands are one region"
+        );
+        assert_eq!(
+            (bitmap.count(OTHER), bitmap.get(6, 0), bitmap.get(7, 0)),
+            (6, Some(grey(111)), Some(grey(200)))
+        );
+
+        // Exactly, which is a tolerance of nothing: the first band alone.
+        let mut bitmap = Bitmap::new(8, 1, grey(100));
+        for x in 3..8 {
+            bitmap.set(x, 0, grey(105));
+        }
+        assert_eq!(fill(&mut bitmap, (0, 0), OTHER, None), Rect::new(0, 0, 3, 1));
+        assert_eq!(bitmap.get(3, 0), Some(grey(105)));
+
+        // A colour to fill with that is itself within the tolerance: it comes to an end all the same, since
+        // what it filled is no longer taken, and it takes the bands near the seed and not only the seed.
+        let mut bitmap = Bitmap::new(6, 1, grey(100));
+        for x in 3..6 {
+            bitmap.set(x, 0, grey(105));
+        }
+        let near = grey(98);
+        assert_eq!(
+            fill_within(&mut bitmap, (0, 0), near, 10, None),
+            Rect::new(0, 0, 6, 1)
+        );
+        assert_eq!(bitmap.count(near), 6);
+
+        // Kept to a clip, as any fill.
+        let mut bitmap = Bitmap::new(8, 1, grey(100));
+        let clip = Rect::new(2, 0, 3, 1);
+        assert_eq!(
+            fill_within(&mut bitmap, (3, 0), OTHER, 10, Some(clip)),
+            clip
         );
     }
 
