@@ -23,15 +23,13 @@ use gpui::{
 };
 
 use sprite_core::{
-    DEFAULT_TEMPLATE, Document, ExportOptions, FrameSize, Rect, SheetImage, SliceMode,
-    SliceParams, SliceRun, background::Background, colour::Colour,
-    export::{self, FramePlan, FramesReport},
-    slicer,
+    DEFAULT_TEMPLATE, Document, ExportOptions, FrameSize, Rect, SheetImage, Skin, SliceMode, SliceParams,
+    SliceRun, background::Background, colour::Colour, export::{self, FramePlan, FramesReport}, slicer,
 };
 
 use crate::{
     args::Args,
-    canvas::{Canvas, CanvasEvent, Cursor, Options, PerfReport, Start, Tool, Verify},
+    canvas::{Canvas, CanvasEvent, Cursor, Options, PerfReport, Stage, Start, Tool, Verify},
     i18n,
     keys::{Export, Open},
     panels::{
@@ -47,6 +45,9 @@ use crate::{
 
 /// How wide a column beside the canvas is when the window opens, and how narrow and how wide it may be dragged.
 const COLUMN: f32 = 280.0;
+
+/// How many moments before and after the one on show the onion skin can reach.
+const SKIN_MOST: u8 = 5;
 const COLUMN_LEAST: f32 = 200.0;
 const COLUMN_MOST: f32 = 520.0;
 
@@ -161,8 +162,16 @@ pub struct Editor {
     show_ignored: bool,
     /// What the pointer does on the canvas.
     tool: Tool,
-    /// The frame on show in place of the sheet, by its place among the document's frames.
+    /// The frame on show in place of the sheet, by its place among the document's frames. While an animation
+    /// is on show it is the frame of its moment.
     frame: Option<usize>,
+    /// The animation on show in place of the sheet, by its place among the document's animations, and which of
+    /// its moments is on show.
+    animation: Option<usize>,
+    moment: usize,
+    /// Whether the onion skin shows, and how.
+    skin_on: bool,
+    skin: Skin,
     /// The colour the pencil, the fill and the shapes draw in.
     colour: Colour,
     /// Whether the rectangle and the ellipse are drawn filled.
@@ -254,7 +263,7 @@ impl Editor {
                     }
                 }
                 CanvasEvent::LeaveFrame => this.show_sheet(cx),
-                CanvasEvent::FrameGone => this.show_sheet(cx),
+                CanvasEvent::FrameGone => this.show_stands(cx),
                 CanvasEvent::StepFrame(forward) => this.step_frame(*forward, cx),
             }),
             cx.subscribe(&path_input, |this, _, event: &InputEvent, cx| {
@@ -263,8 +272,9 @@ impl Editor {
                     this.open_typed(typed, cx);
                 }
             }),
-            // The slices changed, or which of them is selected: every panel shows them.
-            cx.observe(&doc, |_, _, cx| cx.notify()),
+            // The slices changed, or which of them is selected: every panel shows them, and what is on show
+            // has to still be there.
+            cx.observe(&doc, |this, _, cx| this.show_stands(cx)),
             cx.subscribe(&template, |this, _, event: &InputEvent, cx| {
                 if *event == InputEvent::Changed {
                     this.template_changed(cx);
@@ -318,6 +328,14 @@ impl Editor {
             show_ignored: false,
             tool: Tool::Select,
             frame: None,
+            animation: None,
+            moment: 0,
+            skin_on: false,
+            skin: Skin {
+                before: 1,
+                after: 1,
+                opacity: 50,
+            },
             colour: Colour([0, 0, 0, 255]),
             filled: false,
             writing: None,
@@ -374,9 +392,30 @@ impl Editor {
         &self.frames
     }
 
-    /// The frame on show in place of the sheet, by its place among the document's frames.
+    /// The frame on show in place of the sheet, by its place among the document's frames. While an animation is
+    /// on show, the frame of its moment.
     pub fn frame(&self) -> Option<usize> {
         self.frame
+    }
+
+    /// The animation on show in place of the sheet, by its place among the document's animations.
+    pub fn animation(&self) -> Option<usize> {
+        self.animation
+    }
+
+    /// Which moment of the animation on show is on show.
+    pub fn moment(&self) -> usize {
+        self.moment
+    }
+
+    /// Whether the onion skin shows under the frame on show.
+    pub fn skin_on(&self) -> bool {
+        self.skin_on
+    }
+
+    /// How the onion skin shows.
+    pub fn skin(&self) -> Skin {
+        self.skin
     }
 
     /// The colour the pencil, the fill and the shapes draw in.
@@ -737,6 +776,8 @@ impl Editor {
         if self.doc.read(cx).frames.get(index).is_none() {
             return;
         }
+        self.animation = None;
+        self.moment = 0;
         self.frame = Some(index);
         self.listing = List::Frames;
         if !self.tool.on_frame() {
@@ -749,6 +790,7 @@ impl Editor {
 
     /// Shows the sheet again, with the tools that work on it.
     pub fn show_sheet(&mut self, cx: &mut Context<Self>) {
+        self.leave_animation();
         if self.frame.take().is_some() && !self.tool.on_sheet() {
             self.tool = self.tool.elsewhere();
         }
@@ -757,14 +799,33 @@ impl Editor {
 
     /// No frame is on show from now on, and the tools are the sheet's.
     fn leave_frame(&mut self) {
+        self.leave_animation();
         self.frame = None;
         if !self.tool.on_sheet() {
             self.tool = self.tool.elsewhere();
         }
     }
 
+    /// No animation is on show from now on.
+    fn leave_animation(&mut self) {
+        self.animation = None;
+        self.moment = 0;
+    }
+
     /// Shows the frame after the one on show, round the list, or the one before it. Nothing with no frames.
+    ///
+    /// With an animation on show it is the moment after the one on show, round the animation, or the one before.
     pub fn step_frame(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(count) = self.shown_animation(cx).map(|animation| animation.moments.len())
+            && count > 0
+        {
+            let next = match forward {
+                true => (self.moment + 1) % count,
+                false => (self.moment + count - 1) % count,
+            };
+            self.show_moment(next, cx);
+            return;
+        }
         let count = self.doc.read(cx).frames.len();
         if count == 0 {
             return;
@@ -781,6 +842,93 @@ impl Editor {
     /// zoom steps go and still whole.
     fn frame_start(&self) -> Start {
         self.start_scale.map_or(Start::Crisp, Start::Scale)
+    }
+
+    /// The animation on show, when it is still there.
+    fn shown_animation<'a>(&self, cx: &'a App) -> Option<&'a sprite_core::Animation> {
+        self.doc.read(cx).animations.get(self.animation?)
+    }
+
+    /// Shows the animation at `index` in place of the sheet, from its first moment, on its stage, with the tools
+    /// that work on a frame.
+    pub fn show_animation(&mut self, index: usize, cx: &mut Context<Self>) {
+        let first = self
+            .doc
+            .read(cx)
+            .animations
+            .get(index)
+            .and_then(|animation| animation.moments.first())
+            .map(|moment| moment.frame);
+        let Some(first) = first else {
+            return;
+        };
+        self.animation = Some(index);
+        self.moment = 0;
+        self.frame = Some(first);
+        self.listing = List::Frames;
+        if !self.tool.on_frame() {
+            self.tool = self.tool.elsewhere();
+        }
+        let start = self.frame_start();
+        self.canvas.update(cx, |canvas, cx| canvas.show_frame(start, cx));
+        cx.notify();
+    }
+
+    /// Shows the moment at `at` of the animation on show, as far along as the animation goes.
+    pub fn show_moment(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(animation) = self.shown_animation(cx) else {
+            return;
+        };
+        let at = at.min(animation.moments.len().saturating_sub(1));
+        let frame = animation.moments[at].frame;
+        if at == self.moment && self.frame == Some(frame) {
+            return;
+        }
+        self.moment = at;
+        self.frame = Some(frame);
+        cx.notify();
+    }
+
+    /// The document changed under what is on show: an animation may be gone, its moments moved or taken, or the
+    /// frame on show gone. What can no longer stand gives way, to the rest of its animation or to the sheet.
+    fn show_stands(&mut self, cx: &mut Context<Self>) {
+        match self.shown_animation(cx) {
+            Some(animation) => {
+                let at = self.moment.min(animation.moments.len().saturating_sub(1));
+                self.moment = at;
+                self.frame = animation.moments.get(at).map(|moment| moment.frame);
+            }
+            None if self.animation.is_some() => self.leave_frame(),
+            None if self.frame.is_some_and(|frame| self.doc.read(cx).frames.get(frame).is_none()) => {
+                self.leave_frame();
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// Shows the frames around the one on show through it, or stops.
+    pub fn set_skin(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.skin_on = on;
+        cx.notify();
+    }
+
+    /// How many moments before the one on show the skin shows, at most five.
+    pub fn set_skin_before(&mut self, before: u8, cx: &mut Context<Self>) {
+        self.skin.before = before.min(SKIN_MOST);
+        cx.notify();
+    }
+
+    /// How many moments after the one on show the skin shows, at most five.
+    pub fn set_skin_after(&mut self, after: u8, cx: &mut Context<Self>) {
+        self.skin.after = after.min(SKIN_MOST);
+        cx.notify();
+    }
+
+    /// How much of the frames around shows, in per cent.
+    pub fn set_skin_opacity(&mut self, opacity: u8, cx: &mut Context<Self>) {
+        self.skin.opacity = opacity.min(100);
+        cx.notify();
     }
 
     /// The frame on show's name field was left or submitted: what it says is the frame's name, if it is a name.
@@ -1744,6 +1892,11 @@ impl Editor {
                 Options {
                     tool: self.tool,
                     frame: self.frame,
+                    stage: self.animation.map(|animation| Stage {
+                        animation,
+                        moment: self.moment,
+                        skin: self.skin_on.then_some(self.skin),
+                    }),
                     colour: self.colour,
                     filled: self.filled,
                     preview: self.preview,

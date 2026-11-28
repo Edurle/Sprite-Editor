@@ -20,7 +20,9 @@ use gpui::{
     ParentElement, Pixels, Point, Render, ScrollEvent, ShapedLine, Window, black, canvas, div,
     font, point, px, size, white,
 };
-use sprite_core::{Colour, Document, Rect, SheetImage, Viewport, paint, tiles, viewport};
+use sprite_core::{
+    Colour, Document, Rect, SheetImage, Skin, Viewport, animation::stands, paint, tiles, viewport,
+};
 
 pub use check::Verify;
 
@@ -245,6 +247,9 @@ pub struct Options {
     pub show_ignored: bool,
     /// Draw the slices over the sheet. Off for the screenshot check, which reads the sheet's own pixels.
     pub overlay: bool,
+    /// The frame on show is a moment of an animation: the image is the animation's stage. `None` shows the frame
+    /// alone, as large as itself.
+    pub stage: Option<Stage>,
 }
 
 impl Default for Options {
@@ -257,8 +262,23 @@ impl Default for Options {
             preview: false,
             show_ignored: false,
             overlay: true,
+            stage: None,
         }
     }
+}
+
+/// A moment of an animation on show in place of the sheet.
+///
+/// The image is then the animation's stage, as large as its largest frame, and never changes size while the
+/// animation is on show: a frame stands on it with its bottom on the stage's, and the frames the skin shows lie
+/// under it. The stage is drawn again whole when the moment or the skin changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage {
+    /// The animation, by its place among the document's.
+    pub animation: usize,
+    pub moment: usize,
+    /// The onion skin under the frame. `None` while nothing of the frames around is to show, as while playing.
+    pub skin: Option<Skin>,
 }
 
 /// The frame times of an automatic pan.
@@ -500,6 +520,14 @@ pub struct Canvas {
     marquee: Option<Rect>,
     /// The line, rectangle or ellipse being drawn, as it stands so far.
     shape: Option<Shape>,
+    /// The moment of an animation the image shows, when the image is a stage; `None` while it is the sheet or
+    /// a frame alone.
+    stage: Option<Stage>,
+    /// Where the frame on show stands in the image, in the image's pixels: at its corner while the image is the
+    /// frame, in the middle at the bottom while the image is a stage. The tools work in the frame's own pixels.
+    frame_at: Rect,
+    /// Whether the document said something changed since the image was last made to show.
+    noted: bool,
 }
 
 impl EventEmitter<CanvasEvent> for Canvas {}
@@ -542,6 +570,9 @@ impl Canvas {
             floating: None,
             marquee: None,
             shape: None,
+            stage: None,
+            frame_at: Rect::default(),
+            noted: false,
         }
     }
 
@@ -564,6 +595,9 @@ impl Canvas {
         self.floating = None;
         self.marquee = None;
         self.shape = None;
+        self.stage = None;
+        self.frame_at = Rect::default();
+        self.noted = false;
         cx.notify();
     }
 
@@ -609,7 +643,14 @@ impl Canvas {
     /// show may have other pixels, or be gone.
     fn slices_changed(&mut self, cx: &mut Context<Self>) {
         let doc = self.doc.read(cx);
-        self.stale = self.stale.union(doc.dirty);
+        // What changed is said in the pixels of the frame on show: on a stage, where the frame stands.
+        let changed = if self.stage.is_some() {
+            doc.dirty.translated(self.frame_at.x, self.frame_at.y)
+        } else {
+            doc.dirty
+        };
+        self.stale = self.stale.union(changed);
+        self.noted = true;
         if self.shown.is_some_and(|index| doc.frames.get(index).is_none()) {
             cx.emit(CanvasEvent::FrameGone);
         }
@@ -621,9 +662,13 @@ impl Canvas {
     /// Makes the image on show the frame the editor asks for, as it stands in the document: one other than was
     /// on show, whole, or the same one changed over `stale`. A sheet asked for goes back to where it stood.
     ///
-    /// Called from the canvas's prepaint. Whether every tile is to be cut again.
+    /// While the frame is a moment of an animation the image is the animation's stage, drawn again whole
+    /// whenever the moment or the skin changes.
+    ///
+    /// Called from the canvas's prepaint. Whether every tile is to be cut again, and this frame at once.
     fn settle_frame(&mut self, stale: Rect, cx: &mut Context<Self>) -> bool {
         let doc = self.doc.read(cx);
+        let noted = std::mem::take(&mut self.noted);
         let asked = self.options.frame;
         let frame = asked.and_then(|index| Some((index, doc.frames.get(index)?)));
         let Some((index, frame)) = frame else {
@@ -631,6 +676,8 @@ impl Canvas {
                 return false;
             };
             // Back to the sheet, where it stood.
+            self.stage = None;
+            self.frame_at = Rect::default();
             self.image = Some(doc.source.clone());
             self.floating = None;
             self.marquee = None;
@@ -643,12 +690,78 @@ impl Canvas {
             }
             return true;
         };
+        // A moment of an animation, while the animation is still there to size its stage.
+        let stage = self.options.stage.and_then(|stage| {
+            let size = doc.animations.get(stage.animation)?.stage_size(&doc.frames)?;
+            Some((stage, size))
+        });
+        if let Some((stage, size)) = stage {
+            // Drawn again whole when the moment or the skin changes, or the stage or the frame changes size; with
+            // a skin on show, whenever the document changed, since any frame under it may have; and when the
+            // frame on show is stale whole, since it may be another frame than stood there, and what lies
+            // around it on the stage has to go too.
+            let skin = stage.skin;
+            let at = self.frame_at;
+            let whole_frame = at.w == frame.w
+                && at.h == frame.h
+                && stale.x <= at.x
+                && stale.y <= at.y
+                && stale.right() >= at.right()
+                && stale.bottom() >= at.bottom();
+            let again = self.stage != Some(stage)
+                || self.shown != Some(index)
+                || self
+                    .image
+                    .as_ref()
+                    .is_none_or(|image| (image.w, image.h) != size)
+                || (at.w, at.h) != (frame.w, frame.h)
+                || whole_frame
+                || (skin.is_some() && (noted || !stale.is_empty()));
+            if again && let Ok(picture) = doc.stage(stage.animation, stage.moment, skin) {
+                if self.shown.is_none() {
+                    // A frame takes the sheet's place; the sheet's view is kept for going back.
+                    self.sheet_view = Some(self.viewport);
+                    self.place = Some(self.frame_place.take().unwrap_or(Start::Crisp));
+                } else if self
+                    .image
+                    .as_ref()
+                    .is_none_or(|image| (image.w, image.h) != size)
+                {
+                    // The zoom stays, about the middle.
+                    self.viewport = self.centred(self.viewport.scale);
+                }
+                // Written over in place where it can be: the tiles cut from it stay the same tiles.
+                match self
+                    .image
+                    .as_mut()
+                    .filter(|image| (image.w, image.h) == size)
+                {
+                    Some(image) => Arc::make_mut(image).bgra.copy_from_slice(&picture.bgra),
+                    None => {
+                        self.image = Some(Arc::new(
+                            SheetImage::from_bgra(size.0, size.1, picture.bgra)
+                                .expect("a stage is the size it says"),
+                        ));
+                    }
+                }
+                let (x, y) = stands(size, (frame.w, frame.h));
+                self.shown = Some(index);
+                self.stage = Some(stage);
+                self.frame_at = Rect::new(x, y, frame.w, frame.h);
+                self.carry(Rect::new(0, 0, size.0, size.1));
+                return true;
+            }
+            if !stale.is_empty() {
+                self.refresh(stale, cx);
+            }
+            return false;
+        }
         let same = self.shown == Some(index)
             && self
                 .image
                 .as_ref()
                 .is_some_and(|image| (image.w, image.h) == (frame.w, frame.h));
-        if same {
+        if same && self.stage.is_none() {
             if !stale.is_empty() {
                 self.refresh(stale, cx);
             }
@@ -666,42 +779,56 @@ impl Canvas {
         }
         self.image = Some(Arc::new(image));
         self.shown = Some(index);
+        self.stage = None;
+        self.frame_at = Rect::new(0, 0, frame.w, frame.h);
         self.floating = None;
         self.transparency = None;
         self.labels.clear();
         true
     }
 
-    /// Writes into the image on show what the frame shows over `region` of it, and what the move tool carries
-    /// there. Nothing comes of it while the sheet is on show.
+    /// Writes into the image on show what the frame on show shows over `region` of it, in the image's pixels,
+    /// and what the move tool carries there. Nothing comes of it while the sheet is on show.
     fn refresh(&mut self, region: Rect, cx: &mut Context<Self>) {
         let Some(index) = self.shown else {
             return;
         };
         let image = Arc::make_mut(self.image.as_mut().expect("a frame is on show"));
-        let region = region.clip_to(image.rect());
-        if region.is_empty() {
+        // The part of the frame that lies in the region, in the frame's own pixels.
+        let at = self.frame_at;
+        let part = region
+            .clip_to(image.rect())
+            .clip_to(at)
+            .translated(-at.x, -at.y);
+        if !part.is_empty() {
+            let shown = self.doc.read(cx).composite(index, part);
+            let row = (part.w * 4) as usize;
+            for (y, pixels) in (part.y..part.bottom()).zip(shown.chunks_exact(row)) {
+                let to = ((y + at.y) * image.w + part.x + at.x) as usize * 4;
+                image.bgra[to..to + row].copy_from_slice(pixels);
+            }
+        }
+        self.carry(region);
+    }
+
+    /// Writes into the image on show what the move tool carries that stands in `region` of it.
+    fn carry(&mut self, region: Rect) {
+        let Some(floating) = &self.floating else {
             return;
-        }
-        let shown = self.doc.read(cx).composite(index, region);
-        let row = (region.w * 4) as usize;
-        for (y, pixels) in (region.y..region.bottom()).zip(shown.chunks_exact(row)) {
-            let to = ((y * image.w + region.x) * 4) as usize;
-            image.bgra[to..to + row].copy_from_slice(pixels);
-        }
-        if let Some(floating) = &self.floating {
-            let at = floating.at;
-            let carried = floating.pixels.top().expect("a layer");
-            for y in 0..floating.pixels.h {
-                for x in 0..floating.pixels.w {
-                    let (tx, ty) = (at.0 + x, at.1 + y);
-                    if !region.contains(tx, ty) {
-                        continue;
-                    }
-                    let from = ((y * floating.pixels.w + x) * 4) as usize;
-                    let to = ((ty * image.w + tx) * 4) as usize;
-                    image.bgra[to..to + 4].copy_from_slice(&carried.bgra[from..from + 4]);
+        };
+        let pixels = &floating.pixels;
+        let carried = pixels.top().expect("a layer");
+        let image = Arc::make_mut(self.image.as_mut().expect("a frame is on show"));
+        let (ox, oy) = (self.frame_at.x + floating.at.0, self.frame_at.y + floating.at.1);
+        for y in 0..pixels.h {
+            for x in 0..pixels.w {
+                let (tx, ty) = (ox + x, oy + y);
+                if !region.contains(tx, ty) {
+                    continue;
                 }
+                let from = ((y * pixels.w + x) * 4) as usize;
+                let to = ((ty * image.w + tx) * 4) as usize;
+                image.bgra[to..to + 4].copy_from_slice(&carried.bgra[from..from + 4]);
             }
         }
     }
@@ -746,6 +873,8 @@ impl Canvas {
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.image = None;
         self.hover = None;
+        self.stage = None;
+        self.frame_at = Rect::default();
         self.store.update(cx, |store, _| store.clear(window));
         cx.notify();
     }
@@ -1095,12 +1224,17 @@ impl Canvas {
             self.pan_by(at.x - last.x, at.y - last.y, cx);
         }
         let (cxp, cyp) = self.to_canvas(at);
-        let hover = self.sheet_pixel(cxp, cyp);
+        let hover = self.pixel_under(cxp, cyp, cx);
         if hover != self.hover {
             self.hover = hover;
             cx.emit(CanvasEvent::Hover(hover));
         }
-        let under = hover.and_then(|hover| self.doc.read(cx).slice_at(hover.x, hover.y));
+        // A frame has no slices over it.
+        let under = if self.shown.is_some() {
+            None
+        } else {
+            hover.and_then(|hover| self.doc.read(cx).slice_at(hover.x, hover.y))
+        };
         if under != self.hover_slice {
             self.hover_slice = under;
             cx.notify();
@@ -1135,18 +1269,56 @@ impl Canvas {
         Some(self.viewport.to_sheet(cxp, cyp))
     }
 
-    /// The sheet pixel under a window point, brought back onto the sheet when the pointer is off it.
+    /// The sheet pixel under a window point, brought back onto the sheet when the pointer is off it; onto the
+    /// frame on show, in its own pixels, while one is on show.
     fn sheet_pixel_near(&self, at: Point<Pixels>) -> Option<(i32, i32)> {
         let image = self.image.as_ref()?;
         let (sx, sy) = self.sheet_point_beyond(at)?;
-        let near = |at: f32, most: i32| (at.floor() as i32).clamp(0, most - 1);
-        Some((near(sx, image.w), near(sy, image.h)))
+        let near = |at: f32, least: i32, most: i32| (at.floor() as i32).clamp(least, most - 1);
+        if self.shown.is_some() {
+            let frame = self.frame_at;
+            return Some((
+                near(sx, frame.x, frame.right()) - frame.x,
+                near(sy, frame.y, frame.bottom()) - frame.y,
+            ));
+        }
+        Some((near(sx, 0, image.w), near(sy, 0, image.h)))
     }
 
     /// The sheet pixel under a window point, with its colour.
-    fn cursor_at(&self, at: Point<Pixels>) -> Option<Cursor> {
+    fn cursor_at(&self, at: Point<Pixels>, cx: &App) -> Option<Cursor> {
         let (cxp, cyp) = self.to_canvas(at);
-        self.sheet_pixel(cxp, cyp)
+        self.pixel_under(cxp, cyp, cx)
+    }
+
+    /// The pixel under a canvas point, in device pixels: of the sheet, or of the frame on show in its own pixels,
+    /// as the frame shows them whatever lies under them on the stage. Off the frame there is none.
+    fn pixel_under(&self, cx: f32, cy: f32, app: &App) -> Option<Cursor> {
+        if let Some(index) = self.shown {
+            let (sx, sy) = self.viewport.to_sheet(cx, cy);
+            let frame = self.frame_at;
+            if sx < 0.0 || sy < 0.0 || !frame.contains(sx as i32, sy as i32) {
+                return None;
+            }
+            let (x, y) = (sx as i32 - frame.x, sy as i32 - frame.y);
+            let shown = self.doc.read(app).composite(index, Rect::new(x, y, 1, 1));
+            return Some(Cursor {
+                x,
+                y,
+                bgra: shown[..4].try_into().expect("a pixel"),
+            });
+        }
+        self.sheet_pixel(cx, cy)
+    }
+
+    /// Where the tools keep to, in the pixels they work in: the sheet while it is on show, the frame on show in
+    /// its own pixels while one is.
+    fn bounds(&self) -> Rect {
+        if self.shown.is_some() {
+            Rect::new(0, 0, self.frame_at.w, self.frame_at.h)
+        } else {
+            self.image.as_ref().map_or(Rect::default(), |image| image.rect())
+        }
     }
 
     /// The handle of the one selected slice under the window point `at`, if any: its slice and which handle.
@@ -1194,7 +1366,7 @@ impl Canvas {
     /// the frame, or over what the tool has nothing to hold of, it is `None`.
     fn frame_pressed(&mut self, at: Point<Pixels>, tool: Tool, cx: &mut Context<Self>) -> Option<Press> {
         let index = self.shown?;
-        let on = self.cursor_at(at)?;
+        let on = self.cursor_at(at, cx)?;
         let pixel = (on.x, on.y);
         let clip = self.marquee;
         let colour = self.options.colour;
@@ -1315,7 +1487,7 @@ impl Canvas {
         if self.shown.is_some() {
             return;
         }
-        let Some(sheet) = self.cursor_at(event.position) else {
+        let Some(sheet) = self.cursor_at(event.position, cx) else {
             return;
         };
         // The menu acts on the slice under the pointer, which joins the selection when it is not in it.
@@ -1337,7 +1509,7 @@ impl Canvas {
     /// Reads the pixel under `at` and tells the editor: the key colour when `key`, the paper otherwise. Off a
     /// frame, whatever shows or not under the pointer, the colour is one to draw with.
     fn pick(&mut self, at: Point<Pixels>, key: bool, cx: &mut Context<Self>) {
-        if let Some(cursor) = self.cursor_at(at) {
+        if let Some(cursor) = self.cursor_at(at, cx) {
             let bgra = if self.shown.is_some() {
                 let [blue, green, red, _] = cursor.bgra;
                 [blue, green, red, 255]
@@ -1429,7 +1601,7 @@ impl Canvas {
     /// The selection from one pixel of the frame on show to another, cut to the frame; `None` when it is no
     /// pixel thick.
     fn rect_between(&self, from: (i32, i32), to: (i32, i32)) -> Option<Rect> {
-        let inside = self.image.as_ref().map(|image| image.rect())?;
+        let inside = self.bounds();
         let rect = Rect::spanning(from.0, from.1, to.0, to.1).clip_to(inside);
         (!rect.is_empty()).then_some(rect)
     }
@@ -1569,14 +1741,17 @@ impl Canvas {
                 else {
                     return;
                 };
-                let inside = self.image.as_ref().map_or(Rect::default(), |image| image.rect());
+                let inside = self.bounds();
                 let want = Rect::new(corner.0 + to.0 - from.0, corner.1 + to.1 - from.1, size.0, size.1)
                     .moved_inside(inside);
                 let was = self.floating.as_ref().map(Floating::place).expect("carried");
                 if (want.x, want.y) != (was.x, was.y) {
                     let (stood, stands) = (was, want);
                     self.floating.as_mut().expect("carried").at = (want.x, want.y);
-                    let changed = stood.union(stands);
+                    // In the image's pixels, which are the frame's own unless it stands on a stage.
+                    let changed = stood
+                        .union(stands)
+                        .translated(self.frame_at.x, self.frame_at.y);
                     self.stale = self.stale.union(changed);
                     self.refresh(changed, cx);
                     cx.notify();
@@ -1623,7 +1798,7 @@ impl Canvas {
         let carried = self.shown.zip(self.marquee);
         if let Some((index, rect)) = carried {
             // As far as the frame lets the selection go.
-            let inside = self.image.as_ref().map_or(rect, |image| image.rect());
+            let inside = self.bounds();
             let to = rect.translated(dx, dy).moved_inside(inside);
             self.doc.update(cx, |doc, cx| {
                 doc.checkpoint();
@@ -1859,18 +2034,24 @@ impl Render for Canvas {
             let device = bounds.to_device_pixels(scale_factor);
             let view = (device.size.width.0 as f32, device.size.height.0 as f32);
             let origin = (device.origin.x.0 as f32, device.origin.y.0 as f32);
-            let (stale, hidden, options) = this.update(cx, |canvas, cx| {
+            let (stale, whole, hidden, options) = this.update(cx, |canvas, cx| {
                 canvas.origin = origin;
                 canvas.view_resized(view, scale_factor, cx);
                 canvas.tick(cx);
                 let stale = std::mem::take(&mut canvas.stale);
                 // The frame the editor asks for takes the sheet's place, or gives it back, and the part of it
-                // that changed is written into what is on show, before a tile is cut from it.
-                canvas.settle_frame(stale, cx);
+                // that changed is written into what is on show, before a tile is cut from it. A stage drawn
+                // again whole makes every tile stale.
+                let whole = canvas.settle_frame(stale, cx);
                 canvas.view_resized(view, scale_factor, cx);
+                let stale = if whole {
+                    canvas.image.as_ref().map_or(stale, |image| image.rect())
+                } else {
+                    stale
+                };
                 // The preview leaves out what export leaves out of the slices; a frame already shows that.
                 let hidden = (canvas.options.preview && canvas.shown.is_none()).then_some(());
-                (stale, hidden, canvas.options)
+                (stale, whole, hidden, canvas.options)
             });
             let (image, viewport) = {
                 let canvas = this.read(cx);
@@ -1896,19 +2077,29 @@ impl Render for Canvas {
                 store.update(cx, |store, _| store.invalidate(stale, window));
             }
             let tiles = store.update(cx, |store, _| {
-                store.tiles(&image, viewport, view, hidden.as_deref(), window)
+                store.tiles(&image, viewport, view, hidden.as_deref(), whole, window)
             });
             let drawn = options.overlay.then(|| {
                 let canvas = this.read(cx);
                 let doc = canvas.doc.read(cx);
                 let frame = canvas.shown.is_some().then(|| {
+                    // All of it in the image's pixels: the tools keep to the frame's own, where the frame
+                    // stands in the image.
+                    let at = canvas.frame_at;
+                    let over = |rect: Rect| rect.translated(at.x, at.y);
                     overlay::OnFrame {
-                        frame: canvas.image.as_ref().map_or(Rect::default(), |image| image.rect()),
-                        marquee: canvas.marquee,
-                        carried: canvas.floating.as_ref().map(Floating::place),
+                        frame: at,
+                        marquee: canvas.marquee.map(over),
+                        carried: canvas.floating.as_ref().map(Floating::place).map(over),
                         shape: canvas
                             .shape
-                            .map(|shape| shape.pixels(canvas.options.filled, canvas.marquee))
+                            .map(|shape| {
+                                shape
+                                    .pixels(canvas.options.filled, canvas.marquee)
+                                    .into_iter()
+                                    .map(|(x, y)| (x + at.x, y + at.y))
+                                    .collect()
+                            })
                             .unwrap_or_default(),
                     }
                 });

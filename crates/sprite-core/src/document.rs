@@ -592,7 +592,8 @@ impl Document {
                             let was = std::mem::replace(&mut self.frames[index], *put);
                             self.version += 1;
                             self.frames[index].version = self.version;
-                            dirty = dirty.union(was.rect());
+                            // What stood and what stands: they may not be one size.
+                            dirty = dirty.union(was.rect()).union(self.frames[index].rect());
                             (Some(self.frames[index].clone()), Some(was))
                         }
                         _ => continue,

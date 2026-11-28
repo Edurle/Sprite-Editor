@@ -15,7 +15,7 @@ use gpui::{
     MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, Tiling,
     VisualTestContext,
 };
-use sprite_core::{Colour, Rect, Viewport, export};
+use sprite_core::{Colour, Rect, Skin, Viewport, animation::Animation, export};
 use sprite_editor::{
     app::Editor,
     args::Args,
@@ -2174,3 +2174,306 @@ fn a_sheet_opened_while_a_frame_is_on_show_leaves_no_frame_on_show(cx: &mut Test
     let _ = std::fs::remove_file(other);
 }
 
+/// An editor with `framed()` open at `scale`, a frame of each slice, the third turned on its side, and an
+/// animation walking through them on show from its first moment: `walk`, whose stage is 10 x 10, where a
+/// 10 x 8 frame stands two rows down and the turned one a column in.
+fn walked<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+    scale: f32,
+) -> (Entity<Editor>, &'a mut VisualTestContext) {
+    let (editor, cx) = opened(cx, name, scale);
+    cx.cx.update(|cx| {
+        let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+        doc.update(cx, |doc, cx| {
+            for index in 0..3 {
+                doc.checkpoint();
+                let frame = doc
+                    .frame_from_slice(index, format!("walk_000{}", index + 1))
+                    .expect("a frame");
+                doc.add_frame(frame);
+            }
+            doc.checkpoint();
+            doc.rotate(2, 1);
+            doc.checkpoint();
+            doc.add_animation(Animation::new("walk", [0, 1, 2, 1], 100).expect("an animation"))
+                .expect("an animation");
+            cx.notify();
+        });
+        editor.update(cx, |editor, cx| editor.show_animation(0, cx));
+    });
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    (editor, cx)
+}
+
+/// The pixels of the image the canvas shows.
+fn shown_pixels(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<u8> {
+    canvas(editor, cx).read_with(cx, |canvas, _| {
+        canvas.image().expect("an image").bgra.clone()
+    })
+}
+
+/// What the document says the moment `at` of the animation on show shows, with the skin `skin`.
+fn stage_pixels(
+    editor: &Entity<Editor>,
+    cx: &mut VisualTestContext,
+    at: usize,
+    skin: Option<Skin>,
+) -> Vec<u8> {
+    editor.read_with(cx, |editor, cx| {
+        editor
+            .doc()
+            .read(cx)
+            .stage(0, at, skin)
+            .expect("a stage")
+            .bgra
+    })
+}
+
+/// Shows the moment `at` of the animation on show, and lets the canvas show it.
+fn at_moment(editor: &Entity<Editor>, cx: &mut VisualTestContext, at: usize) {
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_moment(at, cx)));
+    cx.run_until_parked();
+    draw(cx);
+}
+
+/// Which animation is on show, which of its moments, and so which frame.
+fn on_show(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> (Option<usize>, usize, Option<usize>) {
+    editor.read_with(cx, |editor, _| (editor.animation(), editor.moment(), editor.frame()))
+}
+
+#[gpui::test]
+fn an_animation_shows_on_a_stage_with_each_frame_on_its_feet(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "walked.png", 16.0);
+    let canvas = canvas(&editor, cx);
+    assert_eq!(on_show(&editor, cx), (Some(0), 0, Some(0)));
+    assert_eq!(
+        canvas.read_with(cx, |canvas, _| (canvas.shows_frame(), canvas.options().tool)),
+        (Some(0), Tool::Pencil)
+    );
+
+    // The image is the stage, as large as the largest frame, and it keeps that size; what it shows is
+    // what the document says the moment shows.
+    assert_eq!(shown(&canvas, cx).0, Some((10, 10)));
+    for (at, frame) in [(0, 0), (1, 1), (2, 2), (3, 1)] {
+        at_moment(&editor, cx, at);
+        assert_eq!(on_show(&editor, cx), (Some(0), at, Some(frame)));
+        assert_eq!(shown(&canvas, cx).0, Some((10, 10)));
+        assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, at, None));
+    }
+
+    // Tab steps through the moments, round the animation, and back.
+    at_moment(&editor, cx, 0);
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(on_show(&editor, cx), (Some(0), 1, Some(1)));
+    assert_eq!(
+        shown_pixels(&editor, cx),
+        stage_pixels(&editor, cx, 1, None),
+        "the canvas follows"
+    );
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(on_show(&editor, cx), (Some(0), 0, Some(0)), "round the animation");
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(on_show(&editor, cx), (Some(0), 3, Some(1)));
+
+    // Back to the sheet: no animation is on show, and the sheet is where it was.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_sheet(cx)));
+    draw(cx);
+    assert_eq!(on_show(&editor, cx), (None, 0, None));
+    assert_eq!(shown(&canvas, cx).0, Some((50, 20)));
+}
+
+#[gpui::test]
+fn the_tools_work_in_the_frame_s_own_pixels_wherever_it_stands_on_the_stage(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "placed.png", 16.0);
+    // The first frame, 10 x 8, stands at (0, 2) on the 10 x 10 stage: a click at the stage's (5, 3) is
+    // the frame's (5, 1).
+    take(&editor, cx, Tool::Pencil);
+    paint_with(&editor, cx, RED);
+    click_pixel(&editor, cx, 5, 3);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 5, 1), RED.0);
+
+    // Off the frame, over the stage above it, the pointer has nothing to paint on: a drag there pans,
+    // and paints nothing.
+    let stroked = frame_pixels(&editor, cx, 0);
+    let before = view(&canvas(&editor, cx), cx);
+    let (from, to) = (over_pixel(&editor, cx, 5, 0), over_pixel(&editor, cx, 9, 0));
+    drag(cx, from, to);
+    assert_ne!(view(&canvas(&editor, cx), cx), before, "a drag off the frame pans");
+    assert_eq!(frame_pixels(&editor, cx, 0), stroked, "and paints nothing");
+
+    // A stroke dragged off the frame keeps to the frame's edge: from the frame's (5, 2) up to the stage
+    // above it, where there is no frame, it paints (5, 2) and (5, 1) and stops at the top of the frame.
+    let (from, off) = (over_pixel(&editor, cx, 5, 4), over_pixel(&editor, cx, 5, 0));
+    drag(cx, from, off);
+    let stroked = frame_pixels(&editor, cx, 0);
+    for y in [0, 1, 2] {
+        assert_eq!(pixel(&stroked, 10, 5, y), RED.0, "(5, {y}) is on the stroke");
+    }
+    assert_ne!(pixel(&stroked, 10, 5, 3), RED.0);
+
+    // The pointer reads the frame's own pixel, never a skin under it. At the moment after, with the skin
+    // on, the turned frame shows half its ink through the second frame at the stage's (6, 4); there the
+    // pointer reads the second frame, which shows nothing, and the eyedropper takes the colour it keeps.
+    at_moment(&editor, cx, 1);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_skin(true, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    let skin = Skin {
+        before: 1,
+        after: 1,
+        opacity: 50,
+    };
+    assert_eq!(
+        shown_pixels(&editor, cx),
+        stage_pixels(&editor, cx, 1, Some(skin))
+    );
+    let at = over_pixel(&editor, cx, 6, 4);
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    cx.run_until_parked();
+    let hover = canvas(&editor, cx).read_with(cx, |canvas, _| canvas.hover());
+    assert_eq!(hover.map(|hover| (hover.x, hover.y, hover.bgra[3])), Some((6, 2, 0)));
+    take(&editor, cx, Tool::Eyedropper);
+    click_pixel(&editor, cx, 6, 4);
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.colour()),
+        Colour([0xFF, 0x00, 0xFF, 255]),
+        "the frame's own colour, opaque"
+    );
+
+    // Off the frame there is nothing to read.
+    paint_with(&editor, cx, BLUE);
+    click_pixel(&editor, cx, 5, 0);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.colour()), BLUE);
+}
+
+#[gpui::test]
+fn the_onion_skin_shows_on_the_canvas_as_it_is_set(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "skin.png", 16.0);
+    at_moment(&editor, cx, 1);
+    let skin = |before: u8, after: u8, opacity: u8| Skin {
+        before,
+        after,
+        opacity,
+    };
+    // Off: the frame alone.
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 1, None));
+
+    // On: the moment before it and the one after, half each, under the frame.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_skin(true, cx)));
+    draw(cx);
+    assert_eq!(
+        shown_pixels(&editor, cx),
+        stage_pixels(&editor, cx, 1, Some(skin(1, 1, 50)))
+    );
+
+    // Reaching only forward, then only back, as far as five, which from the second moment is one.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_skin_before(0, cx)));
+    draw(cx);
+    assert_eq!(
+        shown_pixels(&editor, cx),
+        stage_pixels(&editor, cx, 1, Some(skin(0, 1, 50)))
+    );
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_skin_after(0, cx);
+            editor.set_skin_before(5, cx)
+        })
+    });
+    draw(cx);
+    assert_eq!(
+        shown_pixels(&editor, cx),
+        stage_pixels(&editor, cx, 1, Some(skin(5, 0, 50)))
+    );
+
+    // Whole, with the one after back.
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_skin_opacity(100, cx);
+            editor.set_skin_after(1, cx)
+        })
+    });
+    draw(cx);
+    assert_eq!(
+        shown_pixels(&editor, cx),
+        stage_pixels(&editor, cx, 1, Some(skin(5, 1, 100)))
+    );
+
+    // A stroke on the frame changes what it shows over the skins, and the canvas follows.
+    take(&editor, cx, Tool::Pencil);
+    paint_with(&editor, cx, RED);
+    click_pixel(&editor, cx, 2, 2);
+    assert_eq!(
+        shown_pixels(&editor, cx),
+        stage_pixels(&editor, cx, 1, Some(skin(5, 1, 100)))
+    );
+
+    // Another moment: the skins move with it.
+    at_moment(&editor, cx, 3);
+    assert_eq!(
+        shown_pixels(&editor, cx),
+        stage_pixels(&editor, cx, 3, Some(skin(5, 1, 100)))
+    );
+
+    // Off again: the frame alone.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_skin(false, cx)));
+    draw(cx);
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 3, None));
+}
+
+#[gpui::test]
+fn what_happens_to_the_animation_in_the_document_happens_to_what_is_on_show(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "undone.png", 16.0);
+    let canvas = canvas(&editor, cx);
+    at_moment(&editor, cx, 2);
+
+    // The second frame goes: its moments go with it, and the moment on show is the last of the two left.
+    cx.cx.update(|cx| {
+        let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+        doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.remove_frame(1);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(on_show(&editor, cx), (Some(0), 1, Some(1)));
+    assert_eq!(shown(&canvas, cx).0, Some((10, 10)));
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 1, None));
+
+    // Undone, the frame and its moments come back, and the canvas shows what stands at the moment on show.
+    step_back(&editor, cx);
+    assert_eq!(on_show(&editor, cx), (Some(0), 1, Some(1)));
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 1, None));
+
+    // The animation goes: the sheet comes back.
+    cx.cx.update(|cx| {
+        let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+        doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.remove_animation(0);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(on_show(&editor, cx), (None, 0, None));
+    assert_eq!(shown(&canvas, cx).0, Some((50, 20)));
+
+    // Undone, the animation is back among the document's; the sheet stays on show, as with a frame.
+    step_back(&editor, cx);
+    assert_eq!(on_show(&editor, cx), (None, 0, None));
+    assert_eq!(editor.read_with(cx, |editor, cx| editor.doc().read(cx).animations.len()), 1);
+}
