@@ -10,6 +10,7 @@ pub mod document;
 pub mod export;
 pub mod frame;
 pub mod image;
+pub mod paint;
 pub mod rect;
 pub mod slicer;
 pub mod tiles;

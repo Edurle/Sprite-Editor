@@ -1,4 +1,5 @@
-//! The open sheet as the editor changes it: its slices, which of them are selected, and the way back.
+//! The open sheet as the editor changes it: its slices, the frames made of it, which slices are selected, and the
+//! way back.
 
 use std::{cell::RefCell, sync::Arc};
 
@@ -9,6 +10,8 @@ use crate::{
     background::Background,
     colour::Colour,
     export,
+    frame::Frame,
+    paint::{self, Surface},
     rect::Rect,
     slicer::{self, Slice, SliceParams, SliceRun},
 };
@@ -16,7 +19,13 @@ use crate::{
 /// Steps kept to go back through.
 const UNDO_STEPS: usize = 200;
 
-/// The slices of one sheet as they stand, with the steps back to how they stood before.
+/// Pixels kept to go back through, over all the steps. The oldest step goes until they fit; the newest stays.
+const UNDO_BYTES: usize = 256 << 20;
+
+/// Undo keeps a layer's pixels in blocks this large, on each side.
+const BLOCK: i32 = 32;
+
+/// The slices of one sheet as they stand, the frames made of it, and the steps back to how they stood before.
 pub struct Document {
     pub source: Arc<SheetImage>,
     /// How the sheet's paper and key colour are read.
@@ -29,18 +38,28 @@ pub struct Document {
     pub ignored: Vec<Rect>,
     /// The selected slices by their place in `slices`, smallest first.
     pub selection: Vec<usize>,
-    /// The part of the sheet whose pixels were changed by the last edit and so must be drawn again; empty when
-    /// the edit only moved the selection.
+    /// The part of the sheet, or of the frame shown in its place, whose pixels the last edit changed and so must
+    /// be drawn again; empty when the edit changed no pixel.
     pub dirty: Rect,
-    undo: Vec<Snapshot>,
-    redo: Vec<Snapshot>,
-    /// How everything stood when the step under way began, until it turns out whether the step changed anything.
-    pending: Option<Snapshot>,
+    /// The frames made of the sheet, in the order they were made. A frame has pixels of its own: what becomes
+    /// of the slice it was made from is no concern of its.
+    pub frames: Vec<Frame>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// How many pixels the steps to undo keep.
+    undo_bytes: usize,
+    /// How many pixels the steps to undo may keep at most.
+    undo_budget: usize,
+    /// The step under way: how everything stood when it began, until it turns out whether the step changed
+    /// anything.
+    pending: Option<Pending>,
+    /// The last number given a frame whose pixels or size changed.
+    version: u64,
     /// The box of key colour of each slice, counted from the slice's corner, once asked for.
-    frames: RefCell<Vec<Option<Option<Rect>>>>,
+    key_boxes: RefCell<Vec<Option<Option<Rect>>>>,
 }
 
-/// How the document stood at one moment.
+/// How the slices stood at one moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Snapshot {
     background: Background,
@@ -50,8 +69,276 @@ struct Snapshot {
     selection: Vec<usize>,
 }
 
+/// What one step changed, to be put back when the step is undone and taken again when it is redone.
+#[derive(Debug)]
+enum Change {
+    /// How the slices stood and how the sheet was read.
+    Table(Snapshot),
+    /// Blocks of a layer of a frame, and what stood in each.
+    Pixels {
+        frame: usize,
+        layer: usize,
+        blocks: Vec<Block>,
+    },
+    /// A frame the step made, changed or took away: what stood at `index` before it and what stands after,
+    /// one of them nothing. The same change read the other way round takes the step again.
+    Frame {
+        index: usize,
+        before: Option<Box<Frame>>,
+        after: Option<Box<Frame>>,
+    },
+    /// What a frame was called.
+    Name {
+        frame: usize,
+        before: String,
+    },
+}
+
+/// A block of a layer's pixels as they stood: BGRA, a row at a time, at (`x`, `y`) of the frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Block {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    before: Vec<u8>,
+}
+
+impl Block {
+    fn rect(&self) -> Rect {
+        Rect::new(self.x, self.y, self.w, self.h)
+    }
+
+    fn bytes(&self) -> usize {
+        self.before.len()
+    }
+}
+
+/// One step: everything it changed.
+#[derive(Debug)]
+struct Step {
+    changes: Vec<Change>,
+}
+
+impl Step {
+    /// The pixels it keeps.
+    fn bytes(&self) -> usize {
+        self.changes
+            .iter()
+            .map(|change| match change {
+                Change::Table(_) | Change::Name { .. } => 0,
+                Change::Pixels { blocks, .. } => blocks.iter().map(Block::bytes).sum(),
+                Change::Frame { before, after, .. } => [before.as_deref(), after.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(|frame| frame.layers.iter().map(|layer| layer.bgra.len()).sum::<usize>())
+                    .sum(),
+            })
+            .sum()
+    }
+}
+
+/// The step under way: how the slices stood when it began, and what it has changed since.
+struct Pending {
+    table: Snapshot,
+    /// Each frame it made, changed or took away as a whole: where, what stood there, and whether it went.
+    frames: Vec<FrameChange>,
+    /// Each frame whose name it changed, and what it was called.
+    names: Vec<(usize, String)>,
+    /// Each layer it wrote pixels in.
+    touches: Vec<Touch>,
+}
+
+impl Pending {
+    /// The note of the layer `layer` of the frame `frame`, a `w x h` frame, kept for the step; made when there is
+    /// none. `None` when the step keeps the frame whole, which needs no blocks of it.
+    fn touch(&mut self, frame: usize, layer: usize, w: i32, h: i32) -> Option<&mut Touch> {
+        if self.frames.iter().any(|kept: &FrameChange| kept.index == frame) {
+            return None;
+        }
+        if let Some(at) = self
+            .touches
+            .iter()
+            .position(|touch| touch.frame == frame && touch.layer == layer)
+        {
+            return Some(&mut self.touches[at]);
+        }
+        self.touches.push(Touch::new(frame, layer, w, h));
+        Some(self.touches.last_mut().expect("pushed just above"))
+    }
+
+    /// Whether anything the step touched no longer stands as it did.
+    fn changed(&self, document: &Document) -> bool {
+        self.table.no_longer_stands(document)
+            || !self.frames.is_empty()
+            || self.names.iter().any(|&(frame, ref before)| {
+                document
+                    .frames
+                    .get(frame)
+                    .is_none_or(|frame| frame.name != *before)
+            })
+            || self.touches.iter().any(|touch| {
+                document
+                    .frames
+                    .get(touch.frame)
+                    .and_then(|frame| frame.layers.get(touch.layer))
+                    .is_some_and(|layer| {
+                        touch.kept().any(|block| {
+                            read(&layer.bgra, touch.w, block.rect()) != block.before
+                        })
+                    })
+            })
+    }
+}
+
+/// A frame the step under way made, changed or took away as a whole: what stood there, and whether it went.
+struct FrameChange {
+    index: usize,
+    before: Option<Box<Frame>>,
+    removed: bool,
+}
+
+/// A layer the step under way wrote pixels in: what stood in each block of it that it wrote in.
+struct Touch {
+    frame: usize,
+    layer: usize,
+    /// How large the layer is.
+    w: i32,
+    h: i32,
+    /// Blocks across.
+    cols: i32,
+    /// What stood in a block, by its place: the row of blocks times `cols`, and the column.
+    blocks: Vec<Option<Vec<u8>>>,
+}
+
+impl Touch {
+    fn new(frame: usize, layer: usize, w: i32, h: i32) -> Self {
+        let cols = (w + BLOCK - 1) / BLOCK;
+        Self {
+            frame,
+            layer,
+            w,
+            h,
+            cols,
+            blocks: vec![None; (cols * ((h + BLOCK - 1) / BLOCK)) as usize],
+        }
+    }
+
+    /// The block holding (`x`, `y`), cut to the layer at its right and lower edges.
+    fn block(&self, x: i32, y: i32) -> Rect {
+        Rect::new(
+            x.div_euclid(BLOCK) * BLOCK,
+            y.div_euclid(BLOCK) * BLOCK,
+            BLOCK,
+            BLOCK,
+        )
+        .clip_to(Rect::new(0, 0, self.w, self.h))
+    }
+
+    /// Keeps what stands in the block holding (`x`, `y`) of the `w`-pixel-wide `pixels`, unless it is kept.
+    fn keep(&mut self, x: i32, y: i32, pixels: &[u8]) {
+        let column = x.div_euclid(BLOCK);
+        let at = (y.div_euclid(BLOCK) * self.cols + column) as usize;
+        if self.blocks[at].is_none() {
+            self.blocks[at] = Some(read(pixels, self.w, self.block(x, y)));
+        }
+    }
+
+    /// Where the block at `at` of the kept blocks lies.
+    fn place(&self, at: usize) -> Rect {
+        let at = at as i32;
+        Rect::new(
+            (at % self.cols) * BLOCK,
+            (at / self.cols) * BLOCK,
+            BLOCK,
+            BLOCK,
+        )
+        .clip_to(Rect::new(0, 0, self.w, self.h))
+    }
+
+    /// The blocks kept, with what stood in each.
+    fn kept(&self) -> impl Iterator<Item = Block> + '_ {
+        self.blocks.iter().enumerate().filter_map(|(at, before)| {
+            before.as_ref().map(|before| {
+                let rect = self.place(at);
+                Block {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                    before: before.clone(),
+                }
+            })
+        })
+    }
+
+    /// The box around the blocks kept; empty when there are none.
+    fn covered(&self) -> Rect {
+        (0..self.blocks.len())
+            .filter_map(|at| self.blocks[at].is_some().then(|| self.place(at)))
+            .reduce(|around, rect| around.union(rect))
+            .unwrap_or_default()
+    }
+}
+
+/// The pixels of `rect` of a `w`-pixel-wide image: BGRA, a row at a time.
+fn read(pixels: &[u8], w: i32, rect: Rect) -> Vec<u8> {
+    let mut out = Vec::with_capacity((rect.area() * 4) as usize);
+    for y in rect.y..rect.bottom() {
+        let from = ((y * w + rect.x) * 4) as usize;
+        out.extend_from_slice(&pixels[from..from + (rect.w * 4) as usize]);
+    }
+    out
+}
+
+/// Puts `what`, the pixels of `rect` of a `w`-pixel-wide image, back over it.
+fn write(pixels: &mut [u8], w: i32, rect: Rect, what: &[u8]) {
+    for (y, row) in (rect.y..rect.bottom()).zip(what.chunks_exact((rect.w * 4) as usize)) {
+        let to = ((y * w + rect.x) * 4) as usize;
+        pixels[to..to + row.len()].copy_from_slice(row);
+    }
+}
+
+/// A layer's pixels as an edit of them sees: what it sets is kept for the step under way, block by block.
+pub struct Edit<'a> {
+    w: i32,
+    h: i32,
+    bgra: &'a mut [u8],
+    touch: Option<&'a mut Touch>,
+}
+
+impl Surface for Edit<'_> {
+    fn size(&self) -> (i32, i32) {
+        (self.w, self.h)
+    }
+
+    fn get(&self, x: i32, y: i32) -> Option<[u8; 4]> {
+        if !Rect::new(0, 0, self.w, self.h).contains(x, y) {
+            return None;
+        }
+        let at = ((y * self.w + x) * 4) as usize;
+        Some([
+            self.bgra[at],
+            self.bgra[at + 1],
+            self.bgra[at + 2],
+            self.bgra[at + 3],
+        ])
+    }
+
+    fn set(&mut self, x: i32, y: i32, bgra: [u8; 4]) {
+        if !Rect::new(0, 0, self.w, self.h).contains(x, y) {
+            return;
+        }
+        if let Some(touch) = self.touch.as_deref_mut() {
+            touch.keep(x, y, self.bgra);
+        }
+        let at = ((y * self.w + x) * 4) as usize;
+        self.bgra[at..at + 4].copy_from_slice(&bgra);
+    }
+}
+
 impl Document {
-    /// A document with no sheet and no slices, until a sheet is opened.
+    /// A document with no sheet, no slices and no frames, until a sheet is opened.
     pub fn empty() -> Self {
         Self::new(
             Arc::new(SheetImage::new(0, 0)),
@@ -81,10 +368,14 @@ impl Document {
             ignored: run.ignored,
             selection: Vec::new(),
             dirty,
+            frames: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            undo_bytes: 0,
+            undo_budget: UNDO_BYTES,
             pending: None,
-            frames: RefCell::new(Vec::new()),
+            version: 0,
+            key_boxes: RefCell::new(Vec::new()),
         }
     }
 
@@ -101,51 +392,230 @@ impl Document {
     /// Starts a step: whatever changes until the next step begins is undone together, back to how everything is now.
     pub fn checkpoint(&mut self) {
         self.close();
-        self.pending = Some(Snapshot::of(self));
+        self.pending = Some(Pending {
+            table: Snapshot::of(self),
+            frames: Vec::new(),
+            names: Vec::new(),
+            touches: Vec::new(),
+        });
     }
 
-    /// Puts the step under way among those to undo, if it changed anything.
+    /// Puts the step under way among those to undo, if it changed anything, and leaves nothing to bring back.
     fn close(&mut self) {
-        if let Some(before) = self.pending.take()
-            && before.no_longer_stands(self)
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let Pending {
+            table,
+            frames,
+            names,
+            touches,
+        } = pending;
+        let mut changes = Vec::new();
+        if table.no_longer_stands(self) {
+            changes.push(Change::Table(table));
+        }
+        // A frame the step kept whole counts as changed: what stands there now is the other side of it.
+        for FrameChange {
+            index,
+            before,
+            removed,
+        } in frames
         {
-            self.undo.push(before);
-            if self.undo.len() > UNDO_STEPS {
-                self.undo.remove(0);
+            let after = if removed {
+                None
+            } else {
+                self.frames.get(index).cloned().map(Box::new)
+            };
+            changes.push(Change::Frame {
+                index,
+                before,
+                after,
+            });
+        }
+        for (frame, before) in names {
+            changes.push(Change::Name { frame, before });
+        }
+        // Of the blocks the step wrote in, only those it left different from before are a change.
+        for touch in touches {
+            let Some(layer) = self
+                .frames
+                .get(touch.frame)
+                .and_then(|frame| frame.layers.get(touch.layer))
+            else {
+                continue;
+            };
+            let blocks: Vec<Block> = touch
+                .kept()
+                .filter(|block| read(&layer.bgra, touch.w, block.rect()) != block.before)
+                .collect();
+            if !blocks.is_empty() {
+                changes.push(Change::Pixels {
+                    frame: touch.frame,
+                    layer: touch.layer,
+                    blocks,
+                });
             }
+        }
+        // A step that changed nothing leaves what there is to bring back.
+        if self.keep(Step { changes }) {
             self.redo.clear();
         }
+    }
+
+    /// Puts `step` among those to undo, letting the oldest go while there are too many or they keep too much.
+    /// Whether it was one, a step that changed nothing being none.
+    fn keep(&mut self, step: Step) -> bool {
+        if step.changes.is_empty() {
+            return false;
+        }
+        self.undo_bytes += step.bytes();
+        self.undo.push(step);
+        while self.undo.len() > 1
+            && (self.undo.len() > UNDO_STEPS || self.undo_bytes > self.undo_budget)
+        {
+            self.undo_bytes -= self.undo[0].bytes();
+            self.undo.remove(0);
+        }
+        true
     }
 
     /// Takes back the last step that changed something. Whether there was one.
     pub fn undo(&mut self) -> bool {
         self.close();
-        let Some(before) = self.undo.pop() else {
+        let Some(step) = self.undo.pop() else {
             return false;
         };
-        self.redo.push(Snapshot::of(self));
-        self.restore(before);
+        self.undo_bytes -= step.bytes();
+        let back = self.apply(step, true);
+        self.redo.push(back);
         true
     }
 
     /// Brings back a step that was taken back. Whether there was one.
     pub fn redo(&mut self) -> bool {
         self.close();
-        let Some(after) = self.redo.pop() else {
+        let Some(step) = self.redo.pop() else {
             return false;
         };
-        self.undo.push(Snapshot::of(self));
-        self.restore(after);
+        let forth = self.apply(step, false);
+        self.keep(forth);
         true
+    }
+
+    /// Carries out `step`, backwards to undo it or forwards to take it again, and says what that changed: the
+    /// step the other way.
+    fn apply(&mut self, step: Step, backwards: bool) -> Step {
+        let mut back = Vec::with_capacity(step.changes.len());
+        let mut dirty = Rect::default();
+        let mut whole = false;
+        for change in step.changes {
+            match change {
+                Change::Table(before) => {
+                    back.push(Change::Table(Snapshot::of(self)));
+                    self.restore(before);
+                    whole = true;
+                }
+                Change::Pixels { frame, layer, blocks } => {
+                    let Some(frame_now) = self.frames.get_mut(frame) else {
+                        continue;
+                    };
+                    let w = frame_now.w;
+                    let Some(pixels) = frame_now.layers.get_mut(layer) else {
+                        continue;
+                    };
+                    // The same blocks, with what stands now: the way back is the way forward seen from there.
+                    let mut now = Vec::with_capacity(blocks.len());
+                    for block in blocks {
+                        let rect = block.rect();
+                        now.push(Block {
+                            x: block.x,
+                            y: block.y,
+                            w: block.w,
+                            h: block.h,
+                            before: read(&pixels.bgra, w, rect),
+                        });
+                        write(&mut pixels.bgra, w, rect, &block.before);
+                        dirty = dirty.union(rect);
+                    }
+                    self.version += 1;
+                    self.frames[frame].version = self.version;
+                    back.push(Change::Pixels {
+                        frame,
+                        layer,
+                        blocks: now,
+                    });
+                }
+                Change::Frame {
+                    index,
+                    before,
+                    after,
+                } => {
+                    // The step took the frame from `before` to `after`; this takes it the other way.
+                    let (put, stood) = if backwards {
+                        (before, after)
+                    } else {
+                        (after, before)
+                    };
+                    // What takes the place of what stood, and what stood: the step the other way round.
+                    let (now, was) = match (put, stood) {
+                        // The frame was made, or taken away: it goes, or comes back.
+                        (None, Some(_)) if index < self.frames.len() => {
+                            let gone = self.frames.remove(index);
+                            dirty = dirty.union(gone.rect());
+                            (None, Some(gone))
+                        }
+                        (Some(put), None) if index <= self.frames.len() => {
+                            self.frames.insert(index, *put);
+                            self.version += 1;
+                            self.frames[index].version = self.version;
+                            dirty = dirty.union(self.frames[index].rect());
+                            (Some(self.frames[index].clone()), None)
+                        }
+                        // The frame was changed: what it was goes back over what it is.
+                        (Some(put), Some(_)) if index < self.frames.len() => {
+                            let was = std::mem::replace(&mut self.frames[index], *put);
+                            self.version += 1;
+                            self.frames[index].version = self.version;
+                            dirty = dirty.union(was.rect());
+                            (Some(self.frames[index].clone()), Some(was))
+                        }
+                        _ => continue,
+                    };
+                    // The step the other way round reads from what stood to what takes its place, or the
+                    // reverse when the step was just taken again.
+                    let (before, after) = if backwards {
+                        (now, was)
+                    } else {
+                        (was, now)
+                    };
+                    back.push(Change::Frame {
+                        index,
+                        before: before.map(Box::new),
+                        after: after.map(Box::new),
+                    });
+                }
+                Change::Name { frame, before } => {
+                    if let Some(frame_now) = self.frames.get_mut(frame) {
+                        back.push(Change::Name {
+                            frame,
+                            before: std::mem::replace(&mut frame_now.name, before),
+                        });
+                    }
+                }
+            }
+        }
+        if whole {
+            self.whole();
+        } else {
+            self.dirty = dirty;
+        }
+        Step { changes: back }
     }
 
     /// Whether a step is there to take back, counting the one under way.
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|before| before.no_longer_stands(self))
+        !self.undo.is_empty() || self.pending.as_ref().is_some_and(|pending| pending.changed(self))
     }
 
     /// Whether a step is there to bring back.
@@ -171,9 +641,105 @@ impl Document {
 
     /// Notes that every pixel of the sheet may have changed.
     fn whole(&mut self) -> Rect {
-        self.frames.borrow_mut().clear();
+        self.key_boxes.borrow_mut().clear();
         self.dirty = self.source.rect();
         self.dirty
+    }
+
+    /// A number no frame has had yet, for one whose pixels or size changed.
+    fn fresh_version(&mut self) -> u64 {
+        self.version += 1;
+        self.version
+    }
+
+    /// Notes for the step under way that the frame at `index` is about to change as a whole or to go: what
+    /// stands there is kept, whole. Pixels of it the step wrote already count as it stood before the step.
+    fn frame_changing(&mut self, index: usize) {
+        let Some(pending) = self.pending.as_mut() else {
+            return;
+        };
+        if pending.frames.iter().any(|kept| kept.index == index) {
+            return;
+        }
+        let mut before = self.frames.get(index).cloned();
+        if let Some(before) = before.as_mut() {
+            for touch in pending.touches.iter().filter(|touch| touch.frame == index) {
+                let Some(layer) = before.layers.get_mut(touch.layer) else {
+                    continue;
+                };
+                for block in touch.kept() {
+                    write(&mut layer.bgra, before.w, block.rect(), &block.before);
+                }
+            }
+        }
+        pending.touches.retain(|touch| touch.frame != index);
+        pending.frames.push(FrameChange {
+            index,
+            before: before.map(Box::new),
+            removed: false,
+        });
+    }
+
+    /// Notes for the step under way that the frame at `index` is about to be taken away. One the step made
+    /// itself leaves nothing to undo.
+    fn frame_leaving(&mut self, index: usize) {
+        self.frame_changing(index);
+        let Some(pending) = self.pending.as_mut() else {
+            return;
+        };
+        let at = pending
+            .frames
+            .iter()
+            .position(|kept| kept.index == index)
+            .expect("noted just above");
+        if pending.frames[at].before.is_none() {
+            pending.frames.swap_remove(at);
+        } else {
+            pending.frames[at].removed = true;
+        }
+    }
+
+    /// Lends the top layer of the frame at `index` to `edit`. What it sets belongs to the step under way, the
+    /// frame's number says it is not the frame it was, and `dirty` says where.
+    ///
+    /// The part of the frame it wrote in; empty when there is no such frame or it wrote nothing.
+    fn edit(&mut self, index: usize, edit: impl FnOnce(&mut Edit<'_>)) -> Rect {
+        let Document {
+            frames,
+            pending,
+            dirty,
+            version,
+            ..
+        } = self;
+        let Some(frame) = frames.get_mut(index) else {
+            *dirty = Rect::default();
+            return Rect::default();
+        };
+        let (w, h) = (frame.w, frame.h);
+        let top = frame.layers.len().checked_sub(1);
+        let Some(layer) = top.and_then(|top| frame.layers.get_mut(top)) else {
+            *dirty = Rect::default();
+            return Rect::default();
+        };
+        let touched = pending
+            .as_mut()
+            .and_then(|pending| pending.touch(index, top.expect("a top layer"), w, h));
+        let mut edit_of = Edit {
+            w,
+            h,
+            bgra: &mut layer.bgra,
+            touch: touched,
+        };
+        edit(&mut edit_of);
+        // The layer is let go of here, for the frame's number to be set.
+        let Edit { touch, .. } = edit_of;
+        let touched = touch.map_or(Rect::default(), |touch| touch.covered());
+        *dirty = touched;
+        if !touched.is_empty() {
+            *version += 1;
+            frame.version = *version;
+        }
+        touched
     }
 
     /// The slice at `index`, if there is one.
@@ -320,7 +886,7 @@ impl Document {
             dirty = dirty.union(slice.rect);
             slice.rect = from.translated(dx, dy).moved_inside(inside);
             dirty = dirty.union(slice.rect);
-            if let Some(frame) = self.frames.borrow_mut().get_mut(*index) {
+            if let Some(frame) = self.key_boxes.borrow_mut().get_mut(*index) {
                 *frame = None;
             }
         }
@@ -337,7 +903,7 @@ impl Document {
         let before = slice.rect;
         slice.rect = before.translated(dx, dy).moved_inside(self.source.rect());
         // A slice moves over other pixels, and so holds other things.
-        if let Some(frame) = self.frames.borrow_mut().get_mut(index) {
+        if let Some(frame) = self.key_boxes.borrow_mut().get_mut(index) {
             *frame = None;
         }
         self.dirty = before.union(slice.rect);
@@ -353,7 +919,7 @@ impl Document {
         let slice = self.slice(index)?;
         let dirty = slice.rect.union(rect);
         self.slices[index].rect = rect;
-        self.frames.borrow_mut().clear();
+        self.key_boxes.borrow_mut().clear();
         self.dirty = dirty;
         Ok(dirty)
     }
@@ -365,7 +931,7 @@ impl Document {
             bail!("a slice needs a pixel of the sheet");
         }
         self.slices.push(Slice::new(rect));
-        self.frames.borrow_mut().clear();
+        self.key_boxes.borrow_mut().clear();
         let index = self.slices.len() - 1;
         self.selection = vec![index];
         self.dirty = rect;
@@ -393,7 +959,7 @@ impl Document {
         let shift = |index: usize| index - gone.iter().filter(|&&gone| gone < index).count();
         self.selection.retain(|index| !gone.contains(index));
         self.selection = self.selection.iter().map(|&index| shift(index)).collect();
-        self.frames.borrow_mut().clear();
+        self.key_boxes.borrow_mut().clear();
     }
 
     /// Cuts the slice at `index` in two along the sheet line `at`: left from right when `vertical`, else top from bottom.
@@ -422,7 +988,7 @@ impl Document {
         };
         self.slices[index].rect = first;
         self.slices.insert(index + 1, Slice::new(second));
-        self.frames.borrow_mut().clear();
+        self.key_boxes.borrow_mut().clear();
         self.select([index, index + 1]);
         self.dirty = rect;
         Ok(rect)
@@ -446,7 +1012,7 @@ impl Document {
         self.slices[first].rect = around;
         self.remove(&indices[1..]);
         self.select([first]);
-        self.frames.borrow_mut().clear();
+        self.key_boxes.borrow_mut().clear();
         self.dirty = around;
         Ok(around)
     }
@@ -463,7 +1029,7 @@ impl Document {
             self.slices.insert(index + offset, Slice::new(part));
         }
         self.select((0..parts.len()).map(|part| index + part));
-        self.frames.borrow_mut().clear();
+        self.key_boxes.borrow_mut().clear();
         self.dirty = rect;
         Ok(true)
     }
@@ -477,6 +1043,231 @@ impl Document {
         Ok(())
     }
 
+
+    // Frames.
+
+    /// A frame showing what export shows of the slice at `index`, called `name`: a frame made of a slice.
+    pub fn frame_from_slice(&self, index: usize, name: String) -> Result<Frame> {
+        let rect = self.slice(index)?.rect;
+        let picture = export::picture(&self.source, &self.background, rect, self.key_box(index));
+        Ok(Frame::from_picture(picture, name)?)
+    }
+
+    /// A frame of the whole sheet as it is, called `name`.
+    pub fn frame_from_sheet(&self, name: String) -> Result<Frame> {
+        Ok(Frame::from_image(&self.source, name)?)
+    }
+
+    /// Adds `frame` after the other frames; its place among them.
+    pub fn add_frame(&mut self, mut frame: Frame) -> usize {
+        let index = self.frames.len();
+        self.frame_changing(index);
+        frame.version = self.fresh_version();
+        self.dirty = Rect::new(0, 0, frame.w, frame.h);
+        self.frames.push(frame);
+        index
+    }
+
+    /// Takes the frame at `index` away. Whether there was one.
+    pub fn remove_frame(&mut self, index: usize) -> bool {
+        let Some(frame) = self.frames.get(index) else {
+            return false;
+        };
+        let rect = frame.rect();
+        self.frame_leaving(index);
+        self.frames.remove(index);
+        self.dirty = rect;
+        true
+    }
+
+    /// Calls the frame at `index` `name`, unless that is no name for a file.
+    pub fn rename_frame(&mut self, index: usize, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+            bail!("{name:?} is no name for a file");
+        }
+        let frame = self
+            .frames
+            .get_mut(index)
+            .context("there is no frame at this place")?;
+        if frame.name != name {
+            if let Some(pending) = self.pending.as_mut()
+                && !pending.names.iter().any(|&(at, _)| at == index)
+            {
+                pending.names.push((index, frame.name.clone()));
+            }
+            frame.name = name.to_string();
+        }
+        self.dirty = Rect::default();
+        Ok(())
+    }
+
+    /// The frame at `index` as it shows over `region`, clipped to the frame and transparent outside it: what the
+    /// canvas draws. Nothing when there is no such frame.
+    pub fn composite(&self, index: usize, region: Rect) -> Vec<u8> {
+        self.frames
+            .get(index)
+            .map_or_else(Vec::new, |frame| frame.composite(region))
+    }
+
+    /// The frame at `index` as it shows, whole; `None` when there is no such frame.
+    pub fn frame_picture(&self, index: usize) -> Option<export::Picture> {
+        self.frames.get(index).map(Frame::picture)
+    }
+
+    // Pixels. An edit belongs to the step under way however many times it is called in it, so a stroke is many
+    // lines and one step. Off the frame nothing is painted, nor outside `clip` when there is one: the selection.
+    // Each says back the part of the frame it wrote in.
+
+    /// Draws a line of `colour` from one pixel of the frame to another, as the pencil and the line tool do.
+    pub fn line(
+        &mut self,
+        frame: usize,
+        from: (i32, i32),
+        to: (i32, i32),
+        colour: Colour,
+        clip: Option<Rect>,
+    ) -> Rect {
+        self.edit(frame, |edit| {
+            paint::line(edit, from, to, colour.0, clip);
+        })
+    }
+
+    /// Draws a line of nothing, which shows the canvas through it: the eraser.
+    pub fn erase(
+        &mut self,
+        frame: usize,
+        from: (i32, i32),
+        to: (i32, i32),
+        clip: Option<Rect>,
+    ) -> Rect {
+        self.edit(frame, |edit| {
+            paint::line(edit, from, to, paint::CLEAR, clip);
+        })
+    }
+
+    /// Fills, with `colour`, the pixels of one colour that the pixel `at` of the frame is part of: those joined to
+    /// it edge to edge.
+    pub fn fill(
+        &mut self,
+        frame: usize,
+        at: (i32, i32),
+        colour: Colour,
+        clip: Option<Rect>,
+    ) -> Rect {
+        self.edit(frame, |edit| {
+            paint::fill(edit, at, colour.0, clip);
+        })
+    }
+
+    /// Draws a rectangle of `colour` from one corner of `rect` to the other: its four sides, or all of it when
+    /// `filled`.
+    pub fn rectangle(
+        &mut self,
+        frame: usize,
+        rect: Rect,
+        colour: Colour,
+        filled: bool,
+        clip: Option<Rect>,
+    ) -> Rect {
+        self.edit(frame, |edit| {
+            paint::rectangle(edit, rect, colour.0, filled, clip);
+        })
+    }
+
+    /// Draws the ellipse that fills `rect`: its ring one pixel thick, or all of it when `filled`.
+    pub fn ellipse(
+        &mut self,
+        frame: usize,
+        rect: Rect,
+        colour: Colour,
+        filled: bool,
+        clip: Option<Rect>,
+    ) -> Rect {
+        self.edit(frame, |edit| {
+            paint::ellipse(edit, rect, colour.0, filled, clip);
+        })
+    }
+
+    /// Makes every pixel of `rect` show nothing.
+    pub fn clear(&mut self, frame: usize, rect: Rect, clip: Option<Rect>) -> Rect {
+        self.edit(frame, |edit| {
+            paint::rectangle(edit, rect, paint::CLEAR, true, clip);
+        })
+    }
+
+    /// Turns the frame over, left from right or top from bottom; only `rect` of it when that is given.
+    pub fn flip(&mut self, frame: usize, horizontal: bool, rect: Option<Rect>) -> Rect {
+        let Some(whole) = self.frames.get(frame).map(|frame| frame.rect()) else {
+            self.dirty = Rect::default();
+            return Rect::default();
+        };
+        let rect = rect.unwrap_or(whole);
+        self.edit(frame, |edit| {
+            paint::flip(edit, rect, horizontal);
+        })
+    }
+
+    /// Takes the pixels of `rect` out of the top layer of the frame, leaving nothing there: what the move tool
+    /// carries. `None` when no pixel of `rect` lies on the frame.
+    pub fn cut(&mut self, frame: usize, rect: Rect) -> Option<Frame> {
+        let rect = rect.clip_to(self.frames.get(frame)?.rect());
+        if rect.is_empty() {
+            return None;
+        }
+        let mut taken = Vec::with_capacity((rect.area() * 4) as usize);
+        self.edit(frame, |edit| {
+            for y in rect.y..rect.bottom() {
+                for x in rect.x..rect.right() {
+                    taken.extend_from_slice(&edit.get(x, y).expect("inside the frame"));
+                    edit.set(x, y, paint::CLEAR);
+                }
+            }
+        });
+        Frame::from_bgra(rect.w, rect.h, taken, String::new()).ok()
+    }
+
+    /// Puts what [`Self::cut`] took, in `from`, into the top layer of the frame with its corner at `at`, over what
+    /// stood there; off the frame it is lost.
+    pub fn paste(&mut self, frame: usize, from: &Frame, at: (i32, i32)) -> Rect {
+        let carried = from.composite(from.rect());
+        self.edit(frame, |edit| {
+            for y in 0..from.h {
+                for x in 0..from.w {
+                    let pixel = ((y * from.w + x) * 4) as usize;
+                    let Some(bgra) = carried.get(pixel..pixel + 4) else {
+                        continue;
+                    };
+                    edit.set(
+                        at.0 + x,
+                        at.1 + y,
+                        [bgra[0], bgra[1], bgra[2], bgra[3]],
+                    );
+                }
+            }
+        })
+    }
+
+    /// Turns the frame by `turns` quarter turns clockwise; its sides trade places on an odd turn. The whole frame
+    /// as it stands after; nothing when the turns come round whole.
+    pub fn rotate(&mut self, frame: usize, turns: i32) -> Rect {
+        if turns.rem_euclid(4) == 0 {
+            self.dirty = Rect::default();
+            return Rect::default();
+        }
+        let Some(before) = self.frames.get(frame) else {
+            self.dirty = Rect::default();
+            return Rect::default();
+        };
+        let mut after = before.rotated(turns);
+        after.version = self.fresh_version();
+        self.frame_changing(frame);
+        self.dirty = after.rect();
+        self.frames[frame] = after;
+        self.dirty
+    }
+
+
     // Derived.
 
     /// The box of key colour inside the slice at `index`, counted from the slice's corner.
@@ -488,18 +1279,19 @@ impl Document {
             return None;
         }
         let rect = self.slice(index).ok()?.rect;
-        let mut frames = self.frames.borrow_mut();
-        if frames.len() <= index {
-            frames.resize(index + 1, None);
+        let mut key_boxes = self.key_boxes.borrow_mut();
+        if key_boxes.len() <= index {
+            key_boxes.resize(index + 1, None);
         }
-        if let Some(found) = frames[index] {
+        if let Some(found) = key_boxes[index] {
             return found;
         }
         let found = export::key_box(&self.source, &self.background, rect);
-        frames[index] = Some(found);
+        key_boxes[index] = Some(found);
         found
     }
 }
+
 
 impl Snapshot {
     fn of(document: &Document) -> Self {
@@ -522,6 +1314,7 @@ impl Snapshot {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -531,6 +1324,8 @@ mod tests {
         SheetImage,
         background::Background,
         colour::Colour,
+        export,
+        frame::Frame,
         rect::Rect,
         slicer::{SliceParams, SliceRun},
         testkit::{self, INK, KEY, PAPER},
@@ -859,5 +1654,508 @@ mod tests {
         let undone = std::iter::from_fn(|| document.undo().then_some(())).count();
         assert_eq!(undone, 200);
         assert_eq!(document.slices[0].rect, FRAMES[0].translated(1, 0));
+    }
+
+
+    // Frames and pixels.
+
+    /// A colour to draw with that the sheet does not hold.
+    const RED: Colour = Colour::rgb(0xFF, 0x00, 0x00);
+
+    /// `document()` with a frame made of its first slice, and no step left to undo.
+    fn framed() -> Document {
+        let mut document = document();
+        document.checkpoint();
+        let frame = document
+            .frame_from_slice(0, "hero_0001".into())
+            .expect("a frame");
+        document.add_frame(frame);
+        forgettable(document)
+    }
+
+    /// A document whose one frame is `w x h`, each of its pixels [x, y, x + y, 255], as a step.
+    fn painted(w: i32, h: i32) -> Document {
+        let mut document = document();
+        let mut frame = Frame::new(w, h, "pattern").expect("a frame");
+        frame.layers[0].bgra.clear();
+        for y in 0..h {
+            for x in 0..w {
+                frame.layers[0].bgra.extend_from_slice(&[x as u8, y as u8, (x + y) as u8, 255]);
+            }
+        }
+        document.checkpoint();
+        document.add_frame(frame);
+        forgettable(document)
+    }
+
+    /// `document` with nothing left to undo or to bring back, so that a test's steps are the only ones.
+    fn forgettable(mut document: Document) -> Document {
+        document.undo.clear();
+        document.redo.clear();
+        document.undo_bytes = 0;
+        document.pending = None;
+        document
+    }
+
+    /// The pixels of the top layer of the frame at `index`.
+    fn top(document: &Document, index: usize) -> Vec<u8> {
+        document.frames[index].top().expect("a layer").bgra.clone()
+    }
+
+    /// The pixel at (`x`, `y`) of the top layer of the first frame.
+    fn at(document: &Document, x: i32, y: i32) -> [u8; 4] {
+        let pixels = top(document, 0);
+        let frame = &document.frames[0];
+        let at = ((y * frame.w + x) * 4) as usize;
+        pixels[at..at + 4].try_into().expect("a pixel")
+    }
+
+    /// The names of the frames.
+    fn names(document: &Document) -> Vec<&str> {
+        document.frames.iter().map(|frame| frame.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_frame_of_a_slice_shows_what_export_shows_and_making_it_is_a_step() {
+        let mut document = document();
+        let frame = document
+            .frame_from_slice(0, "hero_0001".into())
+            .expect("a frame");
+        assert_eq!((frame.w, frame.h), (10, 8));
+        let shown = export::picture(
+            &document.source,
+            &document.background,
+            FRAMES[0],
+            document.key_box(0),
+        );
+        assert_eq!(frame.picture().bgra, shown.bgra, "the frame is the slice's picture");
+        assert_eq!(document.frames.len(), 0, "made does not mean added");
+
+        document.checkpoint();
+        assert_eq!(document.add_frame(frame), 0);
+        assert_eq!(document.dirty, Rect::new(0, 0, 10, 8));
+        assert_eq!(names(&document), ["hero_0001"]);
+        assert!(document.frames[0].version > 0);
+
+        // What becomes of the slice is no concern of the frame's.
+        document.checkpoint();
+        document.move_slice(0, 5, 0);
+        document.set_rect(0, Rect::new(8, 3, 2, 2)).expect("a rectangle");
+        assert_eq!(top(&document, 0), shown.bgra);
+        assert_eq!((document.frames[0].w, document.frames[0].h), (10, 8));
+
+        // Making it is a step: undone, the frame is gone; taken again, it is back as it was.
+        document.undo();
+        assert_eq!(rects(&document), FRAMES, "the slice's step first");
+        assert!(document.undo());
+        assert!(document.frames.is_empty());
+        assert_eq!(document.dirty, Rect::new(0, 0, 10, 8));
+        assert!(!document.undo());
+        assert!(document.redo());
+        assert_eq!(names(&document), ["hero_0001"]);
+        assert_eq!(top(&document, 0), shown.bgra);
+
+        assert!(document.frame_from_slice(9, "none".into()).is_err());
+    }
+
+    #[test]
+    fn the_whole_sheet_becomes_a_frame_as_it_is() {
+        let document = document();
+        let frame = document
+            .frame_from_sheet("sheet".into())
+            .expect("a frame");
+        assert_eq!((frame.w, frame.h), (50, 26));
+        assert_eq!(frame.picture().bgra, document.source.bgra, "no colour made transparent");
+        assert_eq!(frame.content(), frame.rect(), "the paper shows");
+    }
+
+    #[test]
+    fn a_stroke_is_one_step_that_keeps_the_blocks_it_wrote_in() {
+        let mut document = framed();
+        let before = top(&document, 0);
+        document.checkpoint();
+        for x in 0..9 {
+            document.line(0, (x, 1), (x + 1, 1), RED, None);
+        }
+        assert_eq!(document.dirty, Rect::new(0, 0, 10, 8), "the one block the frame is");
+        assert_eq!(at(&document, 4, 1), RED.0);
+        let stroked = top(&document, 0);
+        assert!(document.can_undo(), "the step under way counts");
+        document.checkpoint();
+        // A 10 x 8 frame is less than a block: the step keeps that one, 320 bytes.
+        assert_eq!(document.undo_bytes, 10 * 8 * 4);
+        assert!(document.undo());
+        assert_eq!(top(&document, 0), before);
+        assert!(!document.undo(), "nine lines, one step");
+        assert!(document.redo());
+        assert_eq!(top(&document, 0), stroked);
+
+        // A diagonal across a 100 x 70 frame writes in six of its twelve blocks, and keeps those alone: four
+        // whole, one cut at the bottom and one at the corner. Its box would be all of it.
+        let mut document = painted(100, 70);
+        document.checkpoint();
+        let touched = document.line(0, (0, 0), (99, 69), RED, None);
+        document.checkpoint();
+        assert_eq!(
+            touched,
+            [
+                Rect::new(0, 0, 32, 32),
+                Rect::new(32, 0, 32, 32),
+                Rect::new(32, 32, 32, 32),
+                Rect::new(64, 32, 32, 32),
+                Rect::new(64, 64, 32, 6),
+                Rect::new(96, 64, 4, 6),
+            ]
+            .into_iter()
+            .reduce(|around, rect| around.union(rect))
+            .expect("blocks"),
+            "the box of the blocks written in"
+        );
+        assert_eq!(document.undo_bytes, 4 * 32 * 32 * 4 + 32 * 6 * 4 + 4 * 6 * 4);
+        assert!(document.undo());
+        assert_eq!(at(&document, 50, 35), [50, 35, 85, 255]);
+        assert_eq!(document.dirty, touched, "and undo says those blocks");
+    }
+
+    #[test]
+    fn every_tool_is_undone_and_taken_again_whole() {
+        let tools: [(&str, fn(&mut Document)); 12] = [
+            ("line", |document| {
+                document.line(0, (0, 0), (9, 7), RED, None);
+            }),
+            ("eraser", |document| {
+                document.erase(0, (0, 0), (9, 7), None);
+            }),
+            ("fill", |document| {
+                document.fill(0, (0, 0), RED, None);
+            }),
+            ("rectangle", |document| {
+                document.rectangle(0, Rect::from_corners(1, 1, 6, 5), RED, false, None);
+            }),
+            ("filled rectangle", |document| {
+                document.rectangle(0, Rect::from_corners(1, 1, 6, 5), RED, true, None);
+            }),
+            ("ellipse", |document| {
+                document.ellipse(0, Rect::from_corners(1, 1, 9, 7), RED, false, None);
+            }),
+            ("filled ellipse", |document| {
+                document.ellipse(0, Rect::from_corners(1, 1, 9, 7), RED, true, None);
+            }),
+            ("clear", |document| {
+                document.clear(0, Rect::new(2, 2, 3, 3), None);
+            }),
+            ("flip", |document| {
+                document.flip(0, true, None);
+            }),
+            ("flip a part", |document| {
+                document.flip(0, false, Some(Rect::new(0, 0, 10, 2)));
+            }),
+            ("move", |document| {
+                let carried = document.cut(0, Rect::new(0, 0, 4, 4)).expect("pixels");
+                document.paste(0, &carried, (3, 2));
+            }),
+            ("turn", |document| {
+                document.rotate(0, 1);
+            }),
+        ];
+        for (name, tool) in tools {
+            let mut document = painted(10, 8);
+            let before = top(&document, 0);
+            let size = document.frames[0].rect();
+            let version = document.frames[0].version;
+            document.checkpoint();
+            tool(&mut document);
+            let after = top(&document, 0);
+            assert_ne!(after, before, "{name}: it changed pixels");
+            assert!(!document.dirty.is_empty(), "{name}: it says where");
+            assert_ne!(document.frames[0].version, version, "{name}: the frame is another one");
+            let after_size = document.frames[0].rect();
+            assert_eq!(after_size, if name == "turn" { Rect::new(0, 0, 8, 10) } else { size }, "{name}");
+
+            document.checkpoint();
+            assert!(document.undo(), "{name}");
+            assert_eq!(top(&document, 0), before, "{name}: undone");
+            assert_eq!(document.frames[0].rect(), size, "{name}: its size comes back");
+            assert!(!document.undo(), "{name}: one step");
+            assert!(document.redo(), "{name}");
+            assert_eq!((top(&document, 0), document.frames[0].rect()), (after, after_size), "{name}: taken again");
+        }
+    }
+
+    #[test]
+    fn the_tools_draw_what_the_rasterizers_draw() {
+        let mut document = painted(10, 8);
+        // A line along the top row, in red.
+        document.line(0, (0, 0), (9, 0), RED, None);
+        for x in 0..10 {
+            assert_eq!(at(&document, x as i32, 0), RED.0, "pixel {x}");
+        }
+        assert_eq!(at(&document, 5, 1), [5, 1, 6, 255], "and nowhere else");
+
+        // The eraser leaves nothing: fully transparent.
+        document.erase(0, (0, 2), (9, 2), None);
+        assert_eq!(at(&document, 3, 2), [0, 0, 0, 0]);
+
+        // A fill takes the pixels of one colour joined to the one pointed at: here the pixel (4, 4) alone.
+        document.fill(0, (4, 4), RED, None);
+        assert_eq!(at(&document, 4, 4), RED.0);
+        assert_eq!(at(&document, 5, 4), [5, 4, 9, 255]);
+
+        // A rectangle's sides, and nothing inside them.
+        document.rectangle(0, Rect::new(1, 3, 6, 4), RED, false, None);
+        assert_eq!((at(&document, 1, 3), at(&document, 3, 4)), (RED.0, [3, 4, 7, 255]));
+
+        // Turned a quarter, the top-left pixel lies at the top-right.
+        document.rotate(0, 1);
+        assert_eq!(document.frames[0].rect(), Rect::new(0, 0, 8, 10));
+        assert_eq!(at(&document, 7, 0), RED.0);
+        assert_eq!(at(&document, 5, 4), [0, 0, 0, 0], "the erased row, now a column");
+    }
+
+    #[test]
+    fn a_clip_keeps_the_tools_to_it() {
+        let mut document = painted(10, 8);
+        let clip = Some(Rect::new(2, 2, 4, 4));
+        let before = top(&document, 0);
+        document.checkpoint();
+        // The line (0, 0) to (9, 7) passes (2, 2), (3, 2), (4, 3) and (5, 4) inside the clip, and nowhere
+        // else inside it.
+        document.line(0, (0, 0), (9, 7), RED, clip);
+        let red: Vec<(i32, i32)> = (0..8)
+            .flat_map(|y| (0..10).map(move |x| (x, y)))
+            .filter(|&(x, y)| at(&document, x, y) == RED.0)
+            .collect();
+        assert_eq!(red, [(2, 2), (3, 2), (4, 3), (5, 4)]);
+        // What an edit says back is the box of the blocks it wrote in, not the box of what it painted.
+        assert_eq!(
+            document.rectangle(0, Rect::new(0, 0, 10, 8), RED, true, clip),
+            document.frames[0].rect()
+        );
+        assert!(document.undo());
+        assert_eq!(top(&document, 0), before);
+    }
+
+    #[test]
+    fn what_is_done_to_a_frame_that_is_not_there_is_nothing() {
+        let mut document = framed();
+        let before = top(&document, 0);
+        document.checkpoint();
+        assert_eq!(document.line(5, (0, 0), (9, 7), RED, None), Rect::default());
+        assert_eq!(document.fill(5, (0, 0), RED, None), Rect::default());
+        assert_eq!(document.flip(5, true, None), Rect::default());
+        assert_eq!(document.rotate(5, 1), Rect::default());
+        assert!(document.cut(5, document.frames[0].rect()).is_none());
+        assert!(!document.remove_frame(5));
+        assert!(document.rename_frame(5, "none").is_err());
+        assert!(document.composite(5, Rect::new(0, 0, 1, 1)).is_empty());
+        assert!(document.frame_picture(5).is_none());
+        assert_eq!(top(&document, 0), before);
+        assert!(!document.can_undo(), "nothing changed");
+
+        // Turning four quarter rounds is no turn.
+        assert_eq!(document.rotate(0, 4), Rect::default());
+        assert!(!document.can_undo());
+        // A cut off the frame carries nothing.
+        assert!(document.cut(0, Rect::new(20, 20, 4, 4)).is_none());
+        assert!(!document.can_undo());
+    }
+
+    #[test]
+    fn without_a_step_under_way_an_edit_has_no_way_back() {
+        let mut document = framed();
+        let before = top(&document, 0);
+        document.line(0, (0, 0), (9, 7), RED, None);
+        assert_eq!(at(&document, 3, 2), RED.0, "the pixels changed all the same");
+        assert!(!document.can_undo());
+        assert_ne!(top(&document, 0), before);
+    }
+
+    #[test]
+    fn a_frame_taken_away_comes_back_at_its_place_and_a_name_is_a_step() {
+        let mut document = framed();
+        document.checkpoint();
+        let second = document
+            .frame_from_slice(1, "hero_0002".into())
+            .expect("a frame");
+        document.add_frame(second);
+        let first = top(&document, 0);
+
+        document.checkpoint();
+        assert!(document.remove_frame(0));
+        assert_eq!(names(&document), ["hero_0002"]);
+        assert_eq!(document.dirty, Rect::new(0, 0, 10, 8));
+        assert!(document.undo());
+        assert_eq!(names(&document), ["hero_0001", "hero_0002"], "back at its place");
+        assert_eq!(top(&document, 0), first);
+        assert!(document.redo());
+        assert_eq!(names(&document), ["hero_0002"]);
+        // Under that step lies the one that made the second frame.
+        assert!(document.undo());
+        assert!(document.undo());
+        assert_eq!(names(&document), ["hero_0001"]);
+        assert!(!document.undo(), "nothing before the frames");
+        assert!(document.redo());
+        assert_eq!(names(&document), ["hero_0001", "hero_0002"]);
+
+        document.checkpoint();
+        assert_eq!(names(&document), ["hero_0001", "hero_0002"]);
+        document.rename_frame(1, "  victory ").expect("a frame");
+        assert_eq!(names(&document), ["hero_0001", "victory"], "trimmed");
+        for bad in ["", "   ", "a/b", "..", "."] {
+            assert!(document.rename_frame(1, bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(names(&document), ["hero_0001", "victory"], "a refused name changes nothing");
+        assert!(document.undo());
+        assert_eq!(names(&document), ["hero_0001", "hero_0002"]);
+        assert!(document.redo());
+        assert_eq!(names(&document), ["hero_0001", "victory"]);
+    }
+
+    #[test]
+    fn steps_are_kept_to_two_hundred_and_their_pixels_to_the_budget() {
+        // Two hundred strokes of red and of ink by passes over the twenty columns, each pass undoing the one
+        // before.
+        let mut document = painted(20, 20);
+        for step in 0..205 {
+            document.checkpoint();
+            let colour = if (step / 20) % 2 == 0 { RED } else { INK };
+            document.line(0, (step % 20, 0), (step % 20, 5), colour, None);
+        }
+        document.checkpoint();
+        let undone = std::iter::from_fn(|| document.undo().then_some(())).count();
+        assert_eq!(undone, 200);
+
+        // Steps that keep more pixels than there is room for go from the oldest, the newest staying.
+        let mut document = painted(70, 70);
+        let flip = |document: &mut Document| {
+            document.checkpoint();
+            document.flip(0, true, None);
+            document.checkpoint();
+        };
+        flip(&mut document);
+        let a_step = document.undo_bytes;
+        assert_eq!(
+            a_step,
+            4 * 32 * 32 * 4 + 4 * 6 * 32 * 4 + 6 * 6 * 4,
+            "nine blocks, four of them whole"
+        );
+        document.undo_budget = a_step * 2;
+        for _ in 0..3 {
+            flip(&mut document);
+        }
+        let undone = std::iter::from_fn(|| document.undo().then_some(())).count();
+        assert_eq!(undone, 2, "two steps fit, and the older two are gone");
+        assert_eq!(document.undo_bytes, 0);
+    }
+
+    #[test]
+    fn a_frame_keeps_a_number_no_frame_has_had() {
+        let mut document = framed();
+        let made = document.frames[0].version;
+        document.checkpoint();
+        document.line(0, (0, 0), (9, 7), RED, None);
+        let drawn = document.frames[0].version;
+        assert!(drawn > made);
+        assert!(document.undo());
+        let undone = document.frames[0].version;
+        assert!(undone > drawn, "the same pixels, but told by a number of their own");
+        assert!(document.redo());
+        assert!(document.frames[0].version > undone);
+
+        // A frame put back whole wears a new number too.
+        document.checkpoint();
+        document.rotate(0, 1);
+        let turned = document.frames[0].version;
+        assert!(document.undo());
+        assert!(document.frames[0].version > turned);
+    }
+
+    #[test]
+    fn a_frame_that_changes_whole_after_the_step_wrote_in_it_is_kept_whole() {
+        // The step writes in the frame, then turns it: what is kept is the frame before the step, writes undone.
+        let mut document = painted(10, 8);
+        let before = document.frames[0].clone();
+        document.checkpoint();
+        document.line(0, (0, 0), (9, 7), RED, None);
+        document.rotate(0, 2);
+        assert_eq!(document.frames[0].rect(), before.rect());
+        assert!(document.undo());
+        assert_eq!(document.frames[0].layers, before.layers, "the pixels before the step");
+        assert!(document.redo());
+        assert_ne!(document.frames[0].layers, before.layers);
+    }
+
+    #[test]
+    fn cut_and_paste_carry_pixels_and_together_are_one_step() {
+        let mut document = painted(10, 8);
+        let before = top(&document, 0);
+        document.checkpoint();
+        let carried = document.cut(0, Rect::new(1, 1, 4, 3)).expect("pixels");
+        assert_eq!((carried.w, carried.h), (4, 3));
+        assert_eq!(carried.name, "");
+        assert_eq!(at(&document, 2, 2), [0, 0, 0, 0], "nothing left where it stood");
+        let moved = document.paste(0, &carried, (5, 4));
+        document.checkpoint();
+        assert_eq!(moved, document.frames[0].rect(), "both ends of the way are one block here");
+        assert_eq!(at(&document, 6, 5), [2, 2, 4, 255], "what stood at (2, 2) stands at (6, 5)");
+        assert_eq!(at(&document, 2, 2), [0, 0, 0, 0]);
+        assert!(document.undo());
+        assert_eq!(top(&document, 0), before, "one step");
+        assert!(document.redo());
+        assert_eq!(at(&document, 6, 5), [2, 2, 4, 255]);
+
+        // Carried off the frame, the pixels that fall outside are lost and the rest land.
+        document.undo();
+        document.checkpoint();
+        let carried = document.cut(0, Rect::new(0, 0, 4, 4)).expect("pixels");
+        document.paste(0, &carried, (8, 6));
+        assert_eq!(at(&document, 9, 7), [1, 1, 2, 255]);
+        assert_eq!(at(&document, 0, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_composite_of_a_part_is_what_the_frame_shows_there() {
+        let mut document = framed();
+        let shown = document.frame_picture(0).expect("a frame").bgra;
+        let part = Rect::new(2, 1, 5, 4);
+        let got = document.composite(0, part);
+        for row in 0..part.h {
+            let from = (((part.y + row) * 10 + part.x) * 4) as usize;
+            assert_eq!(&got[(row * part.w * 4) as usize..((row + 1) * part.w * 4) as usize], &shown[from..from + part.w as usize * 4]);
+        }
+        document.line(0, (3, 3), (3, 3), RED, None);
+        assert_eq!(&document.composite(0, Rect::new(3, 3, 1, 1))[..4], &RED.0);
+        // Past the frame: transparent there, the frame's pixel where it is.
+        let mut past = at(&document, 9, 7).to_vec();
+        past.extend_from_slice(&[0; 12]);
+        assert_eq!(document.composite(0, Rect::new(9, 7, 2, 2)), past);
+    }
+
+    #[test]
+    fn two_hundred_steps_go_back_and_come_again_in_a_hurry() {
+        let mut document = painted(256, 256);
+        for step in 0..200u32 {
+            document.checkpoint();
+            let x = (step * 7 % 200) as i32;
+            let y = (step * 11 % 200) as i32;
+            // A colour no stroke used before, so that every stroke changes what it touches.
+            let own = Colour::rgb(step as u8 + 1, 0, 0);
+            document.line(0, (x, y), (x + 40, y + 30), own, None);
+            document.ellipse(0, Rect::new(x, y, 30, 20), INK, step % 2 == 0, None);
+        }
+        document.checkpoint();
+        let before = top(&document, 0);
+        let kept = document.undo_bytes;
+        let started = std::time::Instant::now();
+        let undone = std::iter::from_fn(|| document.undo().then_some(())).count();
+        let redone = std::iter::from_fn(|| document.redo().then_some(())).count();
+        let took = started.elapsed();
+        println!("sample: 200 strokes undone and again in {took:?}, {} bytes kept at the most", kept);
+        assert_eq!((undone, redone), (200, 200));
+        assert_eq!(top(&document, 0), before);
+        // The budget for undoing without a stutter. A debug build is not held to it.
+        if !cfg!(debug_assertions) {
+            assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+        }
     }
 }
