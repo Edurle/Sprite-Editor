@@ -220,6 +220,24 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
                 }
             }
         }
+        // Something is changed and the window is asked to close: it asks whether to save first, and the
+        // question is left up for the picture of the window, if one is asked for.
+        if args.ask {
+            match window.update(cx, |editor, window, cx| editor.ask_check(window, cx)) {
+                Ok(Ok(())) => println!("ask: a slice moved, the window asked to close: asked whether to save first, and it stayed"),
+                Ok(Err(error)) => {
+                    eprintln!("ask: FAIL: {error:#}");
+                    code |= 1;
+                }
+                Err(error) => {
+                    eprintln!("ask: the window is gone: {error}");
+                    code |= 1;
+                }
+            }
+        }
+        if std::env::var_os("SPRITE_EDITOR_PROBE_SLEEP").is_some() {
+            cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+        }
         if let Some(dir) = &args.pack {
             code |= atlas(&window, dir, cx).await;
         }
@@ -239,6 +257,20 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
                 code |= batch(&window, path, args.verify, cx).await;
             } else {
                 code |= screenshot(&window, path, args.verify, painted.as_deref(), cx).await;
+            }
+        }
+        // The question put away without an answer: nothing goes anywhere.
+        if args.ask {
+            match window.update(cx, |editor, _, cx| editor.put_away(cx)) {
+                Ok(Ok(())) => println!("ask: the question put away, the window and what is open as they were; PASS"),
+                Ok(Err(error)) => {
+                    eprintln!("ask: FAIL: {error:#}");
+                    code |= 1;
+                }
+                Err(error) => {
+                    eprintln!("ask: the window is gone: {error}");
+                    code |= 1;
+                }
             }
         }
         if let Some(seconds) = args.perf {

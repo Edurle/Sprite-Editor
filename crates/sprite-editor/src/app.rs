@@ -3333,6 +3333,37 @@ impl Editor {
         cx.notify();
     }
 
+    /// For the checks on leaving what is not saved: moves the first slice, and asks to close the window as the
+    /// system's close and the drawn close button do. Something has to be unsaved, the window has to be asked
+    /// whether to save first, and it has to stay; the question is left up for a picture of the window.
+    pub fn ask_check(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            if !doc.slices.is_empty() {
+                let _ = doc.move_slice(0, 1, 0);
+            }
+            doc.checkpoint();
+            cx.notify();
+        });
+        anyhow::ensure!(self.doc.read(cx).unsaved(), "a slice was moved, and the document stands as saved");
+        let may = self.may_close(window, cx);
+        anyhow::ensure!(
+            !may && self.asking.as_ref() == Some(&Going::Close),
+            "asked to close with something not saved, the window {}",
+            if may { "went" } else { "stayed without asking" }
+        );
+        Ok(())
+    }
+
+    /// For the checks on leaving: the question is put away without an answer, and the window has to be as it
+    /// was, with what is open still open and still not saved.
+    pub fn put_away(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        self.unasked(cx);
+        anyhow::ensure!(self.asking.is_none() && self.leaving.is_none(), "the question is gone");
+        anyhow::ensure!(self.opened.is_some() && self.doc.read(cx).unsaved(), "what was open is open still, not saved");
+        Ok(())
+    }
+
     /// The question `going`, answered. A dialog's button closes the dialog before it runs, and closing the
     /// dialog is putting the question away, so what was asked is handed over rather than read back.
     ///

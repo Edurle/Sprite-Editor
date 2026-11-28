@@ -51,11 +51,15 @@ pub struct Args {
     /// With `project`: pack the frames of the project opened again into this folder, and hold them against the
     /// document's frames once cut back.
     pub pack: Option<PathBuf>,
+    /// Move a slice, ask to close the window, and see that whether to save first is asked and the window stays;
+    /// the question is then put away without an answer. With `shot`, the picture is of the question: for the
+    /// checks on leaving what is not saved.
+    pub ask: bool,
 }
 
 impl Args {
     /// How to call the editor.
-    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH]";
+    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH] [--ask]";
 
     /// Reads arguments from `words`.
     pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
@@ -107,6 +111,7 @@ impl Args {
                     );
                 }
                 "--png" => args.png = Some(PathBuf::from(value("--png")?)),
+                "--ask" => args.ask = true,
                 option if option.starts_with('-') => bail!("unknown option {option}"),
                 sheet => args.path = Some(PathBuf::from(sheet)),
             }
@@ -137,6 +142,12 @@ impl Args {
         }
         if (args.save.is_some() || args.pack.is_some()) && !args.project {
             bail!("--save and --pack are of a project; give --project too");
+        }
+        if args.ask && args.path.is_none() {
+            bail!("--ask leaves something open to ask about; give a sheet");
+        }
+        if args.ask && args.verify {
+            bail!("--ask draws its question over the canvas, and --verify would hold the picture against what is under it; give one of them");
         }
         Ok(args)
     }
