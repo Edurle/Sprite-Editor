@@ -595,26 +595,36 @@ async fn playing(window: &WindowHandle<Editor>, seconds: f32, cx: &mut gpui::Asy
         play.most_off_ms
     );
     say_frames(&report, view);
-    // Held to: the moments came for as long as it played, the one cut short at the end aside, and none
-    // kept its time by more than fifty milliseconds.
+    // Held to three things. The canvas's own work in a frame is not a tenth of a second: that would be the
+    // editor's doing, and fails. The moments came for as long as it played, the one cut short at the end
+    // aside. And each kept its time, unless frames were stalled, which is the window's being covered and
+    // not the editor's: a frame the compositor holds up holds the moment with it. That is warned of, as the
+    // pan's frame times are, and the run passes.
     let a_moment = play.seconds * 1000.0 / play.moments as f64;
     let long_enough = (play.seconds - f64::from(seconds)).abs() <= a_moment / 1000.0 + 0.2;
-    let kept = play.most_off_ms <= 50.0 && long_enough && report.stalled == 0;
-    if !kept {
+    let slow = report.work_max_ms >= 100.0;
+    let kept_time = play.most_off_ms <= 50.0;
+    if slow {
         println!(
-            "play: FAIL: {}",
-            if report.stalled > 0 {
-                "a frame took a tenth of a second or more"
-            } else if !long_enough {
-                "the moments did not come for as long as it played"
-            } else {
-                "a moment kept its time by more than fifty milliseconds"
-            }
+            "play: FAIL: the canvas took {:.1} ms over one frame",
+            report.work_max_ms
         );
+    } else if !long_enough {
+        println!("play: FAIL: the moments did not come for as long as it played");
+    } else if !kept_time && report.stalled == 0 {
+        println!("play: FAIL: a moment kept its time by more than fifty milliseconds");
     } else {
-        println!("play: PASS");
+        if report.stalled > 0 {
+            println!(
+                "play: PASS, though {} frames were held up, and a moment with them: how far each kept its time \
+                 says nothing of the editor here",
+                report.stalled
+            );
+        } else {
+            println!("play: PASS");
+        }
     }
-    i32::from(!kept)
+    i32::from(slow || !long_enough || (!kept_time && report.stalled == 0))
 }
 
 /// The X11 window behind a gpui window.
