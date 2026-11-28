@@ -1,5 +1,5 @@
-//! The open sheet as the editor changes it: its slices, the frames made of it, which slices are selected, and the
-//! way back.
+//! The open sheet as the editor changes it: its slices, the frames made of it, the animations made of them, which
+//! slices are selected, and the way back.
 
 use std::{cell::RefCell, sync::Arc};
 
@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result, bail};
 
 use crate::{
     SheetImage,
+    animation::{self, Animation, Moment, Skin},
     background::Background,
     colour::Colour,
     export,
@@ -44,6 +45,9 @@ pub struct Document {
     /// The frames made of the sheet, in the order they were made. A frame has pixels of its own: what becomes
     /// of the slice it was made from is no concern of its.
     pub frames: Vec<Frame>,
+    /// The animations made of the frames, in the order they were made. Each moment of one shows a frame by its
+    /// place among them: a frame taken away takes its moments with it.
+    pub animations: Vec<Animation>,
     undo: Vec<Step>,
     redo: Vec<Step>,
     /// How many pixels the steps to undo keep.
@@ -92,6 +96,8 @@ enum Change {
         frame: usize,
         before: String,
     },
+    /// How the animations stood. Only names, places and times, so the whole of them is kept.
+    Animations(Vec<Animation>),
 }
 
 /// A block of a layer's pixels as they stood: BGRA, a row at a time, at (`x`, `y`) of the frame.
@@ -126,7 +132,7 @@ impl Step {
         self.changes
             .iter()
             .map(|change| match change {
-                Change::Table(_) | Change::Name { .. } => 0,
+                Change::Table(_) | Change::Name { .. } | Change::Animations(_) => 0,
                 Change::Pixels { blocks, .. } => blocks.iter().map(Block::bytes).sum(),
                 Change::Frame { before, after, .. } => [before.as_deref(), after.as_deref()]
                     .into_iter()
@@ -147,6 +153,8 @@ struct Pending {
     names: Vec<(usize, String)>,
     /// Each layer it wrote pixels in.
     touches: Vec<Touch>,
+    /// How the animations stood when it began.
+    animations: Vec<Animation>,
 }
 
 impl Pending {
@@ -188,6 +196,7 @@ impl Pending {
                         })
                     })
             })
+            || self.animations != document.animations
     }
 }
 
@@ -369,6 +378,7 @@ impl Document {
             selection: Vec::new(),
             dirty,
             frames: Vec::new(),
+            animations: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             undo_bytes: 0,
@@ -397,6 +407,7 @@ impl Document {
             frames: Vec::new(),
             names: Vec::new(),
             touches: Vec::new(),
+            animations: self.animations.clone(),
         });
     }
 
@@ -410,6 +421,7 @@ impl Document {
             frames,
             names,
             touches,
+            animations,
         } = pending;
         let mut changes = Vec::new();
         if table.no_longer_stands(self) {
@@ -435,6 +447,9 @@ impl Document {
         }
         for (frame, before) in names {
             changes.push(Change::Name { frame, before });
+        }
+        if animations != self.animations {
+            changes.push(Change::Animations(animations));
         }
         // Of the blocks the step wrote in, only those it left different from before are a change.
         for touch in touches {
@@ -602,6 +617,13 @@ impl Document {
                             before: std::mem::replace(&mut frame_now.name, before),
                         });
                     }
+                }
+                // What stands now is the other side of it. The frames its moments name are put back by the step's
+                // own list of them, in the same pass.
+                Change::Animations(before) => {
+                    back.push(Change::Animations(std::mem::replace(
+                        &mut self.animations, before,
+                    )));
                 }
             }
         }
@@ -1076,6 +1098,17 @@ impl Document {
         let rect = frame.rect();
         self.frame_leaving(index);
         self.frames.remove(index);
+        // The moments that showed it go with it, the frames after it come a place nearer, and an animation with
+        // no moment left goes too.
+        for animation in &mut self.animations {
+            animation.moments.retain(|moment| moment.frame != index);
+            for moment in &mut animation.moments {
+                if moment.frame > index {
+                    moment.frame -= 1;
+                }
+            }
+        }
+        self.animations.retain(|animation| !animation.moments.is_empty());
         self.dirty = rect;
         true
     }
@@ -1267,6 +1300,167 @@ impl Document {
         self.dirty
     }
 
+    // Animations. Each moment of one shows a frame by its place among the frames. An edit of them changes no
+    // pixel; what the canvas shows of one follows from what it is asked to show.
+
+    /// Adds `animation` after the other animations, if it is one: it has a moment, and each moment a frame. Its
+    /// place among them.
+    pub fn add_animation(&mut self, animation: Animation) -> Result<usize> {
+        if animation.moments.is_empty() {
+            bail!("an animation needs a moment");
+        }
+        for moment in &animation.moments {
+            if self.frames.get(moment.frame).is_none() {
+                bail!("there is no frame at place {} for a moment to show", moment.frame);
+            }
+        }
+        self.animations.push(animation);
+        self.dirty = Rect::default();
+        Ok(self.animations.len() - 1)
+    }
+
+    /// Takes the animation at `index` away. Whether there was one.
+    pub fn remove_animation(&mut self, index: usize) -> bool {
+        if index >= self.animations.len() {
+            return false;
+        }
+        self.animations.remove(index);
+        self.dirty = Rect::default();
+        true
+    }
+
+    /// Calls the animation at `index` `name`, unless that is no name for a file.
+    pub fn rename_animation(&mut self, index: usize, name: &str) -> Result<()> {
+        let name = name.trim();
+        if !export::is_file_name(name) {
+            bail!("{name:?} is no name for a file");
+        }
+        let animation = self.animation_mut(index)?;
+        animation.name = name.to_string();
+        self.dirty = Rect::default();
+        Ok(())
+    }
+
+    /// Whether, the last moment of the animation at `index` shown, the first follows.
+    pub fn set_repeating(&mut self, index: usize, repeat: bool) -> Result<()> {
+        let animation = self.animation_mut(index)?;
+        animation.repeat = repeat;
+        self.dirty = Rect::default();
+        Ok(())
+    }
+
+    /// Puts `moment` into the animation at `animation` at place `at`; the moments from there on come after it.
+    pub fn insert_moment(
+        &mut self,
+        animation: usize,
+        at: usize,
+        moment: Moment,
+    ) -> Result<()> {
+        let moment = Moment {
+            frame: moment.frame,
+            ms: animation::checked(moment.ms)?,
+        };
+        if self.frames.get(moment.frame).is_none() {
+            bail!("there is no frame at place {} for a moment to show", moment.frame);
+        }
+        let animation = self.animation_mut(animation)?;
+        if at > animation.moments.len() {
+            bail!("there is no place {at} in the animation");
+        }
+        animation.moments.insert(at, moment);
+        self.dirty = Rect::default();
+        Ok(())
+    }
+
+    /// Takes the moment at `at` out of the animation. The last moment of an animation stays: the animation goes
+    /// as a whole instead.
+    pub fn remove_moment(&mut self, animation: usize, at: usize) -> Result<()> {
+        let animation = self.animation_mut(animation)?;
+        if animation.moments.len() < 2 {
+            bail!("the last moment of an animation stays");
+        }
+        if at >= animation.moments.len() {
+            bail!("there is no moment at place {at}");
+        }
+        animation.moments.remove(at);
+        self.dirty = Rect::default();
+        Ok(())
+    }
+
+    /// Puts another moment after the one at `at`, showing the same frame for as long.
+    pub fn duplicate_moment(&mut self, animation: usize, at: usize) -> Result<()> {
+        let moment = *self.animation(animation)?.moments.get(at).context("there is no moment at this place")?;
+        self.insert_moment(animation, at + 1, moment)
+    }
+
+    /// Takes the moment at `from` out of the animation and puts it back at `to`; the moments in between move one
+    /// place to let it past.
+    pub fn move_moment(&mut self, animation: usize, from: usize, to: usize) -> Result<()> {
+        let animation = self.animation_mut(animation)?;
+        if from >= animation.moments.len() || to >= animation.moments.len() {
+            bail!("there is no moment at place {from} or at {to}");
+        }
+        if from != to {
+            let moment = animation.moments.remove(from);
+            animation.moments.insert(to, moment);
+        }
+        self.dirty = Rect::default();
+        Ok(())
+    }
+
+    /// Lets the moment at `at` of the animation show its frame for `ms`.
+    pub fn set_moment_ms(&mut self, animation: usize, at: usize, ms: u32) -> Result<()> {
+        let ms = animation::checked(ms)?;
+        let moment = self
+            .animation_mut(animation)?
+            .moments
+            .get_mut(at)
+            .context("there is no moment at this place")?;
+        moment.ms = ms;
+        self.dirty = Rect::default();
+        Ok(())
+    }
+
+    /// What the moment at `at` of the animation shows on its stage, the whole of it: the frame on show, and under
+    /// it the frames around it as `skin` shows them, when there is a skin.
+    pub fn stage(&self, animation: usize, at: usize, skin: Option<Skin>) -> Result<export::Picture> {
+        let animation = self.animation(animation)?;
+        let size = animation
+            .stage_size(&self.frames)
+            .context("a moment of the animation names a frame that is not there")?;
+        let moment = animation
+            .moments
+            .get(at)
+            .context("there is no moment at this place")?;
+        // The frames are all there, as the stage was sized.
+        let picture = |frame: usize| self.frames[frame].picture();
+        let skins: Vec<(export::Picture, u8)> = skin
+            .map(|skin| {
+                animation::around(animation.moments.len(), at, skin)
+                    .into_iter()
+                    .map(|(at, _)| (picture(animation.moments[at].frame), skin.opacity))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let skins: Vec<(&export::Picture, u8)> = skins
+            .iter()
+            .map(|(picture, share)| (picture, *share))
+            .collect();
+        Ok(animation::curtain(size, &picture(moment.frame), &skins))
+    }
+
+    /// The animation at `index`.
+    fn animation(&self, index: usize) -> Result<&Animation> {
+        self.animations
+            .get(index)
+            .context("there is no animation at this place")
+    }
+
+    fn animation_mut(&mut self, index: usize) -> Result<&mut Animation> {
+        self.animations
+            .get_mut(index)
+            .context("there is no animation at this place")
+    }
 
     // Derived.
 
@@ -1322,6 +1516,7 @@ mod tests {
     use super::Document;
     use crate::{
         SheetImage,
+        animation::{Animation, Moment, Skin},
         background::Background,
         colour::Colour,
         export,
@@ -2129,6 +2324,262 @@ mod tests {
         let mut past = at(&document, 9, 7).to_vec();
         past.extend_from_slice(&[0; 12]);
         assert_eq!(document.composite(0, Rect::new(9, 7, 2, 2)), past);
+    }
+
+    // Animations.
+
+    /// Where the moments of the animation at `index` point, in time order.
+    fn frames_of(document: &Document, index: usize) -> Vec<usize> {
+        document.animations[index]
+            .moments
+            .iter()
+            .map(|moment| moment.frame)
+            .collect()
+    }
+
+    /// A document with a frame of each of its four slices, and no step left to undo.
+    fn four_frames() -> Document {
+        let mut document = document();
+        for index in 0..4 {
+            document.checkpoint();
+            let frame = document
+                .frame_from_slice(index, format!("hero_000{}", index + 1))
+                .expect("a frame");
+            document.add_frame(frame);
+        }
+        forgettable(document)
+    }
+
+    #[test]
+    fn an_animation_is_made_of_frames_and_its_edits_are_steps() {
+        let mut document = four_frames();
+        document.checkpoint();
+        let walk = Animation::new("walk", [0, 1, 2, 3], 100).expect("an animation");
+        assert_eq!(document.add_animation(walk).expect("an animation"), 0);
+        assert_eq!(document.animations[0].total_ms(), 400);
+        assert!(document.can_undo(), "the step under way counts");
+
+        // Every way of changing it is one step, and undone it all comes back at once.
+        document.checkpoint();
+        document.move_moment(0, 3, 0).expect("moved");
+        assert_eq!(frames_of(&document, 0), [3, 0, 1, 2]);
+        document.set_moment_ms(0, 0, 250).expect("a time");
+        document.duplicate_moment(0, 1).expect("copied");
+        assert_eq!(frames_of(&document, 0), [3, 0, 0, 1, 2]);
+        document.remove_moment(0, 4).expect("removed");
+        document
+            .insert_moment(0, 4, Moment {
+                frame: 2,
+                ms: 50,
+            })
+            .expect("inserted");
+        assert_eq!(frames_of(&document, 0), [3, 0, 0, 1, 2]);
+        assert_eq!(document.animations[0].moments[0].ms, 250);
+        assert_eq!(document.animations[0].moments[4].ms, 50);
+        assert_eq!(document.animations[0].total_ms(), 250 + 100 + 100 + 100 + 50);
+        document.set_repeating(0, false).expect("set");
+        document.rename_animation(0, " run ").expect("a name");
+        assert_eq!(document.animations[0].name, "run", "trimmed");
+        assert_eq!(
+            document.dirty,
+            Rect::default(),
+            "an edit of moments changes no pixel"
+        );
+
+        document.checkpoint();
+        assert!(document.undo());
+        assert_eq!(frames_of(&document, 0), [0, 1, 2, 3]);
+        assert_eq!(document.animations[0].name, "walk");
+        assert!(document.animations[0].repeat);
+        assert_eq!(document.animations[0].total_ms(), 400);
+        assert!(document.redo());
+        assert_eq!(frames_of(&document, 0), [3, 0, 0, 1, 2]);
+        assert_eq!(document.animations[0].name, "run");
+
+        // What cannot be done is refused, and changes nothing.
+        let before = document.animations.clone();
+        assert!(
+            document
+                .add_animation(Animation {
+                    name: "none".into(),
+                    moments: Vec::new(),
+                    repeat: true,
+                })
+                .is_err(),
+            "an animation needs a moment"
+        );
+        assert!(
+            document
+                .add_animation(Animation::new("gone", [9], 100).expect("an animation"))
+                .is_err(),
+            "there is no ninth frame"
+        );
+        for refused in [
+            document.set_moment_ms(0, 0, 5).is_err(),
+            document.set_moment_ms(0, 9, 100).is_err(),
+            document.set_moment_ms(9, 0, 100).is_err(),
+            document
+                .insert_moment(0, 0, Moment {
+                    frame: 9,
+                    ms: 100,
+                })
+                .is_err(),
+            document.move_moment(0, 0, 9).is_err(),
+            document.remove_moment(9, 0).is_err(),
+            document.rename_animation(0, "a/b").is_err(),
+            document.set_repeating(9, true).is_err(),
+            document.stage(9, 0, None).is_err(),
+            document.stage(0, 9, None).is_err(),
+        ] {
+            assert!(refused);
+        }
+        assert_eq!(document.animations, before);
+        assert!(!document.remove_animation(9));
+        assert!(document.remove_animation(0));
+        assert!(document.animations.is_empty());
+    }
+
+    #[test]
+    fn the_last_moment_of_an_animation_stays() {
+        let mut document = four_frames();
+        document.checkpoint();
+        document
+            .add_animation(Animation::new("idle", [2], 100).expect("an animation"))
+            .expect("an animation");
+        document.checkpoint();
+        assert!(document.remove_moment(0, 0).is_err());
+        assert_eq!(frames_of(&document, 0), [2]);
+        // The animation goes as a whole instead.
+        assert!(document.remove_animation(0));
+        assert!(document.undo());
+        assert_eq!(frames_of(&document, 0), [2]);
+    }
+
+    #[test]
+    fn a_frame_taken_away_takes_its_moments_with_it() {
+        let mut document = four_frames();
+        document.checkpoint();
+        document
+            .add_animation(Animation::new("walk", [0, 1, 2, 1], 100).expect("an animation"))
+            .expect("an animation");
+        document
+            .add_animation(Animation::new("idle", [2], 100).expect("an animation"))
+            .expect("an animation");
+
+        // The second frame goes: its moments go, and the frames after it come a place nearer.
+        document.checkpoint();
+        assert!(document.remove_frame(1));
+        assert_eq!(frames_of(&document, 0), [0, 1]);
+        assert_eq!(frames_of(&document, 1), [1]);
+        assert_eq!(names(&document), ["hero_0001", "hero_0003", "hero_0004"]);
+        // One step: the frame and the moments come back together, each where it stood.
+        assert!(document.undo());
+        assert_eq!(frames_of(&document, 0), [0, 1, 2, 1]);
+        assert_eq!(frames_of(&document, 1), [2]);
+        assert_eq!(
+            names(&document),
+            ["hero_0001", "hero_0002", "hero_0003", "hero_0004"]
+        );
+        assert!(document.redo());
+        assert_eq!(frames_of(&document, 0), [0, 1]);
+
+        // An animation with no moment left goes with the last frame it showed.
+        document.checkpoint();
+        assert!(document.remove_frame(0));
+        assert_eq!(frames_of(&document, 0), [0]);
+        assert_eq!(frames_of(&document, 1), [0]);
+        // The last frame both of them show goes, and with it both animations.
+        document.checkpoint();
+        assert!(document.remove_frame(0));
+        assert!(document.animations.is_empty());
+        assert!(document.undo());
+        assert_eq!(frames_of(&document, 0), [0]);
+        assert_eq!(frames_of(&document, 1), [0]);
+        assert!(document.undo());
+        assert_eq!(frames_of(&document, 0), [0, 1]);
+        assert_eq!(frames_of(&document, 1), [1]);
+    }
+
+    #[test]
+    fn the_stage_stands_each_frame_on_its_feet_and_shows_the_skins_through_the_gaps() {
+        let mut document = four_frames();
+        // The third frame turned on its side: 8 x 10, where the others are 10 x 8.
+        document.checkpoint();
+        document.rotate(2, 1);
+        document.checkpoint();
+        document
+            .add_animation(Animation::new("walk", [0, 1, 2], 100).expect("an animation"))
+            .expect("an animation");
+
+        // The stage is as large as the largest frame. A 10 x 8 frame stands two rows down, with its
+        // bottom on the stage's.
+        let frame = document.frame_picture(1).expect("a frame");
+        let shown = document.stage(0, 1, None).expect("a stage");
+        assert_eq!((shown.w, shown.h), (10, 10));
+        assert_eq!(shown.pixel(5, 5), frame.pixel(5, 3));
+        assert_eq!(shown.pixel(5, 0), Some([0; 4]), "nothing above it");
+        // The turned frame stands a column in, the odd one left on the right.
+        let turned = document.frame_picture(2).expect("a frame");
+        let shown = document.stage(0, 2, None).expect("a stage");
+        assert_eq!(shown.pixel(5, 5), turned.pixel(4, 5));
+        assert_eq!(shown.pixel(0, 5), Some([0; 4]));
+        assert_eq!(shown.pixel(9, 5), Some([0; 4]));
+
+        // With a skin, the first frame half shows, then the turned one half, and the frame on show
+        // whole over them.
+        let skin = Skin {
+            before: 1,
+            after: 1,
+            opacity: 50,
+        };
+        let shown = document.stage(0, 1, Some(skin)).expect("a stage");
+        assert_eq!(shown.pixel(4, 4), frame.pixel(4, 2), "the frame on show covers the skins");
+        // At (6, 4) the frame on show and the first frame show nothing: the turned one does, at
+        // (5, 4) of itself, half of it.
+        let half = [INK.0[0], INK.0[1], INK.0[2], 128];
+        assert_eq!(turned.pixel(5, 4), Some(INK.0));
+        assert_eq!(shown.pixel(6, 4), Some(half));
+        // Nowhere that all of them show nothing. The colour such a pixel keeps is the last one laid
+        // over it, as with the layers of a frame.
+        assert_eq!(shown.pixel(5, 0).map(|pixel| pixel[3]), Some(0));
+        assert_eq!(shown.pixel(9, 9).map(|pixel| pixel[3]), Some(0));
+
+        // A skin that shows nothing shows nothing; one that reaches nowhere either.
+        for none in [
+            Skin {
+                opacity: 0,
+                ..skin
+            },
+            Skin {
+                before: 0,
+                after: 0,
+                ..skin
+            },
+        ] {
+            let shown = document.stage(0, 1, Some(none)).expect("a stage");
+            assert_eq!(shown.pixel(6, 4).map(|pixel| pixel[3]), Some(0));
+        }
+        // At the first moment there is nothing before to show: only the second frame after it, which
+        // the first covers wherever it shows anything.
+        assert_eq!(
+            document.stage(0, 0, Some(skin)).expect("a stage"),
+            document.stage(0, 0, None).expect("a stage")
+        );
+        // At the last there is nothing after: the second frame before it, half, where the turned one on
+        // show shows nothing, as at (3, 7); a skin reaching only forward shows nothing there.
+        let shown = document.stage(0, 2, Some(skin)).expect("a stage");
+        assert_eq!(shown.pixel(3, 7), Some(half));
+        assert_eq!(shown.pixel(5, 5), turned.pixel(4, 5), "on show, whole");
+        assert_eq!(
+            document
+                .stage(0, 2, Some(Skin {
+                    before: 0,
+                    after: 3,
+                    ..skin
+                }))
+                .expect("a stage"),
+            document.stage(0, 2, None).expect("a stage")
+        );
     }
 
     #[test]
