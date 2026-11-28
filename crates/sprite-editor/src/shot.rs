@@ -151,6 +151,13 @@ async fn frame_times(window: &WindowHandle<Editor>, seconds: f32, cx: &mut gpui:
                  canvas {} x {} device pixels",
                 report.work_mean_ms, report.work_p95_ms, report.work_max_ms, view.0, view.1
             );
+            if report.stalled > 0 {
+                println!(
+                    "perf: WARNING: {} frames took over 100 ms. Another window may have covered this one, \
+                     which the compositor sends a frame a second; keep it unobstructed and run again.",
+                    report.stalled
+                );
+            }
             return 0;
         }
         if Instant::now() >= deadline {

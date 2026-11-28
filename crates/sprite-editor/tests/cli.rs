@@ -268,3 +268,100 @@ fn what_cannot_be_cut_says_why_and_fails() {
         );
     }
 }
+
+/// The sample sheets, once `SPRITE_SHEET_FIXTURES` names the folder holding them: the first whose file name
+/// holds `part`. The samples are copyright material and stay out of the repository.
+fn fixture(part: &str) -> Option<PathBuf> {
+    let dir = std::env::var_os("SPRITE_SHEET_FIXTURES")?;
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    paths.sort();
+    paths.into_iter().find(|path| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().contains(part))
+    })
+}
+
+#[test]
+fn on_the_sample_sheets_the_command_line_writes_what_the_core_writes() {
+    let Some(brodan) = fixture("Brodan") else {
+        return;
+    };
+    let blue = fixture("Blue Mary").expect("the fixtures come together");
+    for (sheet, default) in [(brodan, 33usize), (blue, 815)] {
+        for extra in [&[][..], &["--min-area", "32"][..], &["--trim"][..]] {
+            let out = folder("frames");
+            let mut words = vec!["slice", sheet.to_str().unwrap(), "--out", out.to_str().unwrap()];
+            words.extend(extra.iter().copied());
+            let output = program(&words);
+            assert!(output.status.success(), "{}", said(&output));
+            let written = bytes(&out);
+            if extra.is_empty() {
+                assert_eq!(
+                    written.iter().filter(|(name, _)| name.ends_with(".png")).count(),
+                    default,
+                    "{}",
+                    sheet.display()
+                );
+            }
+
+            // The same cut through the core alone.
+            let image = SheetImage::load(&sheet).expect("the fixture reads");
+            let background = Background::detect(&image).expect("a background");
+            let min_area = if extra.contains(&"--min-area") { 32 } else { 64 };
+            let document = Document::sliced(
+                Arc::new(image),
+                Background {
+                    tolerance: 0,
+                    ..background
+                },
+                SliceParams {
+                    min_area,
+                    ..SliceParams::default()
+                },
+            )
+            .expect("a document");
+            let core = folder("core");
+            let options = ExportOptions {
+                size: if extra.contains(&"--trim") {
+                    FrameSize::Trim
+                } else {
+                    FrameSize::Keep
+                },
+                ..ExportOptions::default()
+            };
+            let (file, stem) = sheet_names(&sheet);
+            export::run(
+                &document,
+                &core,
+                &options,
+                export::SheetName {
+                    file: &file,
+                    stem: &stem,
+                },
+            )
+            .expect("written out");
+            assert_eq!(
+                written,
+                bytes(&core),
+                "{} {extra:?}: the same bytes",
+                sheet.display()
+            );
+            let _ = std::fs::remove_dir_all(&out);
+            let _ = std::fs::remove_dir_all(&core);
+        }
+    }
+}
+
+/// The sheet's file name, and the same without its extension.
+fn sheet_names(sheet: &Path) -> (String, String) {
+    (
+        sheet.file_name().and_then(|name| name.to_str()).unwrap_or("sheet").to_string(),
+        sheet.file_stem().and_then(|stem| stem.to_str()).unwrap_or("sheet").to_string(),
+    )
+}
+

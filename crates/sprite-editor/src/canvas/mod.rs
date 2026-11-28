@@ -127,6 +127,8 @@ pub struct PerfReport {
     pub work_mean_ms: f64,
     pub work_p95_ms: f64,
     pub work_max_ms: f64,
+    /// Frames that took a tenth of a second or more. The compositor sends a window another window covers one frame a second, so these say the window was covered, not that the canvas was slow.
+    pub stalled: usize,
     /// The canvas's size, in device pixels.
     pub view: (f32, f32),
 }
@@ -450,6 +452,11 @@ impl Canvas {
         self.press.as_ref()
     }
 
+    /// Whether the space bar is held.
+    pub fn space_held(&self) -> bool {
+        self.space
+    }
+
     pub fn viewport(&self) -> Viewport {
         self.viewport
     }
@@ -475,6 +482,14 @@ impl Canvas {
     /// Device pixels per point in the window.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    /// Whether the canvas has the keyboard.
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window)
+            || self
+                .focus
+                .contains_focused(window, cx)
     }
 
     /// Hands the keyboard to the canvas when it next renders.
@@ -660,7 +675,15 @@ impl Canvas {
         };
         let now = Instant::now();
         if let Some(last) = perf.last.replace(now) {
-            perf.gaps.push(now - last);
+            let gap = now - last;
+            // A frame that took a tenth of a second or more is worth knowing when it came.
+            if gap >= Duration::from_millis(100) {
+                log::warn!(
+                    "perf: a frame took {gap:?}, {:?} into the pan",
+                    now.duration_since(perf.start)
+                );
+            }
+            perf.gaps.push(gap);
         }
         // Up and back down every four seconds.
         let t = now.duration_since(perf.start).as_secs_f32();
@@ -1140,6 +1163,7 @@ impl PerfReport {
             (mean(spans), at(spans.len() * 95 / 100), at(spans.len().saturating_sub(1)))
         };
         let (work_mean_ms, work_p95_ms, work_max_ms) = stats(&mut work.clone());
+        let stalled = gaps.iter().filter(|gap| **gap >= Duration::from_millis(100)).count();
         Self {
             frames,
             seconds,
@@ -1149,6 +1173,7 @@ impl PerfReport {
             work_mean_ms,
             work_p95_ms,
             work_max_ms,
+            stalled,
             view,
         }
     }

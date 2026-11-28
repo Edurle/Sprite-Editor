@@ -795,7 +795,35 @@ fn exporting_writes_the_frames_and_says_so(cx: &mut TestAppContext) {
     let shown = toaster.read_with(cx, |toaster, _| toaster.shown());
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].1, Some(ely_core::primitives::Severity::Success));
+
+    // The same document written through the core alone gives the same bytes, as the command line does.
+    let core = scratch("core");
+    std::fs::create_dir_all(&core).expect("make a folder");
+    let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+    cx.cx.update(|cx| {
+        doc.update(cx, |doc, _| {
+            sprite_core::export::run(
+                doc,
+                &core,
+                &sprite_core::ExportOptions::default(),
+                sprite_core::export::SheetName {
+                    file: "exported.png",
+                    stem: "exported",
+                },
+            )
+            .expect("written out")
+        })
+    });
+    assert_eq!(files(&core), files(&dir));
+    for name in files(&dir) {
+        assert_eq!(
+            std::fs::read(dir.join(&name)).expect("bytes"),
+            std::fs::read(core.join(&name)).expect("bytes"),
+            "{name}"
+        );
+    }
     let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(core);
 }
 
 #[gpui::test]
@@ -1112,6 +1140,55 @@ fn the_keys_nudge_delete_and_step_through_the_slices(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(selection(&editor, cx).is_empty(), "Escape unselects");
+
+    // With nothing selected, Tab moves the focus on out of the canvas instead of selecting.
+    let was = slices(&editor, cx);
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert!(selection(&editor, cx).is_empty());
+    let canvas = canvas(&editor, cx);
+    let focused = cx.update(|window, cx| {
+        canvas.read_with(cx, |canvas, _| canvas.has_focus(window, cx))
+    });
+    assert!(!focused, "the keyboard is no longer the canvas's");
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), was, "and its keys do nothing");
+}
+
+#[gpui::test]
+fn the_space_bar_makes_a_left_drag_pan_even_over_a_slice(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "space.png");
+    let canvas = canvas(&editor, cx);
+    let before = view(&canvas, cx);
+    let over = over_sheet(&editor, cx, 8.5, 7.5);
+    let to = point(over.x + px(30.0), over.y + px(30.0));
+
+    let space = gpui::Keystroke::parse("space").expect("a key");
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: space.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.run_until_parked();
+    assert!(canvas.read_with(cx, |canvas, _| canvas.space_held()));
+    drag(cx, over, to);
+    assert_ne!(view(&canvas, cx), before, "the sheet moved");
+    assert_eq!(slices(&editor, cx), FRAMES, "and no slice did");
+
+    // Let go of the space bar, and the same drag takes hold of the slice.
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: space,
+    });
+    cx.run_until_parked();
+    assert!(!canvas.read_with(cx, |canvas, _| canvas.space_held()));
+    let was = view(&canvas, cx);
+    // The same slice, wherever the pan left it.
+    let over = over_sheet(&editor, cx, 8.5, 7.5);
+    let to = point(over.x + px(30.0), over.y);
+    drag(cx, over, to);
+    assert_eq!(view(&canvas, cx), was, "the sheet stays");
+    assert_ne!(slices(&editor, cx), FRAMES, "the slice moves");
 }
 
 #[gpui::test]
