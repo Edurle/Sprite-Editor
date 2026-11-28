@@ -284,6 +284,10 @@ impl Document {
         };
         let before = slice.rect;
         slice.rect = before.translated(dx, dy).moved_inside(self.source.rect());
+        // A slice moves over other pixels, and so holds other things.
+        if let Some(frame) = self.frames.borrow_mut().get_mut(index) {
+            *frame = None;
+        }
         self.dirty = before.union(slice.rect);
         self.dirty
     }
@@ -737,9 +741,10 @@ mod tests {
         let mut document = document();
         assert_eq!(document.key_box(0), Some(Rect::new(0, 0, 10, 8)));
 
-        // Moving leaves what a slice holds as it was.
+        // A slice does not take its pixels with it: moved down and right over the paper, it no
+        // longer reaches the frame's top and left edges of key colour.
         document.move_slice(0, 1, 1);
-        assert_eq!(document.key_box(0), Some(Rect::new(0, 0, 10, 8)));
+        assert_eq!(document.key_box(0), Some(Rect::new(0, 0, 9, 7)));
 
         // Cut down to its ink alone, it holds no key colour.
         document

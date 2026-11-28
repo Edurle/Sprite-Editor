@@ -1,6 +1,6 @@
 //! Nearest-neighbour tiles of a sheet: one BGRA buffer per tile.
 
-use crate::{image::SheetImage, rect::Rect};
+use crate::{background::Background, document::Document, export, image::SheetImage, rect::Rect};
 
 /// How many device pixels a tile is at most, on each side.
 pub const TILE: i32 = 256;
@@ -41,10 +41,35 @@ pub fn tile_box(src: Rect, scale: f32) -> TileBox {
     TileBox { x, y, w, h }
 }
 
+/// What a tile leaves transparent besides the space outside the sheet: the pixels export makes transparent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub background: Background,
+    /// Each slice with the box of key colour in it, counted from the slice's corner.
+    pub slices: Vec<(Rect, Option<Rect>)>,
+}
+
+impl Preview {
+    /// What `doc` holds now.
+    pub fn of(doc: &Document) -> Self {
+        Self {
+            background: doc.background,
+            slices: (0..doc.slices.len())
+                .map(|index| (doc.slices[index].rect, doc.key_box(index)))
+                .collect(),
+        }
+    }
+}
+
 /// Draws `src`, a part of `image`, at `scale`: its [`TileBox`] and its BGRA pixels.
 ///
-/// Buffer pixel (`x`, `y`) takes the sheet pixel under the centre of the tile pixel `box.x + x`, `box.y + y`, measured from the sheet's corner. Outside the sheet the pixel is transparent.
-pub fn render(image: &SheetImage, src: Rect, scale: f32) -> (TileBox, Vec<u8>) {
+/// Buffer pixel (`x`, `y`) takes the sheet pixel under the centre of the tile pixel `box.x + x`, `box.y + y`, measured from the sheet's corner. Outside the sheet the pixel is transparent, and with `preview` so is what export leaves out.
+pub fn render(
+    image: &SheetImage,
+    src: Rect,
+    scale: f32,
+    preview: Option<&Preview>,
+) -> (TileBox, Vec<u8>) {
     let b = tile_box(src, scale);
     let (w, h) = (b.w.max(0), b.h.max(0));
     let mut out = vec![0u8; (w * h * 4) as usize];
@@ -69,13 +94,61 @@ pub fn render(image: &SheetImage, src: Rect, scale: f32) -> (TileBox, Vec<u8>) {
             }
         }
     }
+    if let Some(preview) = preview {
+        hide(image, src, b, scale, &mut out, preview);
+    }
     (b, out)
+}
+
+/// Makes transparent in `out` the pixels of the slices that `preview` shows and export leaves out.
+fn hide(image: &SheetImage, src: Rect, b: TileBox, scale: f32, out: &mut [u8], preview: &Preview) {
+    let (w, h) = (b.w.max(0), b.h.max(0));
+    let mut hidden = vec![false; (w * h) as usize];
+    for (slice, key) in &preview.slices {
+        if !slice.intersects(src) {
+            continue;
+        }
+        // The box of key colour as it lies in the sheet.
+        let key = key.map(|key| key.translated(slice.x, slice.y));
+        for y in slice.y.max(src.y)..slice.bottom().min(src.bottom()) {
+            for x in slice.x.max(src.x)..slice.right().min(src.right()) {
+                let from = image.pixel(x, y).expect("the slice and the tile lie on the sheet");
+                if export::shown(&preview.background, key, x, y, from) {
+                    continue;
+                }
+                let (first_x, last_x) = span(x, scale, b.x, w);
+                let (first_y, last_y) = span(y, scale, b.y, h);
+                for row in first_y..last_y {
+                    for column in first_x..last_x {
+                        hidden[(row * w + column) as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    for (pixel, hidden) in out.chunks_exact_mut(4).zip(hidden) {
+        if hidden {
+            pixel[3] = 0;
+        }
+    }
+}
+
+/// The buffer lines, the first and the first past the last, that show the sheet line `s`: those whose centre
+/// `from` counts from lies over it.
+fn span(s: i32, scale: f32, from: i32, count: i32) -> (i32, i32) {
+    let over = |line: i32| (line as f32 * scale - 0.5).ceil() as i32 - from;
+    (over(s).max(0), over(s + 1).min(count))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TILE, render, tile_box, tile_counts, tile_rect, tile_span};
-    use crate::{SheetImage, rect::Rect};
+    use super::{Preview, TILE, render, tile_box, tile_counts, tile_rect, tile_span};
+    use crate::{
+        SheetImage,
+        background::Background,
+        rect::Rect,
+        testkit::{self, INK, KEY, PAPER},
+    };
 
     /// A `w x h` image whose pixel (x, y) is [x, y, x + y, 255].
     fn pattern(w: i32, h: i32) -> SheetImage {
@@ -95,7 +168,7 @@ mod tests {
     #[test]
     fn a_whole_number_scale_gives_every_sheet_pixel_a_solid_square() {
         let image = pattern(3, 2);
-        let (b, out) = render(&image, image.rect(), 4.0);
+        let (b, out) = render(&image, image.rect(), 4.0, None);
         assert_eq!((b.x, b.y, b.w, b.h), (0, 0, 12, 8));
         for y in 0..8 {
             for x in 0..12 {
@@ -108,7 +181,7 @@ mod tests {
     #[test]
     fn a_part_of_the_sheet_draws_in_its_own_place() {
         let image = pattern(10, 10);
-        let (b, out) = render(&image, Rect::new(4, 7, 2, 1), 2.0);
+        let (b, out) = render(&image, Rect::new(4, 7, 2, 1), 2.0, None);
         assert_eq!((b.x, b.y, b.w, b.h), (8, 14, 4, 2));
         assert_eq!(pixel(&out, 4, 0, 0), [4, 7, 11, 255]);
         assert_eq!(pixel(&out, 4, 3, 1), [5, 7, 12, 255]);
@@ -117,7 +190,7 @@ mod tests {
     #[test]
     fn outside_the_sheet_the_tile_is_transparent() {
         let image = pattern(2, 2);
-        let (b, out) = render(&image, Rect::new(-1, -1, 4, 4), 2.0);
+        let (b, out) = render(&image, Rect::new(-1, -1, 4, 4), 2.0, None);
         assert_eq!((b.x, b.y, b.w, b.h), (-2, -2, 8, 8));
         assert_eq!(pixel(&out, 8, 0, 0), [0, 0, 0, 0]);
         assert_eq!(pixel(&out, 8, 1, 1), [0, 0, 0, 0]);
@@ -131,7 +204,7 @@ mod tests {
     fn a_fractional_scale_draws_every_sheet_pixel_it_covers_and_nothing_else() {
         let image = pattern(7, 5);
         for scale in [0.25f32, 0.3, 0.5, 1.5, 2.5] {
-            let (b, out) = render(&image, image.rect(), scale);
+            let (b, out) = render(&image, image.rect(), scale, None);
             assert_eq!(out.len(), (b.w * b.h * 4) as usize, "scale {scale}");
             let mut clear = 0;
             for y in 0..b.h {
@@ -191,4 +264,59 @@ mod tests {
         assert_eq!(tile_rect(29, 58, 64, 1920, 3775), Rect::new(1856, 3712, 64, 63));
         assert_eq!(tile_rect(0, 0, 64, 1920, 3775), Rect::new(0, 0, 64, 64));
     }
+
+    #[test]
+    fn with_a_preview_the_tile_leaves_out_what_export_leaves_out() {
+        // A frame of key colour on paper with a blob of ink in it, and an effect past the frame.
+        let mut image = testkit::sheet(30, 20, PAPER);
+        let frame = Rect::new(4, 4, 12, 8);
+        testkit::fill(&mut image, frame, KEY);
+        testkit::fill(&mut image, Rect::new(7, 6, 5, 4), INK);
+        testkit::fill(&mut image, Rect::new(16, 7, 2, 1), INK);
+        let background = Background::detect(&image).expect("a background");
+        let key = crate::export::key_box(&image, &background, frame);
+
+        for scale in [1.0f32, 4.0, 0.5, 2.5] {
+            let (b, out) = render(&image, image.rect(), scale, None);
+            let (_, shown) = render(
+                &image,
+                image.rect(),
+                scale,
+                Some(&Preview {
+                    background,
+                    slices: vec![(frame, key)],
+                }),
+            );
+            assert_eq!(shown.len(), out.len(), "scale {scale}");
+            for y in 0..b.h {
+                for x in 0..b.w {
+                    let (sx, sy) = (
+                        ((b.x + x) as f32 + 0.5).floor(),
+                        ((b.y + y) as f32 + 0.5).floor(),
+                    );
+                    let (sx, sy) = ((sx / scale).floor() as i32, (sy / scale).floor() as i32);
+                    let at = ((y * b.w + x) * 4) as usize;
+                    let in_slice = frame.contains(sx, sy);
+                    if !in_slice {
+                        assert_eq!(shown[at + 3], out[at + 3], "scale {scale}, ({x}, {y}) is outside the slice");
+                        continue;
+                    }
+                    let from = image.pixel(sx, sy).expect("on the sheet");
+                    let written = crate::export::shown(&background, key.map(|k| k.translated(frame.x, frame.y)), sx, sy, from);
+                    // A sheet pixel too small for the tile to show any of it at this scale has no say.
+                    if shown[at + 3] == 0 || written || out[at + 3] == 0 {
+                        assert_eq!(shown[at + 3], if written { out[at + 3] } else { 0 }, "scale {scale}, ({x}, {y})");
+                    }
+                }
+            }
+            // The paper stays where it is in the frame, the key colour goes and the ink stays.
+            let colour = |x: f32, y: f32| {
+                let (x, y) = ((x * scale).floor() as i32, (y * scale).floor() as i32);
+                shown[((y * b.w + x) * 4 + 3) as usize]
+            };
+            assert_eq!(colour(5.0, 5.0), 0, "scale {scale}: key colour goes");
+            assert_eq!(colour(8.0, 7.0), 255, "scale {scale}: ink stays");
+        }
+    }
 }
+

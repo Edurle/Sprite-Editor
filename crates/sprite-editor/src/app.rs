@@ -27,7 +27,7 @@ use sprite_core::{
 
 use crate::{
     args::Args,
-    canvas::{Canvas, Cursor, PerfReport, Start, Verify},
+    canvas::{Canvas, Cursor, Options, PerfReport, Start, Tool, Verify},
     i18n,
     keys::{Export, Open},
     panels::{
@@ -104,6 +104,14 @@ pub struct Editor {
     right_width: Pixels,
     /// A press on a column's handle, until the drag it starts is over.
     column_press: Option<ColumnPress>,
+    /// Whether the canvas is drawn bare, without its slices: for the screenshot check, which reads the sheet's pixels.
+    bare: bool,
+    /// Whether the canvas shows the frames as export writes them, transparent.
+    preview: bool,
+    /// Whether the canvas marks the regions the slicer left out.
+    show_ignored: bool,
+    /// What the pointer does on the canvas.
+    tool: Tool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -133,9 +141,9 @@ impl Editor {
     ) -> Self {
         let root = cx.focus_handle();
         window.focus(&root, cx);
-        let canvas = cx.new(Canvas::new);
-        let toaster = cx.new(|_| Toaster::default());
         let doc = cx.new(|_| Document::empty());
+        let canvas = cx.new(|cx| Canvas::new(doc.clone(), cx));
+        let toaster = cx.new(|_| Toaster::default());
         let path_input = cx.new(|cx| {
             TextInput::new(window, cx).placeholder_key("welcome.path_placeholder")
         });
@@ -186,6 +194,10 @@ impl Editor {
             right_open: true,
             right_width: px(COLUMN),
             column_press: None,
+            bare: start.verify,
+            preview: false,
+            show_ignored: false,
+            tool: Tool::Select,
             _subscriptions: subscriptions,
         };
         if let Some(path) = &start.path {
@@ -358,6 +370,24 @@ impl Editor {
             *current = width;
             cx.notify();
         }
+    }
+
+    /// Shows the frames the way export writes them, transparent where they are key colour, or stops.
+    pub fn set_preview(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.preview = on;
+        cx.notify();
+    }
+
+    /// Marks the regions the slicer left out as too small, or stops.
+    pub fn set_show_ignored(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.show_ignored = on;
+        cx.notify();
+    }
+
+    /// Makes `tool` the one the pointer uses on the canvas.
+    pub fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        self.tool = tool;
+        cx.notify();
     }
 
     /// Takes back the last step.
@@ -662,8 +692,24 @@ impl Editor {
         });
     }
 
+    /// Tells the canvas how the editor wants the sheet shown.
+    fn show_canvas_as_asked(&self, cx: &mut Context<Self>) {
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.set_options(
+                Options {
+                    tool: self.tool,
+                    preview: self.preview,
+                    show_ignored: self.show_ignored,
+                    overlay: !self.bare,
+                },
+                cx,
+            )
+        });
+    }
+
     /// The columns between the toolbar and the status bar.
-    fn body(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.show_canvas_as_asked(cx);
         let mut body = div().flex().h_full().min_w_0();
         if self.left_open {
             body = body.child(column(Side::Left, self.left_width, cx).child(panels::sides::left(cx)));

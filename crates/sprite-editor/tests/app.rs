@@ -795,3 +795,29 @@ fn undo_and_redo_take_the_slices_back_and_forth(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(slices(&editor, cx)[0], FRAMES[0].translated(4, 0), "brought back");
 }
+
+#[gpui::test]
+fn the_canvas_shows_the_frames_as_export_writes_them_when_asked(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "preview.png");
+    let options = |cx: &mut VisualTestContext| canvas(&editor, cx).read_with(cx, |canvas, _| canvas.options());
+    assert_eq!(options(cx).preview, false, "the sheet is shown as it is to begin with");
+    assert!(options(cx).overlay, "the slices are drawn over it");
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_preview(true, cx)));
+    draw(cx);
+    assert!(options(cx).preview);
+
+    // A slice moves under the preview: the tiles it left and came to are cut again.
+    let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+    cx.cx.update(|cx| doc.update(cx, |doc, cx| {
+        doc.select([1]);
+        doc.move_selection(3, 0);
+        cx.notify();
+    }));
+    draw(cx);
+    assert_eq!(slices(&editor, cx)[1], FRAMES[1].translated(3, 0));
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_preview(false, cx)));
+    draw(cx);
+    assert!(!options(cx).preview);
+}

@@ -120,6 +120,13 @@ pub fn key_box(image: &SheetImage, background: &Background, rect: Rect) -> Optio
     found.map(|found| found.translated(-rect.x, -rect.y))
 }
 
+/// Whether the pixel `from`, at (`x`, `y`) of the sheet inside a slice, is written out: it is not key colour, and
+/// it lies in the slice's box of key colour or is not paper. `key` is that box where it lies in the sheet.
+pub fn shown(background: &Background, key: Option<Rect>, x: i32, y: i32, from: [u8; 4]) -> bool {
+    let in_frame = key.is_some_and(|key| key.contains(x, y));
+    !background.is_key(from) && (in_frame || !background.is_paper(from)) && from[3] != 0
+}
+
 /// The picture of the slice `rect` of `image`. `key` is the box of key colour in it, as [`key_box`] counts it.
 ///
 /// A pixel is shown when it is not key colour, and either lies in the box of key colour or is not paper. So the
@@ -128,17 +135,13 @@ pub fn frame(image: &SheetImage, background: &Background, rect: Rect, key: Optio
     let rect = rect.clip_to(image.rect());
     let (w, h) = (rect.w.max(0), rect.h.max(0));
     let mut bgra = vec![0u8; (w * h * 4) as usize];
-    let paper = Matcher::new(background.sheet, background.tolerance);
-    let key_colour = background
-        .key
-        .map(|key| Matcher::new(key, background.tolerance));
+    // The box of key colour as it lies in the sheet.
+    let key = key.map(|key| key.translated(rect.x, rect.y));
     let mut content: Option<Rect> = None;
     for y in 0..h {
         for x in 0..w {
             let from = pixel(image, rect.x + x, rect.y + y);
-            let is_key = key_colour.is_some_and(|key| key.matches(from));
-            let in_frame = key.is_some_and(|key| key.contains(x, y));
-            let shown = !is_key && (in_frame || !paper.matches(from)) && from[3] != 0;
+            let shown = shown(background, key, rect.x + x, rect.y + y, from);
             let to = ((y * w + x) * 4) as usize;
             bgra[to..to + 3].copy_from_slice(&from[..3]);
             bgra[to + 3] = if shown { from[3] } else { 0 };

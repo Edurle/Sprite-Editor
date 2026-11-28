@@ -1,9 +1,12 @@
-//! The canvas: the sheet drawn as tiles, with zoom, pan and a readout of the pixel under the cursor.
+//! The canvas: the sheet drawn as tiles with the slices drawn over them, with zoom, pan, tools, and a readout of
+//! the pixel under the cursor.
 
 mod cache;
 mod check;
+mod overlay;
 
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -12,11 +15,11 @@ use ely_core::theme::ActiveTheme;
 use gpui::{
     prelude::*,
     App, Bounds, Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Entity, EntityId,
-    EventEmitter, FocusHandle, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Window,
-    canvas, div, point, px, size,
+    EventEmitter, FocusHandle, Font, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollEvent, ShapedLine, Window, black, canvas, div, font, point, px, size, white,
 };
-use sprite_core::{SheetImage, Viewport, viewport};
+use sprite_core::{Document, Rect, SheetImage, Viewport, tiles, viewport};
 
 pub use check::Verify;
 
@@ -50,6 +53,41 @@ pub enum Start {
     Fit,
     /// Show it at this scale, device pixels per sheet pixel, centred.
     Scale(f32),
+}
+
+/// What the pointer does on the canvas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tool {
+    /// Selects slices and moves them; on the paper it pans the sheet.
+    #[default]
+    Select,
+    /// Draws a new slice.
+    New,
+    /// Reads the colour of the pixel under the pointer.
+    Eyedropper,
+}
+
+/// How the editor wants the canvas to look and act.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub tool: Tool,
+    /// Show the key colour and the paper inside the frames the way export writes them: transparent.
+    pub preview: bool,
+    /// Mark the regions the slicer left out as too small to be a frame.
+    pub show_ignored: bool,
+    /// Draw the slices over the sheet. Off for the screenshot check, which reads the sheet's own pixels.
+    pub overlay: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            tool: Tool::Select,
+            preview: false,
+            show_ignored: false,
+            overlay: true,
+        }
+    }
 }
 
 /// The frame times of an automatic pan.
@@ -102,6 +140,29 @@ struct Painted {
     bounds: Bounds<Pixels>,
 }
 
+/// The slices as the overlay draws them, read once while a frame is laid out.
+struct Drawn {
+    slices: Vec<Rect>,
+    selection: Vec<usize>,
+    /// The regions too small to be frames, when they are to be marked.
+    ignored: Vec<Rect>,
+    /// The slice under the pointer, if any.
+    hovered: Option<usize>,
+    /// The slice being drawn with the new-slice tool.
+    live: Option<Rect>,
+    /// The part of the sheet the canvas shows.
+    seen: Rect,
+}
+
+/// What one frame paints, and where: its tiles, the slices over them, and how the sheet stood.
+struct Frame {
+    tiles: Vec<Painted>,
+    /// `None` when the sheet is drawn bare, for the screenshot check.
+    drawn: Option<Drawn>,
+    viewport: Viewport,
+    scale_factor: f32,
+}
+
 /// The sheet on screen.
 pub struct Canvas {
     focus: FocusHandle,
@@ -133,12 +194,28 @@ pub struct Canvas {
     arrived: Option<Instant>,
     /// Take the keyboard at the next render.
     wants_focus: bool,
+    /// The open sheet's slices.
+    doc: Entity<Document>,
+    /// What the editor asked of the canvas.
+    options: Options,
+    /// The part of the sheet whose slices changed since its tiles were cut.
+    stale: Rect,
+    /// How export makes the slices transparent, worked out again whenever they change.
+    transparency: Option<Arc<tiles::Preview>>,
+    /// The slice under the pointer, if any.
+    hover_slice: Option<usize>,
+    /// The slice being drawn with the new-slice tool, as it stands so far.
+    live: Option<Rect>,
+    /// The slices' numbers, shaped once each and kept until the slices change.
+    labels: HashMap<usize, ShapedLine>,
 }
 
 impl EventEmitter<CanvasEvent> for Canvas {}
 
 impl Canvas {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    /// A canvas showing the slices of `doc`.
+    pub fn new(doc: Entity<Document>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&doc, |this, _, cx| this.slices_changed(cx)).detach();
         Self {
             focus: cx.focus_handle(),
             image: None,
@@ -158,6 +235,13 @@ impl Canvas {
             settled: false,
             arrived: None,
             wants_focus: false,
+            doc,
+            options: Options::default(),
+            stale: Rect::default(),
+            transparency: None,
+            hover_slice: None,
+            live: None,
+            labels: HashMap::new(),
         }
     }
 
@@ -166,10 +250,77 @@ impl Canvas {
         self.fitting = start == Start::Fit;
         self.place = Some(start);
         self.hover = None;
+        self.hover_slice = None;
+        self.live = None;
         self.settled = false;
         self.arrived = Some(Instant::now());
         self.image = Some(image);
+        self.labels.clear();
+        self.transparency = None;
+        self.stale = Rect::default();
         cx.notify();
+    }
+
+    /// What the editor asked of the canvas.
+    pub fn options(&self) -> Options {
+        self.options
+    }
+
+    /// Takes what the editor asks of the canvas. Turning the preview on or off cuts every tile again.
+    pub fn set_options(&mut self, options: Options, cx: &mut Context<Self>) {
+        if self.options != options {
+            self.options = options;
+            cx.notify();
+        }
+    }
+
+    /// The slice under the pointer, if any.
+    pub fn hover_slice(&self) -> Option<usize> {
+        self.hover_slice
+    }
+
+    /// The slices changed: what they show may have, and their numbers may be other ones.
+    fn slices_changed(&mut self, cx: &mut Context<Self>) {
+        self.stale = self.stale.union(self.doc.read(cx).dirty);
+        self.transparency = None;
+        self.labels.clear();
+        cx.notify();
+    }
+
+    /// How export makes the slices transparent, worked out again when they changed.
+    fn transparency(&mut self, cx: &mut Context<Self>) -> Arc<tiles::Preview> {
+        if self.transparency.is_none() {
+            let transparency = tiles::Preview::of(self.doc.read(cx));
+            self.transparency = Some(Arc::new(transparency));
+        }
+        self.transparency.clone().expect("set just above")
+    }
+
+    /// The numbers of the slices at `indices`, shaping those not shaped yet.
+    fn labels(
+        &mut self,
+        indices: &[usize],
+        window: &mut Window,
+        font: &Font,
+        colour: Hsla,
+    ) -> HashMap<usize, ShapedLine> {
+        for &index in indices {
+            self.labels.entry(index).or_insert_with_key(|index| {
+                let text = format!("{:04}", index + 1);
+                let run = gpui::TextRun {
+                    len: text.len(),
+                    font: font.clone(),
+                    color: colour,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                window
+                    .text_system()
+                    .shape_line(text.into(), overlay::NUMBER_SIZE, &[run], None)
+            });
+        }
+        self.labels.clone()
     }
 
     /// Takes the sheet away, leaving an empty canvas.
@@ -587,28 +738,84 @@ impl Render for Canvas {
         // its button. So the canvas takes every mouse up in the window.
         let released = cx.listener(Self::released);
 
+        // What the overlay draws in: lines that read on a sheet of any colour, and the theme's
+        // accent for what is selected.
+        let ink = overlay::Ink {
+            line: white().opacity(0.8),
+            shade: black().opacity(0.6),
+            hovered: white(),
+            selected: theme.colors.accent,
+            handle: white(),
+            ignored: theme.colors.danger,
+            number: white(),
+            ground: black().opacity(0.65),
+            grid_dark: black().opacity(0.25),
+            grid_light: white().opacity(0.25),
+        };
+        let font = Font {
+            weight: FontWeight::SEMIBOLD,
+            ..font(theme.font_family.clone())
+        };
+
         let painted = this.clone();
-        let prepaint = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| -> (Vec<Painted>, Instant) {
+        let prepaint = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| -> (Frame, Instant) {
             let begun = Instant::now();
             let scale_factor = window.scale_factor();
             let device = bounds.to_device_pixels(scale_factor);
             let view = (device.size.width.0 as f32, device.size.height.0 as f32);
             let origin = (device.origin.x.0 as f32, device.origin.y.0 as f32);
-            this.update(cx, |canvas, cx| {
+            let (stale, hidden, options) = this.update(cx, |canvas, cx| {
                 canvas.origin = origin;
                 canvas.view_resized(view, scale_factor, cx);
                 canvas.tick(cx);
+                let stale = std::mem::take(&mut canvas.stale);
+                let hidden = canvas.options.preview.then_some(());
+                (stale, hidden, canvas.options)
             });
             let (image, viewport) = {
                 let canvas = this.read(cx);
                 let Some(image) = canvas.image.clone() else {
-                    return (Vec::new(), begun);
+                    return (
+                        Frame {
+                            tiles: Vec::new(),
+                            drawn: None,
+                            viewport: canvas.viewport,
+                            scale_factor,
+                        },
+                        begun,
+                    );
                 };
                 (image, canvas.viewport)
             };
-            let tiles = store.update(cx, |store, _| store.tiles(&image, viewport, view, window));
+            // The tiles over the part of the sheet whose slices changed are cut again; so is the
+            // sheet's transparency when the preview is on.
+            let hidden = hidden.map(|_| {
+                this.update(cx, |canvas, cx| canvas.transparency(cx))
+            });
+            if !stale.is_empty() {
+                store.update(cx, |store, _| store.invalidate(stale, window));
+            }
+            let tiles = store.update(cx, |store, _| {
+                store.tiles(&image, viewport, view, hidden.as_deref(), window)
+            });
+            let drawn = options.overlay.then(|| {
+                let canvas = this.read(cx);
+                let doc = canvas.doc.read(cx);
+                Drawn {
+                    slices: doc.slices.iter().map(|slice| slice.rect).collect(),
+                    selection: doc.selection.clone(),
+                    ignored: if options.show_ignored {
+                        doc.ignored.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    hovered: canvas.hover_slice,
+                    live: canvas.live,
+                    seen: overlay::seen(viewport, view),
+                }
+            });
             let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
-            let painted = tiles
+            let tiles = tiles
                 .into_iter()
                 .map(|tile| {
                     let at = point(
@@ -625,16 +832,24 @@ impl Render for Canvas {
                     }
                 })
                 .collect();
-            (painted, begun)
+            (
+                Frame {
+                    tiles,
+                    drawn,
+                    viewport,
+                    scale_factor,
+                },
+                begun,
+            )
         };
 
-        let paint = move |bounds: Bounds<Pixels>, (tiles, begun): (Vec<Painted>, Instant), window: &mut Window, cx: &mut App| {
+        let paint = move |bounds: Bounds<Pixels>, (frame, begun): (Frame, Instant), window: &mut Window, cx: &mut App| {
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
                     released(event, window, cx);
                 }
             });
-            for tile in &tiles {
+            for tile in &frame.tiles {
                 let visible = tile.bounds.intersect(&bounds);
                 if visible.size.width > px(0.0) && visible.size.height > px(0.0) {
                     if let Err(error) = window.paint_image(
@@ -648,6 +863,21 @@ impl Render for Canvas {
                         log::error!("canvas: a tile did not paint: {error}");
                     }
                 }
+            }
+            if let Some(drawn) = &frame.drawn {
+                // The slices large enough to hold a number get one.
+                let least = f32::from(overlay::NUMBER_SIZE) * 1.3 * frame.scale_factor;
+                let numbered: Vec<usize> = drawn
+                    .slices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rect)| {
+                        rect.intersects(drawn.seen) && rect.h as f32 * frame.viewport.scale >= least
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                let labels = painted.update(cx, |canvas, _| canvas.labels(&numbered, window, &font, ink.number));
+                overlay::paint(window, cx, drawn, bounds, frame.viewport, frame.scale_factor, &ink, &labels);
             }
             painted.update(cx, |canvas, cx| {
                 canvas.worked(begun.elapsed());

@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use gpui::{RenderImage, Window};
 use image::ImageBuffer;
-use sprite_core::{SheetImage, Viewport, tiles};
+use sprite_core::{Rect, SheetImage, Viewport, tiles};
 
 /// Tiles generated in one frame at most; the rest wait for the next frame.
 const PER_FRAME: usize = 12;
@@ -29,12 +29,16 @@ struct Kept {
     used: u64,
 }
 
-/// The tiles of one sheet at one scale.
+/// The tiles of one sheet at one scale, cut one way.
 #[derive(Default)]
 pub struct TileStore {
     /// The sheet the tiles show, by address.
     sheet: Option<usize>,
+    /// The sheet's size, to tell which tiles show a given part of it.
+    size: (i32, i32),
     scale: f32,
+    /// Whether the tiles show the sheet as export writes it, its frames transparent.
+    preview: bool,
     tiles: HashMap<(i32, i32), Kept>,
     frames: u64,
     /// Tiles the view needs that are not drawn yet.
@@ -45,18 +49,26 @@ impl TileStore {
     /// Every tile of `viewport` that meets a `view_w x view_h` canvas, in reading order.
     ///
     /// A missing tile is generated from `image` until the frame's budget runs out; the rest are counted in [`Self::pending`].
+    /// With `hidden`, each tile leaves transparent what export leaves out of the slices it shows.
     pub fn tiles(
         &mut self,
         image: &Arc<SheetImage>,
         viewport: Viewport,
         view: (f32, f32),
+        hidden: Option<&tiles::Preview>,
         window: &mut Window,
     ) -> Vec<Tile> {
         let sheet = Arc::as_ptr(image) as usize;
-        if self.sheet != Some(sheet) || self.scale != viewport.scale {
+        let preview = hidden.is_some();
+        if self.sheet != Some(sheet)
+            || self.scale != viewport.scale
+            || self.preview != preview
+        {
             self.forget(window);
             self.sheet = Some(sheet);
+            self.size = (image.w, image.h);
             self.scale = viewport.scale;
+            self.preview = preview;
         }
         self.frames += 1;
         self.pending = 0;
@@ -82,7 +94,7 @@ impl TileStore {
                 }
                 budget -= 1;
                 let src = tiles::tile_rect(col, row, span, rect.w, rect.h);
-                let (place, pixels) = tiles::render(image, src, viewport.scale);
+                let (place, pixels) = tiles::render(image, src, viewport.scale, hidden);
                 let buffer = ImageBuffer::from_raw(place.w.max(0) as u32, place.h.max(0) as u32, pixels)
                     .expect("the buffer holds the tile");
                 let frame = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
@@ -105,6 +117,27 @@ impl TileStore {
     pub fn clear(&mut self, window: &mut Window) {
         self.forget(window);
         self.sheet = None;
+    }
+
+    /// How many tiles are kept.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// Lets go of the tiles that show any part of `dirty`, a rectangle of the sheet, so that they are cut again.
+    pub fn invalidate(&mut self, dirty: Rect, window: &mut Window) {
+        if dirty.is_empty() || self.sheet.is_none() {
+            return;
+        }
+        let span = tiles::tile_span(self.scale);
+        self.tiles.retain(|&(col, row), kept| {
+            let shows = tiles::tile_rect(col, row, span, self.size.0, self.size.1).intersects(dirty);
+            if shows {
+                release(kept.image.clone(), window);
+            }
+            !shows
+        });
     }
 
     /// Lets the tiles nobody looked at for the longest go, until at most [`KEPT`] remain.
@@ -184,3 +217,41 @@ fn visible(
     let (first_row, last_row) = range(viewport.y, vh, rows);
     Some((first_col, last_col, first_row, last_row))
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui::{EmptyView, TestAppContext};
+    use sprite_core::{Rect, SheetImage, Viewport};
+
+    use super::TileStore;
+
+    #[gpui::test]
+    fn invalidating_a_part_lets_go_of_only_the_tiles_that_show_it(cx: &mut TestAppContext) {
+        let (_view, cx) = cx.add_window_view(|_, _| EmptyView);
+        cx.update(|window, _| {
+            let image = Arc::new(SheetImage::new(600, 600));
+            let viewport = Viewport::new(0.0, 0.0, 1.0);
+            let mut store = TileStore::default();
+            assert_eq!(store.tiles(&image, viewport, (600.0, 600.0), None, window).len(), 9);
+            assert_eq!(store.len(), 9);
+
+            // Inside the top tile of the middle column, and nowhere else.
+            store.invalidate(Rect::new(300, 10, 5, 5), window);
+            assert_eq!(store.len(), 8);
+
+            // Across a corner where four tiles meet, one of them gone already.
+            store.invalidate(Rect::new(250, 250, 20, 20), window);
+            assert_eq!(store.len(), 5);
+
+            store.invalidate(Rect::default(), window);
+            assert_eq!(store.len(), 5, "an empty rectangle shows in no tile");
+
+            // Asked for again, the tiles are cut again.
+            assert_eq!(store.tiles(&image, viewport, (600.0, 600.0), None, window).len(), 9);
+            assert_eq!(store.len(), 9);
+        });
+    }
+
+    use std::sync::Arc;
+}
+
