@@ -3,6 +3,7 @@
 /// The messages, by key.
 pub const TABLE: &[(&str, &str)] = &[
     ("app.title", "Sprite Editor"),
+    ("app.title_file", "{file} — Sprite Editor"),
     ("toolbar.open", "Open…"),
     ("toolbar.zoom_in", "Zoom in"),
     ("toolbar.zoom_out", "Zoom out"),

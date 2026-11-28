@@ -15,8 +15,7 @@ use std::{
 use ely_core::{primitives::Severity, theme::ActiveTheme};
 use gpui::{
     Context, point, px, CursorStyle, Decorations, Entity, ExternalPaths, FileDropEvent, Modifiers,
-    MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, Tiling,
-    VisualTestContext,
+    MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, Tiling, VisualTestContext, size,
 };
 use sprite_core::{
     Colour, ExportOptions, FrameSize, Rect, SheetImage, Skin, Viewport, animation::Animation, export, pack,
@@ -28,6 +27,7 @@ use sprite_editor::{
     canvas::{Canvas, Tool},
     i18n,
     panels::{columns::Side, thumbs::Thumbs},
+    settings::{Column, Settings},
 };
 use sprite_core::{palette::Source, reel};
 
@@ -4104,3 +4104,140 @@ fn the_close_button_of_a_title_bar_the_app_draws_asks_as_the_system_s_close_does
     cx.run_until_parked();
     assert!(cx.windows().is_empty(), "closed once answered");
 }
+
+#[gpui::test]
+fn the_title_of_the_window_names_the_file_and_marks_what_is_not_saved(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "titled.png");
+    let keep = scratch("titled.sprite");
+    let kept: String = keep.file_name().expect("a name").to_string_lossy().into_owned();
+    let title = |cx: &mut VisualTestContext| {
+        draw(cx);
+        cx.window_title().expect("the window has a title")
+    };
+    assert_eq!(title(cx), "titled.png — Sprite Editor");
+    // Changed, and not saved: marked.
+    change_a_slice(&editor, cx);
+    assert_eq!(title(cx), "titled.png* — Sprite Editor");
+    // Kept as a project: named by the project, and nothing is marked.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_to(keep.clone(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(title(cx), format!("{kept} — Sprite Editor"));
+    change_a_slice(&editor, cx);
+    assert_eq!(title(cx), format!("{kept}* — Sprite Editor"));
+    // Taken back to where it was kept, a step at a time: the mark goes.
+    while standing(&editor, cx).2 {
+        tell(&editor, cx, |editor, cx| editor.undo(cx));
+    }
+    assert_eq!(title(cx), format!("{kept} — Sprite Editor"));
+    // The other language, and the title is in it too.
+    cx.update(|window, cx| editor.update(cx, |editor, cx| editor.toggle_language(window, cx)));
+    cx.run_until_parked();
+    assert_eq!(title(cx), format!("{kept} — 精灵图编辑器"));
+
+    // A desktop that leaves the window to the app: its own title bar says the same.
+    bare_window(true, cx);
+    let said = cx.debug_bounds("titlebar-title").expect("the drawn title bar has a title");
+    assert!(said.size.width > px(0.0), "{said:?}");
+
+    // With nothing open, the app's name alone.
+    let (_bare, cx) = crate::editor(cx, Args::default());
+    assert_eq!(title(cx), "Sprite Editor");
+    let _ = std::fs::remove_file(keep);
+}
+
+/// An editor that keeps its settings in `file`, with nothing open.
+fn keeping<'a>(cx: &'a mut TestAppContext, start: Args, settings: Settings, file: &Path) -> (Entity<Editor>, &'a mut VisualTestContext) {
+    cx.update(|cx| {
+        ely_core::init_for_tests(cx);
+        i18n::install(cx, Some(i18n::EN_US));
+        sprite_editor::keys::bind(cx);
+    });
+    let (editor, cx) = cx.add_window_view(|window, cx| Editor::new(start, settings, file.to_path_buf(), window, cx));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    (editor, cx)
+}
+
+#[gpui::test]
+fn the_columns_and_the_window_open_as_they_were_left(cx: &mut TestAppContext) {
+    let path = sheet("kept-layout.png", 40, 20);
+    let file = scratch("layout.json");
+    let (editor, cx) = keeping(cx, args(&path, None), Settings::default(), &file);
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(Settings::load_from(&file).left, Column::default(), "nothing kept of the columns yet");
+
+    // The window resized, the left column folded and the right dragged wider: in the file once they stop
+    // changing.
+    cx.simulate_resize(size(px(1100.0), px(700.0)));
+    cx.run_until_parked();
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.toggle_column(Side::Left, cx)));
+    draw(cx);
+    let before = cx.debug_bounds("right-column").expect("the right column").left();
+    // As any drag: the move that starts it reaches nothing, the next one is the first the column follows.
+    // Eighty points from where it was pressed, two in from the column's edge: the column gains eighty.
+    press(cx, MouseButton::Left, point(before + px(2.0), px(400.0)));
+    move_along(
+        cx,
+        &[point(before - px(58.0), px(400.0)), point(before - px(78.0), px(400.0))],
+        Some(MouseButton::Left),
+    );
+    release(cx, MouseButton::Left, point(before - px(78.0), px(400.0)));
+    draw(cx);
+    assert_eq!(
+        cx.debug_bounds("right-column").expect("right-column").size.width,
+        px(360.0),
+        "dragged wider"
+    );
+    // The file waits for them to stop changing: not yet, and then once the half second has gone.
+    assert_eq!(Settings::load_from(&file).left, Column::default(), "not written while they change");
+    pass(cx, 600);
+    cx.run_until_parked();
+    let kept = Settings::load_from(&file);
+    assert_eq!(kept.window, Some((1100.0, 700.0)));
+    assert_eq!(kept.left, Column { open: false, width: 280.0 });
+    assert_eq!(kept.right, Column { open: true, width: 360.0 });
+
+    // A window opened on these settings: the column folded, the other as wide, without anything done.
+    let (again, cx) = keeping(cx, args(&path, None), kept, &file);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("left-column").is_none(), "the tools stay folded");
+    assert_eq!(
+        cx.debug_bounds("right-column").expect("the right column").size.width,
+        px(360.0)
+    );
+    assert_eq!(canvas(&again, cx).read_with(cx, |canvas, _| canvas.origin_points().x), px(0.0));
+
+    // Widths past what a column can be dragged to are read at the limit.
+    let (_clamped, cx) = keeping(
+        cx,
+        args(&path, None),
+        Settings {
+            left: Column {
+                open: true,
+                width: 40.0,
+            },
+            right: Column {
+                open: true,
+                width: 9000.0,
+            },
+            ..Settings::default()
+        },
+        &scratch("clamped.json"),
+    );
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        cx.debug_bounds("left-column").expect("the left column").size.width,
+        px(200.0)
+    );
+    assert_eq!(
+        cx.debug_bounds("right-column").expect("the right column").size.width,
+        px(520.0)
+    );
+    let _ = std::fs::remove_file(file);
+    let _ = std::fs::remove_file(path);
+}
+

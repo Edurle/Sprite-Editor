@@ -10,6 +10,27 @@ use crate::i18n;
 /// How many files are remembered as recently open.
 pub const RECENT: usize = 10;
 
+/// How wide a column beside the canvas is until the user drags it.
+pub const COLUMN: f32 = 280.0;
+
+/// A column beside the canvas: whether it is open, and how wide it is in points.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Column {
+    pub open: bool,
+    pub width: f32,
+}
+
+impl Default for Column {
+    /// Open, and as wide as a column is until the user drags it.
+    fn default() -> Self {
+        Self {
+            open: true,
+            width: COLUMN,
+        }
+    }
+}
+
 /// The settings file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,10 +39,14 @@ pub struct Settings {
     pub locale: Option<String>,
     /// The folder the last sheet came from.
     pub last_dir: Option<PathBuf>,
-    /// The last window size, width and height in points.
+    /// The last size of the window, width and height in points, while it was an ordinary window and not
+    /// maximized or full screen.
     pub window: Option<(f32, f32)>,
     /// The files opened last, sheets and projects alike, the most recent first; [`RECENT`] at most.
     pub recent: Vec<PathBuf>,
+    /// The column of tools left of the canvas, and the column of slices right of it.
+    pub left: Column,
+    pub right: Column,
 }
 
 impl Settings {
@@ -95,7 +120,7 @@ mod tests {
         sync::atomic::{AtomicU32, Ordering},
     };
 
-    use super::{RECENT, Settings};
+    use super::{COLUMN, RECENT, Column, Settings};
 
     /// A path for a scratch file; each call gives a new name.
     fn scratch() -> PathBuf {
@@ -112,6 +137,14 @@ mod tests {
             last_dir: Some(PathBuf::from("/tmp/sheets")),
             window: Some((1280.0, 800.0)),
             recent: vec![PathBuf::from("/tmp/sheets/one.sprite"), PathBuf::from("/tmp/a.png")],
+            left: Column {
+                open: false,
+                width: 280.0,
+            },
+            right: Column {
+                open: true,
+                width: 360.0,
+            },
         };
         settings.save_to(&path).expect("save");
         assert_eq!(Settings::load_from(&path), settings);
@@ -156,6 +189,20 @@ mod tests {
         let path = scratch();
         std::fs::write(&path, "{}").expect("write");
         assert_eq!(Settings::load_from(&path), Settings::default());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_file_from_before_the_columns_were_kept_reads_with_them_as_they_open() {
+        let path = scratch();
+        std::fs::write(&path, r#"{"locale": "en-US", "window": [1100.0, 700.0]}"#).expect("write");
+        let read = Settings::load_from(&path);
+        assert_eq!(read.window, Some((1100.0, 700.0)));
+        assert_eq!((read.left, read.right), (Column::default(), Column::default()));
+        // A column half said: the half that is not said is as it opens.
+        std::fs::write(&path, r#"{"right": {"open": false}}"#).expect("write");
+        let read = Settings::load_from(&path);
+        assert_eq!(read.right, Column { open: false, width: COLUMN });
         let _ = std::fs::remove_file(path);
     }
 }

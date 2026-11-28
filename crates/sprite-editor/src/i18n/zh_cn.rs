@@ -3,6 +3,7 @@
 /// 按键查的文案。
 pub const TABLE: &[(&str, &str)] = &[
     ("app.title", "精灵图编辑器"),
+    ("app.title_file", "{file} — 精灵图编辑器"),
     ("toolbar.open", "打开…"),
     ("toolbar.zoom_in", "放大"),
     ("toolbar.zoom_out", "缩小"),

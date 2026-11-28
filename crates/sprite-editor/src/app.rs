@@ -55,20 +55,23 @@ use crate::{
         timeline::Timeline,
         toolbar::Bar,
     },
-    settings::Settings,
+    settings::{Column, Settings},
     slice::sheet_names,
 };
-
-/// How wide a column beside the canvas is when the window opens, and how narrow and how wide it may be dragged.
-const COLUMN: f32 = 280.0;
 
 /// How many moments before and after the one on show the onion skin can reach.
 const SKIN_MOST: u8 = 5;
 
 /// How many slices the checks' animation is made of.
 const ANIMATED: usize = 13;
+
+/// How narrow and how wide a column beside the canvas may be dragged.
 const COLUMN_LEAST: f32 = 200.0;
 const COLUMN_MOST: f32 = 520.0;
+
+/// How long the settings wait to be written after their last change, while a column is dragged or the window
+/// resized: changed again before that, the writing waits again.
+const SETTLE: Duration = Duration::from_millis(500);
 
 /// Which list the column right of the canvas shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +157,28 @@ pub(crate) enum Loaded {
 pub enum Going {
     Close,
     Open(PathBuf),
+}
+
+/// How wide a column is, as its settings hold it: within the limits a column can be dragged to, and as wide as
+/// a column opens when the settings say nothing sensible.
+fn column_width(width: f32) -> Pixels {
+    let width = width.is_finite().then_some(width).unwrap_or(crate::settings::COLUMN);
+    px(width.clamp(COLUMN_LEAST, COLUMN_MOST))
+}
+
+/// How wide a column is, as its settings keep it.
+fn column_kept(width: Pixels) -> f32 {
+    f32::from(width).clamp(COLUMN_LEAST, COLUMN_MOST)
+}
+
+/// The size to keep of a window whose bounds are `bounds`, when it kept `kept` until now: a window that is not
+/// an ordinary one, maximized or full screen, keeps what it kept; an ordinary one keeps how large it is now.
+fn kept_size(bounds: gpui::WindowBounds, kept: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    let gpui::WindowBounds::Windowed(bounds) = bounds else {
+        return kept;
+    };
+    let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    (size.0 >= 1.0 && size.1 >= 1.0).then_some(size)
 }
 
 /// A project file that could not be read, so that its failure is said as one of a project and not of a picture.
@@ -430,6 +455,10 @@ pub struct Editor {
     leaving: Option<Going>,
     /// The window the editor is the root of, to close it when it may.
     window: AnyWindowHandle,
+    /// The title the window was last given, so that it is given a new one only when it changes.
+    title: SharedString,
+    /// The writing of the settings that waits for them to stop changing; let go of when they change again.
+    settling: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -500,6 +529,8 @@ impl Editor {
                 Theme::set_mode(window.appearance().into(), cx);
                 cx.notify();
             }),
+            // The window's size is kept, to open as large the next time.
+            cx.observe_window_bounds(window, |this, window, cx| this.resized(window, cx)),
             cx.subscribe(&canvas, |this, _, event: &CanvasEvent, cx| match event {
                 CanvasEvent::Hover(_) => cx.notify(),
                 CanvasEvent::Pick { bgra, key } => this.picked(Colour(*bgra), *key, cx),
@@ -560,6 +591,7 @@ impl Editor {
                 }
             }),
         ];
+        let (left, right) = (settings.left, settings.right);
         let mut editor = Self {
             root,
             canvas,
@@ -590,10 +622,10 @@ impl Editor {
             export_dir: None,
             choosing: None,
             exporting: None,
-            left_open: true,
-            left_width: px(COLUMN),
-            right_open: true,
-            right_width: px(COLUMN),
+            left_open: left.open,
+            left_width: column_width(left.width),
+            right_open: right.open,
+            right_width: column_width(right.width),
             column_press: None,
             bare: start.verify,
             preview: false,
@@ -634,6 +666,8 @@ impl Editor {
             asking: None,
             leaving: None,
             window: handle,
+            title: SharedString::default(),
+            settling: None,
             _subscriptions: subscriptions,
         };
         editor.recent = editor.settings.recent.clone();
@@ -814,6 +848,24 @@ impl Editor {
     /// The settings.
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// The window's title: the file's name, marked with an asterisk while anything in it stands otherwise than
+    /// saved, and the app's name; the app's name alone with nothing open.
+    pub fn title(&self, cx: &App) -> SharedString {
+        let Some(opened) = &self.opened else {
+            return i18n::text(cx, "app.title");
+        };
+        let marked = match opened.path().file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => opened.path().display().to_string(),
+        };
+        let marked = if self.doc.read(cx).unsaved() {
+            format!("{marked}*")
+        } else {
+            marked
+        };
+        i18n::text_with(cx, "app.title_file", &[("file", &marked)])
     }
 
     /// Writes the settings to their file, when this editor keeps one; a failure is logged.
@@ -1013,7 +1065,44 @@ impl Editor {
             Side::Left => self.left_open = !self.left_open,
             Side::Right => self.right_open = !self.right_open,
         }
+        self.kept_columns(cx);
         cx.notify();
+    }
+
+    /// The columns as they stand go into the settings, to open as they were left; the file waits for them to
+    /// stop changing.
+    fn kept_columns(&mut self, cx: &mut Context<Self>) {
+        self.settings.left = Column {
+            open: self.left_open,
+            width: column_kept(self.left_width),
+        };
+        self.settings.right = Column {
+            open: self.right_open,
+            width: column_kept(self.right_width),
+        };
+        self.save_settings_soon(cx);
+    }
+
+    /// The window was moved or resized. How large it is goes into the settings while it is an ordinary window,
+    /// and the file waits for it to stop changing.
+    fn resized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kept = kept_size(window.window_bounds(), self.settings.window);
+        if kept != self.settings.window {
+            self.settings.window = kept;
+            self.save_settings_soon(cx);
+        }
+    }
+
+    /// Writes the settings once they have gone [`SETTLE`] without changing: a column's handle or the window's
+    /// edge brings a change with every movement of the pointer.
+    fn save_settings_soon(&mut self, cx: &mut Context<Self>) {
+        if self.settings_path.is_none() {
+            return;
+        }
+        self.settling = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            let _ = this.update(cx, |editor, _| editor.save_settings());
+        }));
     }
 
     /// A press on the handle of the column on `side`.
@@ -1052,6 +1141,7 @@ impl Editor {
         };
         if width != *current {
             *current = width;
+            self.kept_columns(cx);
             cx.notify();
         }
     }
@@ -3203,7 +3293,12 @@ impl Editor {
     /// Whether the window may close now. It may, unless anything in what is open stands otherwise than saved:
     /// then whether to save it first is asked, and the window stays for the answer.
     pub(crate) fn may_close(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
-        !self.ask_before(Going::Close, cx)
+        let may = !self.ask_before(Going::Close, cx);
+        if may {
+            // Whatever was waiting to be written of the settings is written now: the window is going.
+            self.save_settings();
+        }
+        may
     }
 
     /// Asks whether what is open is to be saved before `going`, when anything in it stands otherwise than
@@ -3279,6 +3374,7 @@ impl Editor {
     fn go(&mut self, going: Going, cx: &mut Context<Self>) {
         match going {
             Going::Close => {
+                self.save_settings();
                 // Once this update is over: the window is not closed from within its own root's update.
                 let window = self.window;
                 cx.defer(move |cx| {
@@ -4166,9 +4262,14 @@ impl Render for Editor {
         // GNOME's desktop, among others, draws no title bar and leaves it to the app: it brings
         // the window's buttons, and its empty space drags the window. Where the system draws its
         // own there is nothing to add.
-        let title_bar = matches!(window.window_decorations(), Decorations::Client { .. }).then(|| {
-            TitleBar::new("title-bar").title(i18n::text(cx, "app.title"))
-        });
+        // The title is the platform's to draw, or the app's own where the desktop leaves it to the app.
+        let title = self.title(cx);
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title = title.clone();
+        }
+        let title_bar = matches!(window.window_decorations(), Decorations::Client { .. })
+            .then(|| TitleBar::new("title-bar").title(title));
         let asking = self.asking.clone();
 
         div()
@@ -4222,10 +4323,11 @@ fn answer(name: &'static str, button: Button) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Hsla, Rgba, rgb};
+    use gpui::{Bounds, Hsla, Rgba, WindowBounds, point, px, rgb, size};
 
-    use super::{shown, stored};
+    use super::{column_kept, column_width, kept_size, shown, stored};
     use sprite_core::Colour;
+    use crate::settings::COLUMN;
 
     #[test]
     fn a_colour_is_alike_in_the_document_and_the_colour_picker() {
@@ -4252,5 +4354,36 @@ mod tests {
         assert_eq!(stored(half), Colour::rgb(128, 64, 191));
         // Red as the picker has it from a packed colour.
         assert_eq!(stored(Hsla::from(rgb(0xFF0000))), Colour::rgb(0xFF, 0x00, 0x00));
+    }
+
+    #[test]
+    fn a_column_s_width_is_kept_and_read_within_its_limits() {
+        assert_eq!(column_width(COLUMN), px(COLUMN));
+        assert_eq!(column_kept(px(360.0)), 360.0, "within the limits, as it is");
+        assert_eq!(column_kept(px(19.0)), 200.0, "no narrower than it can be dragged");
+        assert_eq!(column_kept(px(9000.0)), 520.0, "no wider");
+        // A file that says nothing sensible, which is to say no number: as wide as a column opens.
+        assert_eq!(column_width(f32::NAN), px(COLUMN));
+        assert_eq!(column_width(f32::INFINITY), px(COLUMN));
+        // A number past the limits: at the limit.
+        assert_eq!(column_width(-1.0), px(200.0));
+        assert_eq!(column_width(9000.0), px(520.0));
+    }
+
+    #[test]
+    fn a_window_that_is_not_ordinary_keeps_the_size_it_kept() {
+        let bounds = |w: f32, h: f32| Bounds::new(point(px(0.0), px(0.0)), size(px(w), px(h)));
+        assert_eq!(
+            kept_size(WindowBounds::Windowed(bounds(1100.0, 700.0)), Some((1280.0, 800.0))),
+            Some((1100.0, 700.0)),
+            "an ordinary window keeps how large it is"
+        );
+        for not_ordinary in [
+            WindowBounds::Maximized(bounds(1920.0, 1080.0)),
+            WindowBounds::Fullscreen(bounds(1920.0, 1080.0)),
+        ] {
+            assert_eq!(kept_size(not_ordinary, Some((1280.0, 800.0))), Some((1280.0, 800.0)));
+            assert_eq!(kept_size(not_ordinary, None), None, "and nothing, when it kept nothing");
+        }
     }
 }
