@@ -64,6 +64,8 @@ pub enum CanvasEvent {
     TogglePlay,
     /// The frame the canvas showed is gone from the document.
     FrameGone,
+    /// Escape, with a picture over the frame on show: the picture goes first, and the editor knows what it is.
+    LeaveBatch,
 }
 
 /// A sheet pixel and its colour.
@@ -534,6 +536,11 @@ pub struct Canvas {
     noted: bool,
     /// How many frames the canvas has painted, for a check to wait for one to reach the screen.
     paints: u64,
+    /// A picture the editor asks to show over the frame on show, as a batch operation would leave it: while one
+    /// is asked for, the image is it and no tool works on the frame but the selection.
+    asked_over: Option<Arc<SheetImage>>,
+    /// The picture over the frame that the image is; `None` while the image is the frame's own picture.
+    over: Option<Arc<SheetImage>>,
 }
 
 impl EventEmitter<CanvasEvent> for Canvas {}
@@ -580,6 +587,8 @@ impl Canvas {
             frame_at: Rect::default(),
             noted: false,
             paints: 0,
+            asked_over: None,
+            over: None,
         }
     }
 
@@ -605,6 +614,8 @@ impl Canvas {
         self.stage = None;
         self.frame_at = Rect::default();
         self.noted = false;
+        self.asked_over = None;
+        self.over = None;
         cx.notify();
     }
 
@@ -616,6 +627,32 @@ impl Canvas {
         self.marquee = None;
         self.shape = None;
         cx.notify();
+    }
+
+    /// Shows `picture` over the frame on show, the frame's own picture again when it is `None`. The picture is
+    /// as large as the frame, and the tools work in the frame's pixels still.
+    pub fn preview(&mut self, picture: Option<Arc<SheetImage>>, cx: &mut Context<Self>) {
+        // The same picture by its address is the same asking.
+        let same = match (&self.asked_over, &picture) {
+            (Some(now), Some(asked)) => Arc::ptr_eq(now, asked),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.asked_over = picture;
+        cx.notify();
+    }
+
+    /// Whether a picture the editor asked for is over the frame on show.
+    pub fn previewing(&self) -> bool {
+        self.over.is_some()
+    }
+
+    /// The picture over the frame on show, when there is one.
+    pub fn previewed(&self) -> Option<&Arc<SheetImage>> {
+        self.over.as_ref()
     }
 
     /// The frame on show in place of the sheet, if any.
@@ -670,7 +707,8 @@ impl Canvas {
     /// on show, whole, or the same one changed over `stale`. A sheet asked for goes back to where it stood.
     ///
     /// While the frame is a moment of an animation the image is the animation's stage, drawn again whole
-    /// whenever the moment or the skin changes.
+    /// whenever the moment or the skin changes. While a picture is asked for over the frame, the image is that,
+    /// drawn again whole whenever another picture is asked for.
     ///
     /// Called from the canvas's prepaint. Whether every tile is to be cut again, and this frame at once.
     fn settle_frame(&mut self, stale: Rect, cx: &mut Context<Self>) -> bool {
@@ -684,6 +722,7 @@ impl Canvas {
             };
             // Back to the sheet, where it stood.
             self.stage = None;
+            self.over = None;
             self.frame_at = Rect::default();
             self.image = Some(doc.source.clone());
             self.floating = None;
@@ -763,7 +802,37 @@ impl Canvas {
             }
             return false;
         }
+        // A picture over the frame, as a batch operation would leave it: the image is it, drawn again whole when
+        // another picture is asked for. What the document has is not looked at meanwhile: the editor takes the
+        // picture away when the document changes.
+        if let Some(over) = self.asked_over.clone() {
+            let same = self.shown == Some(index)
+                && self.over.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, &over))
+                && self
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| (image.w, image.h) == (over.w, over.h));
+            if !same {
+                if self.shown.is_none() {
+                    // The frame takes the sheet's place under the picture; the sheet's view is kept for going back.
+                    self.sheet_view = Some(self.viewport);
+                    self.place = Some(self.frame_place.take().unwrap_or(Start::Crisp));
+                }
+                self.image = Some(over.clone());
+                self.over = Some(over);
+                self.shown = Some(index);
+                self.floating = None;
+                self.transparency = None;
+                self.labels.clear();
+            }
+            self.stage = None;
+            self.frame_at = Rect::new(0, 0, frame.w, frame.h);
+            return !same;
+        }
+        // The frame's own picture: another is laid over it when a picture stood over it, or the frame is another
+        // one or another size.
         let same = self.shown == Some(index)
+            && self.over.is_none()
             && self
                 .image
                 .as_ref()
@@ -787,6 +856,7 @@ impl Canvas {
         self.image = Some(Arc::new(image));
         self.shown = Some(index);
         self.stage = None;
+        self.over = None;
         self.frame_at = Rect::new(0, 0, frame.w, frame.h);
         self.floating = None;
         self.transparency = None;
@@ -1351,6 +1421,15 @@ impl Canvas {
                 return None;
             }
             let (x, y) = (sx as i32 - frame.x, sy as i32 - frame.y);
+            // Under a picture the editor asked for, what is read is read off it: the frame's own pixel may be
+            // another, as the picture is of what a batch operation would leave.
+            if let Some(over) = &self.over {
+                return Some(Cursor {
+                    x,
+                    y,
+                    bgra: over.pixel(x, y).expect("the picture is the frame's size"),
+                });
+            }
             let shown = self.doc.read(app).composite(index, Rect::new(x, y, 1, 1));
             return Some(Cursor {
                 x,
@@ -1401,6 +1480,8 @@ impl Canvas {
         let press = match self.options.tool {
             // The space bar pans, whatever the tool.
             _ if self.space => Some(Press::Pan { last: at }),
+            // While a picture is over the frame only the selection works: the eyedropper reads nothing off it.
+            _ if self.over.is_some() && self.options.tool != Tool::Marquee => None,
             Tool::Eyedropper => Some(Press::Pick { key: false }),
             Tool::New if !on_frame => self.sheet_pixel_near(at).map(|from| Press::Draw { from }),
             Tool::Select if !on_frame => self.select_or_move(at, event.modifiers, cx),
@@ -1416,6 +1497,10 @@ impl Canvas {
     /// the frame, or over what the tool has nothing to hold of, it is `None`.
     fn frame_pressed(&mut self, at: Point<Pixels>, tool: Tool, cx: &mut Context<Self>) -> Option<Press> {
         let index = self.shown?;
+        // While a picture is over the frame, only the selection is drawn: a batch operation is kept to it.
+        if self.over.is_some() && tool != Tool::Marquee {
+            return None;
+        }
         let on = self.cursor_at(at, cx)?;
         let pixel = (on.x, on.y);
         let clip = self.marquee;
@@ -1816,6 +1901,11 @@ impl Canvas {
 
     /// Takes back a step, or brings one back.
     fn step(&mut self, back: bool, cx: &mut Context<Self>) {
+        // Nothing is taken back or brought again while a picture is over the frame: the picture is of the
+        // document as it stands.
+        if self.over.is_some() {
+            return;
+        }
         self.doc.update(cx, |doc, cx| {
             if back {
                 doc.undo();
@@ -1828,6 +1918,9 @@ impl Canvas {
 
     /// Takes the selection away: the slices on the sheet, the pixels inside the selection on a frame.
     fn delete(&mut self, cx: &mut Context<Self>) {
+        if self.over.is_some() {
+            return;
+        }
         let inside = self.shown.zip(self.marquee);
         self.doc.update(cx, |doc, cx| {
             doc.checkpoint();
@@ -1843,6 +1936,9 @@ impl Canvas {
     /// Moves the selection by (`dx`, `dy`) pixels; `far` makes it ten of them. On the sheet the selected slices
     /// go; on a frame the pixels inside the selection, and the selection with them.
     fn nudge(&mut self, dx: i32, dy: i32, far: bool, cx: &mut Context<Self>) {
+        if self.over.is_some() {
+            return;
+        }
         let times = if far { 10 } else { 1 };
         let (dx, dy) = (dx * times, dy * times);
         let carried = self.shown.zip(self.marquee);
@@ -1892,6 +1988,11 @@ impl Canvas {
     /// Escape: on the sheet the slices are unselected; on a frame the selection goes, and with none there the
     /// editor may leave the frame.
     fn deselect(&mut self, cx: &mut Context<Self>) {
+        if self.over.is_some() {
+            // The picture over the frame goes first, before the selection; the editor knows what it is.
+            cx.emit(CanvasEvent::LeaveBatch);
+            return;
+        }
         if self.shown.is_some() {
             if self.marquee.take().is_some() {
                 cx.notify();

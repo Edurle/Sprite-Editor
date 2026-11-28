@@ -15,6 +15,7 @@ use ely_core::{
     shell::{ResizeBorder, TitleBar},
     theme::{ActiveTheme, TextSize, Theme},
 };
+use anyhow::Context as _;
 use gpui::{
     AnyElement, App, Context, Decorations, Entity, ExternalPaths, FocusHandle, Hsla, IntoElement,
     ParentElement, PathPromptOptions, Pixels, Point, Render, SharedString, Subscription, Task,
@@ -27,8 +28,10 @@ use sprite_core::{
     SliceRun, Viewport,
     animation::{Animation, DEFAULT_MS, LEAST_MS, MOST_MS},
     background::Background,
+    batch,
     colour::Colour,
     export::{self, FramePlan, FramesReport},
+    palette::{self, Palette, Source},
     reel::{self, Reel},
     slicer,
 };
@@ -68,7 +71,44 @@ pub enum List {
     Slices,
     Frames,
     Animations,
+    Palette,
 }
+
+/// Which batch operation the panel has chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Replace,
+    Despeckle,
+    Outline,
+}
+
+/// Which frames a batch operation is done to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Frame,
+    All,
+}
+
+/// What the eyedropper's next reading is for, when it is not the brush's colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Picking {
+    /// The colour a replace takes from a frame.
+    ReplaceFrom,
+}
+
+/// The frame on show as the batch operation would leave it, which the canvas shows in the frame's place.
+#[derive(Clone, Debug)]
+pub struct Preview {
+    /// The picture, as large as the frame.
+    pub picture: Arc<SheetImage>,
+    /// How many pixels the operation would set.
+    pub set: usize,
+    /// The selection it was kept to.
+    pub clip: Option<Rect>,
+}
+
+/// Under this many pixels a blob is a speck, until the panel says otherwise.
+const SPECK: u32 = 2;
 
 /// What is to be written once a folder is chosen for it.
 enum Writing {
@@ -133,6 +173,8 @@ pub struct Readout {
     pub selected: usize,
     /// With an animation on show, which of its moments is on show, and how many there are.
     pub moment: Option<(usize, usize)>,
+    /// While the document is indexed, how many colours its palette holds.
+    pub indexed: Option<usize>,
 }
 
 /// The window's root view.
@@ -231,6 +273,34 @@ pub struct Editor {
     /// Whether the template in its field can name files, and why not when it cannot.
     template_ok: bool,
     template_problem: Option<SharedString>,
+    /// How many colours the palette is kept to when one is extracted.
+    palette_limit: u16,
+    /// The palette being looked for on a background thread.
+    extracting: Option<Task<()>>,
+    /// Which batch operation the panel has chosen.
+    operation: Operation,
+    /// The colour a replace takes from a frame; what it puts there is the brush's colour.
+    replace_from: Colour,
+    /// How far a pixel may be from that colour, each channel from its own, and still be of it.
+    tolerance: u8,
+    /// Under how many pixels a blob is a speck.
+    speck: u32,
+    /// Whether the outline takes the pixels a sprite touches only at a corner too.
+    corners: bool,
+    /// Which frames a batch operation is done to.
+    scope: Scope,
+    /// Whether the frame on show is shown as the batch operation would leave it.
+    previewing: bool,
+    /// The preview as it last came back from the thread that worked it out.
+    batch_preview: Option<Preview>,
+    /// Counts the previews asked for, so that one which comes back late stands for nothing.
+    preview_serial: u64,
+    /// The preview being worked out on a background thread.
+    preview_task: Option<Task<()>>,
+    /// What the eyedropper's next reading is for, when it is not the brush's colour.
+    picking: Option<Picking>,
+    /// The tool that was in hand before the eyedropper was taken up to read one colour.
+    before_picking: Option<Tool>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -316,6 +386,7 @@ impl Editor {
                 CanvasEvent::FrameGone => this.show_stands(cx),
                 CanvasEvent::StepFrame(forward) => this.step_frame(*forward, cx),
                 CanvasEvent::TogglePlay => this.toggle_play(cx),
+                CanvasEvent::LeaveBatch => this.cancel_preview(cx),
             }),
             cx.subscribe(&path_input, |this, _, event: &InputEvent, cx| {
                 if *event == InputEvent::Submit {
@@ -407,6 +478,20 @@ impl Editor {
             cut_serial: 0,
             template_ok: true,
             template_problem: None,
+            palette_limit: palette::MOST as u16,
+            extracting: None,
+            operation: Operation::Replace,
+            replace_from: Colour([0, 0, 0, 255]),
+            tolerance: 0,
+            speck: SPECK,
+            corners: false,
+            scope: Scope::Frame,
+            previewing: false,
+            batch_preview: None,
+            preview_serial: 0,
+            preview_task: None,
+            picking: None,
+            before_picking: None,
             _subscriptions: subscriptions,
         };
         if let Some(path) = &start.path {
@@ -516,6 +601,10 @@ impl Editor {
         if self.listing == list {
             return;
         }
+        // The preview is of the palette's panel, which asks for it: leaving that, it goes.
+        if self.listing == List::Palette {
+            self.leave_preview(cx);
+        }
         self.listing = list;
         // A frame put on show stays on show in the list of the frames, as it did in the list of the slices
         // before it. An animation is shown in its own list alone, and the list of the slices is of the sheet.
@@ -523,6 +612,11 @@ impl Editor {
             self.show_sheet(cx);
         }
         cx.notify();
+    }
+
+    /// Which list the column right of the canvas shows.
+    pub fn listing(&self) -> List {
+        self.listing
     }
 
     /// Whether something is being written, which keeps anything else from being.
@@ -612,6 +706,9 @@ impl Editor {
                 .filter(|_| self.frame.is_none())
                 .map(|_| doc.slices.len()),
             selected: doc.selection.len(),
+            indexed: doc
+                .indexed
+                .then(|| doc.palette.as_ref().map_or(0, |palette| palette.len())),
         }
     }
 
@@ -794,9 +891,11 @@ impl Editor {
         cx.notify();
     }
 
-    /// The colour the tools draw in, as the colour picker gives it.
+    /// The colour the tools draw in, as the colour picker gives it. A preview follows it: a replace and an
+    /// outline put the brush's colour in the frame.
     pub fn set_colour(&mut self, colour: Hsla, cx: &mut Context<Self>) {
         self.colour = stored(colour);
+        self.refresh_preview(cx);
         cx.notify();
     }
 
@@ -974,6 +1073,110 @@ impl Editor {
         }
     }
 
+    /// For the checks on a palette: takes the sheet's palette, makes a frame of the first slice and shows it,
+    /// keeps the palette to `colours` colours and turns the indexed mode on, so that the frame shows the
+    /// palette's colours alone; the palette's tab is on show. How many colours the sheet has, and how many are
+    /// kept.
+    pub fn palette_check(&mut self, colours: u16, cx: &mut Context<Self>) -> anyhow::Result<(usize, usize)> {
+        let name = self.frame_name_of(0, cx)?;
+        self.palette_limit = colours;
+        let made = self.doc.update(cx, |doc, cx| -> anyhow::Result<(usize, usize, usize)> {
+            doc.checkpoint();
+            let frame = doc.frame_from_slice(0, name)?;
+            let index = doc.add_frame(frame);
+            // The palette of the whole sheet first, to say how many colours there are to keep from; then kept to
+            // the limit, and the frame taken to it as the indexed mode comes on.
+            doc.checkpoint();
+            let found = doc.extract_palette(Source::Sheet, palette::MOST);
+            let kept = doc.extract_palette(Source::Sheet, usize::from(colours));
+            doc.checkpoint();
+            doc.set_indexed(true);
+            cx.notify();
+            Ok((index, found, kept))
+        });
+        let (index, found, kept) = made?;
+        self.show_frame(index, cx);
+        self.show_list(List::Palette, cx);
+        Ok((found, kept))
+    }
+
+    /// For the checks: writes the frame on show as an indexed PNG of the document's palette to `path`, as the
+    /// indexed mode writes frames out. How many colours the palette holds, and the frame as it stands.
+    pub fn write_indexed(&mut self, path: &Path, cx: &mut App) -> anyhow::Result<(usize, SheetImage)> {
+        let doc = self.doc.read(cx);
+        let frame = self
+            .frame
+            .and_then(|index| doc.frames.get(index))
+            .context("no frame is on show")?;
+        let palette = doc
+            .palette
+            .as_ref()
+            .filter(|_| doc.indexed)
+            .context("the document shows no palette's colours")?;
+        let picture = frame.picture();
+        let stood = SheetImage::from_bgra(picture.w, picture.h, picture.bgra.clone())
+            .expect("a frame's picture is the size of the frame");
+        export::write_indexed_png(path, &picture, palette)?;
+        Ok((palette.len(), stood))
+    }
+
+    /// For the checks: the frame on show as it stands in the document.
+    pub fn stood_frame(&self, cx: &App) -> Option<SheetImage> {
+        let doc = self.doc.read(cx);
+        let picture = doc.frame_picture(self.frame.filter(|_| self.animation.is_none())?)?;
+        Some(
+            SheetImage::from_bgra(picture.w, picture.h, picture.bgra)
+                .expect("a frame's picture is the size of the frame"),
+        )
+    }
+
+    /// For the checks on a batch operation: an outline in the last of the palette's colours, at the corners too,
+    /// previewed over the frame on show. What the document says the preview shows.
+    pub fn outline_check(&mut self, cx: &mut Context<Self>) -> Option<SheetImage> {
+        let last = self
+            .doc
+            .read(cx)
+            .palette
+            .as_ref()
+            .and_then(|palette| palette.colours.last().copied())
+            .unwrap_or(Colour::rgb(0xFF, 0x00, 0x00));
+        self.operation = Operation::Outline;
+        self.corners = true;
+        self.set_colour(shown(last), cx);
+        self.preview_batch(true, cx);
+        let doc = self.doc.read(cx);
+        let (picture, _) = doc.previewed(self.frame?, &self.batch(), self.canvas.read(cx).marquee())?;
+        Some(
+            SheetImage::from_bgra(picture.w, picture.h, picture.bgra)
+                .expect("a preview is the size of the frame"),
+        )
+    }
+
+    /// Whether the canvas shows what the editor asks of it, as the document has it: the preview of a batch
+    /// operation over the frame on show, a frame, an animation's stage, or the sheet laid out whole.
+    pub fn shows_asked(&self, cx: &App) -> bool {
+        let Some(shown) = self.canvas.read(cx).image() else {
+            return false;
+        };
+        let doc = self.doc.read(cx);
+        let alike = |w: i32, h: i32, bgra: &[u8]| (shown.w, shown.h) == (w, h) && shown.bgra == bgra;
+        if let Some(preview) = &self.batch_preview {
+            return alike(preview.picture.w, preview.picture.h, &preview.picture.bgra);
+        }
+        if let Some(animation) = self.animation {
+            let skin = (self.skin_on && self.playing.is_none()).then_some(self.skin);
+            return doc
+                .stage(animation, self.moment, skin)
+                .is_ok_and(|asked| alike(asked.w, asked.h, &asked.bgra));
+        }
+        if let Some(frame) = self.frame {
+            return doc
+                .frame_picture(frame)
+                .is_some_and(|asked| alike(asked.w, asked.h, &asked.bgra));
+        }
+        self.is_settled(cx)
+    }
+
     /// For the checks on an animation: makes one of the first slices, each moment for the usual time, and shows
     /// it. With `onion` the skin shows, two moments each way at half, and the third moment is on show.
     pub fn animate_check(&mut self, onion: bool, cx: &mut Context<Self>) -> anyhow::Result<usize> {
@@ -1060,6 +1263,7 @@ impl Editor {
         if self.doc.read(cx).frames.get(index).is_none() {
             return;
         }
+        self.leave_preview(cx);
         self.leave_animation();
         self.frame = Some(index);
         self.listing = List::Frames;
@@ -1073,6 +1277,7 @@ impl Editor {
 
     /// Shows the sheet again, with the tools that work on it.
     pub fn show_sheet(&mut self, cx: &mut Context<Self>) {
+        self.leave_preview(cx);
         self.leave_animation();
         if self.frame.take().is_some() && !self.tool.on_sheet() {
             self.tool = self.tool.elsewhere();
@@ -1136,6 +1341,7 @@ impl Editor {
     /// Shows the animation at `index` in place of the sheet, from its first moment, on its stage, with the tools
     /// that work on a frame.
     pub fn show_animation(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.leave_preview(cx);
         let first = self
             .doc
             .read(cx)
@@ -1195,6 +1401,8 @@ impl Editor {
             }
             None => {}
         }
+        // The preview was of the document as it stood, and it stands otherwise now.
+        self.leave_preview(cx);
         cx.notify();
     }
 
@@ -1564,6 +1772,297 @@ impl Editor {
         self.show_sheet(cx);
     }
 
+    // The palette and the batch operations.
+
+    /// How many colours the palette is kept to when one is extracted.
+    pub fn palette_limit(&self) -> u16 {
+        self.palette_limit
+    }
+
+    /// How many colours to keep the palette to, from two to [`palette::MOST`].
+    pub fn set_palette_limit(&mut self, value: f64, cx: &mut Context<Self>) {
+        let limit = value.round().clamp(2.0, palette::MOST as f64) as u16;
+        if limit != self.palette_limit {
+            self.palette_limit = limit;
+            cx.notify();
+        }
+    }
+
+    /// Looks for the palette of `source` on a background thread and makes it the document's. In the indexed
+    /// mode the frames are taken to it, as a step.
+    pub fn extract(&mut self, source: Source, cx: &mut Context<Self>) {
+        if self.extracting.is_some() {
+            return;
+        }
+        let limit = usize::from(self.palette_limit);
+        let generation = self.generation;
+        // A copy of what the looking needs, for the thread to work on its own.
+        let (sheet, frames) = {
+            let doc = self.doc.read(cx);
+            match source {
+                Source::Sheet => (Some(export::Plan::of(doc)), None),
+                Source::Frames => (None, Some(FramePlan::of(doc))),
+            }
+        };
+        let looked = cx.background_spawn(async move {
+            match (sheet, frames) {
+                (Some(plan), None) => plan.palette(limit),
+                (None, Some(plan)) => plan.palette(limit),
+                _ => unreachable!("one source or the other"),
+            }
+        });
+        self.extracting = Some(cx.spawn(async move |this, cx| {
+            let palette = looked.await;
+            let _ = this.update(cx, |editor, cx| editor.palette_found(palette, generation, cx));
+        }));
+        cx.notify();
+    }
+
+    fn palette_found(&mut self, palette: Palette, generation: u64, cx: &mut Context<Self>) {
+        self.extracting = None;
+        // Another sheet came while this one's palette was being looked for.
+        if generation != self.generation {
+            return;
+        }
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.set_palette(palette);
+            cx.notify();
+        });
+    }
+
+    /// Whether the frames show the palette's colours alone from now on; a step when that changes.
+    pub fn set_indexed(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, cx| {
+            if doc.indexed != on {
+                doc.checkpoint();
+                doc.set_indexed(on);
+            }
+            cx.notify();
+        });
+    }
+
+    /// The batch operation as the panel has it set. What a replace and an outline put in the frame is the
+    /// brush's colour.
+    pub fn batch(&self) -> batch::Batch {
+        match self.operation {
+            Operation::Replace => batch::Batch::Replace {
+                from: self.replace_from,
+                to: self.colour,
+                tolerance: self.tolerance,
+            },
+            Operation::Despeckle => batch::Batch::Despeckle { min: self.speck },
+            Operation::Outline => batch::Batch::Outline {
+                colour: self.colour,
+                corners: self.corners,
+            },
+        }
+    }
+
+    /// Which batch operation the panel has chosen.
+    pub fn operation(&self) -> Operation {
+        self.operation
+    }
+
+    pub fn set_operation(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        self.operation = operation;
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    /// The colour a replace takes from a frame.
+    pub fn replace_from(&self) -> Colour {
+        self.replace_from
+    }
+
+    /// How far a pixel may be from the colour a replace takes, each channel from its own, and still be of it.
+    pub fn set_replace_tolerance(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.tolerance = value.round().clamp(0.0, 255.0) as u8;
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    /// Under how many pixels a blob is a speck.
+    pub fn set_speck(&mut self, value: f64, cx: &mut Context<Self>) {
+        self.speck = value.round().clamp(2.0, 1000.0) as u32;
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    /// Whether the outline takes the pixels a sprite touches only at a corner too.
+    pub fn set_corners(&mut self, corners: bool, cx: &mut Context<Self>) {
+        self.corners = corners;
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
+    /// Which frames a batch operation is done to. Every frame is no choice while there is one.
+    pub fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.scope = match scope {
+            Scope::All if self.doc.read(cx).frames.len() < 2 => Scope::Frame,
+            scope => scope,
+        };
+        cx.notify();
+    }
+
+    /// Which frames a batch operation is done to.
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    /// Puts the eyedropper in hand to read, the once, the colour a replace takes from a frame; the tool that was
+    /// in hand comes back after.
+    pub fn pick_replace_from(&mut self, cx: &mut Context<Self>) {
+        if self.frame.is_none() {
+            return;
+        }
+        // The tools wait while a preview is on show, the eyedropper among them.
+        self.leave_preview(cx);
+        self.picking = Some(Picking::ReplaceFrom);
+        self.before_picking = Some(self.tool);
+        self.set_tool(Tool::Eyedropper, cx);
+    }
+
+    /// Whether the frame on show is shown as the batch operation would leave it.
+    pub fn previewing(&self) -> bool {
+        self.previewing
+    }
+
+    /// The preview as it last came back.
+    pub fn preview(&self) -> Option<&Preview> {
+        self.batch_preview.as_ref()
+    }
+
+    /// Whether the canvas shows the preview as it last came back.
+    pub fn shows_preview(&self, cx: &App) -> bool {
+        let Some(picture) = self
+            .batch_preview
+            .as_ref()
+            .map(|preview| &preview.picture)
+        else {
+            return false;
+        };
+        self.canvas
+            .read(cx)
+            .image()
+            .is_some_and(|image| Arc::ptr_eq(image, picture))
+    }
+
+    /// Shows the frame on show as the batch operation would leave it, or the frame as it stands again. Nothing
+    /// comes of asking with no frame on show, nor with an animation.
+    pub fn preview_batch(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on {
+            if self.frame.is_none() || self.animation.is_some() {
+                return;
+            }
+            self.previewing = true;
+            self.refresh_preview(cx);
+        } else {
+            self.leave_preview(cx);
+        }
+        cx.notify();
+    }
+
+    /// Shows the frame on show as the batch operation would leave it, or as it stands again.
+    pub fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        let on = !self.previewing;
+        self.preview_batch(on, cx);
+    }
+
+    /// Takes the preview away, where it is on show or on its way.
+    pub fn cancel_preview(&mut self, cx: &mut Context<Self>) {
+        self.leave_preview(cx);
+        cx.notify();
+    }
+
+    fn leave_preview(&mut self, cx: &mut Context<Self>) {
+        self.previewing = false;
+        self.preview_task = None;
+        if self.batch_preview.take().is_some() {
+            self.canvas.update(cx, |canvas, cx| canvas.preview(None, cx));
+        }
+    }
+
+    /// Asks for the preview as the operation, the brush and the selection stand now. It is worked out on a
+    /// background thread, and shown over the frame when it comes back.
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.previewing {
+            return;
+        }
+        let Some(index) = self.frame.filter(|_| self.animation.is_none()) else {
+            return;
+        };
+        let Some(frame) = self.doc.read(cx).frames.get(index).cloned() else {
+            return;
+        };
+        let (batch, clip, palette) = {
+            let doc = self.doc.read(cx);
+            (
+                self.batch(),
+                self.canvas.read(cx).marquee(),
+                doc.palette.clone().filter(|_| doc.indexed),
+            )
+        };
+        self.preview_serial += 1;
+        let serial = self.preview_serial;
+        let worked = cx.background_spawn(async move {
+            batch::previewed(&frame, &batch, clip, palette.as_ref())
+        });
+        self.preview_task = Some(cx.spawn(async move |this, cx| {
+            let (picture, set) = worked.await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.preview_came(serial, picture, set, clip, cx)
+            });
+        }));
+    }
+
+    fn preview_came(
+        &mut self,
+        serial: u64,
+        picture: export::Picture,
+        set: usize,
+        clip: Option<Rect>,
+        cx: &mut Context<Self>,
+    ) {
+        // A later ask was made, or the preview was let go: this one stands for nothing.
+        if serial != self.preview_serial || !self.previewing {
+            return;
+        }
+        // The selection moved while it was worked out: it is asked for again as the selection stands.
+        if clip != self.canvas.read(cx).marquee() {
+            self.refresh_preview(cx);
+            return;
+        }
+        let picture = Arc::new(
+            SheetImage::from_bgra(picture.w, picture.h, picture.bgra)
+                .expect("a picture is the size it says"),
+        );
+        self.canvas
+            .update(cx, |canvas, cx| canvas.preview(Some(picture.clone()), cx));
+        self.batch_preview = Some(Preview { picture, set, clip });
+        cx.notify();
+    }
+
+    /// Carries the batch operation out on the frames of its scope, kept to the selection, as one step. The
+    /// frame on show is left as its preview showed it.
+    pub fn apply_batch(&mut self, cx: &mut Context<Self>) {
+        let Some(frame) = self.frame.filter(|_| self.animation.is_none()) else {
+            return;
+        };
+        let frames: Vec<usize> = match self.scope {
+            Scope::Frame => vec![frame],
+            Scope::All => (0..self.doc.read(cx).frames.len()).collect(),
+        };
+        let (batch, clip) = (self.batch(), self.canvas.read(cx).marquee());
+        // From now on the canvas shows what the document has, and the document has the operation in it.
+        self.leave_preview(cx);
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.batch(&frames, &batch, clip);
+            cx.notify();
+        });
+    }
+
     /// The name field was left or submitted: what it says is the selected slice's name.
     pub fn name_committed(&mut self, cx: &mut Context<Self>) {
         let typed = self.name_input.read(cx).text().trim().to_string();
@@ -1822,6 +2321,36 @@ impl Editor {
         }
     }
 
+    /// What the palette tab shows.
+    fn palette_shown(&self, cx: &App) -> panels::palette::Shown {
+        let doc = self.doc.read(cx);
+        panels::palette::Shown {
+            palette: doc.palette.clone(),
+            limit: self.palette_limit,
+            indexed: doc.indexed,
+            extracting: self.extracting.is_some(),
+            brush: self.colour,
+        }
+    }
+
+    /// What the panel of the batch operations shows.
+    fn batch_shown<'a>(&'a self, cx: &App) -> panels::batch::Shown<'a> {
+        panels::batch::Shown {
+            operation: self.operation,
+            from: self.replace_from,
+            brush: self.colour,
+            tolerance: self.tolerance,
+            speck: self.speck,
+            corners: self.corners,
+            scope: self.scope,
+            frames: self.doc.read(cx).frames.len(),
+            previewing: self.previewing,
+            preview: self.batch_preview.as_ref(),
+            // An animation on show is no frame to do an operation to.
+            frame: self.frame.is_some() && self.animation.is_none(),
+        }
+    }
+
     /// What the export panel shows.
     fn export_shown(&self, cx: &App) -> panels::export_panel::Shown {
         panels::export_panel::Shown {
@@ -1842,9 +2371,18 @@ impl Editor {
     /// The eyedropper read a colour. On a frame it is the colour the tools draw in from now on. On the sheet the
     /// paper or the key colour is read by it from now on, and the sheet is cut again.
     fn picked(&mut self, colour: Colour, key: bool, cx: &mut Context<Self>) {
-        if self.frame.is_some() {
-            self.colour = colour;
+        if let Some(Picking::ReplaceFrom) = self.picking.take() {
+            // Read for the replace, and the tool in hand before the eyedropper was taken up is back.
+            self.replace_from = colour;
+            if let Some(tool) = self.before_picking.take() {
+                self.tool = tool;
+            }
+            self.refresh_preview(cx);
             cx.notify();
+            return;
+        }
+        if self.frame.is_some() {
+            self.set_colour(shown(colour), cx);
             return;
         }
         self.doc.update(cx, |doc, cx| {
@@ -2172,7 +2710,10 @@ impl Editor {
         self.sliced = false;
         let cutter = cx.background_spawn(async move {
             let found = Background::detect(&source)?;
-            Document::sliced(source, found, SliceParams::default())
+            let mut document = Document::sliced(source, found, SliceParams::default())?;
+            // The palette comes with the slices, on the same thread: what export shows of them.
+            document.extract_palette(Source::Sheet, palette::MOST);
+            Ok::<_, anyhow::Error>(document)
         });
         self.cutting = Some(cx.spawn(async move |this, cx| {
             let cut = cutter.await;
@@ -2600,6 +3141,15 @@ impl Editor {
 
     /// The columns between the toolbar and the status bar.
     fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        // The selection is what a preview is kept to: another selection, another preview.
+        if self.previewing
+            && self
+                .batch_preview
+                .as_ref()
+                .is_some_and(|preview| preview.clip != self.canvas.read(cx).marquee())
+        {
+            self.refresh_preview(cx);
+        }
         self.show_canvas_as_asked(cx);
         // The lists mark what is on show, and bring it into view.
         let (animation, moment) = (self.animation, self.moment);
@@ -2649,6 +3199,8 @@ impl Editor {
             .child(self.canvas.clone());
         body = body.child(div().flex_1().min_w_0().relative().child(menu));
         if self.right_open {
+            let swatches = self.palette_shown(cx);
+            let batching = self.batch_shown(cx);
             let given = panels::sides::Right {
                 slices: &list,
                 frames: &frames,
@@ -2661,6 +3213,8 @@ impl Editor {
                 frame: self.frame,
                 animation: animated,
                 skin,
+                palette: &swatches,
+                batch: &batching,
                 export: &shown,
                 template: &template,
             };

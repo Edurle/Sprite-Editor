@@ -3,12 +3,14 @@
 pub mod animation;
 pub mod animation_list;
 pub mod background;
+pub mod batch;
 pub mod brush;
 pub mod columns;
 pub mod export_panel;
 pub mod frame;
 pub mod frame_list;
 pub mod onion;
+pub mod palette;
 pub mod properties;
 pub mod sides;
 pub mod slice_list;

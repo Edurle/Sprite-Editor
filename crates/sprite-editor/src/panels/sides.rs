@@ -19,8 +19,9 @@ use crate::{
     canvas::Tool,
     i18n,
     panels::{
-        animation, animation_list::AnimationList, background, brush, export_panel, frame,
-        frame_list::FrameList, onion, properties, slice_list::SliceList, timeline::Timeline, tools,
+        animation, animation_list::AnimationList, background, batch, brush, export_panel, frame,
+        frame_list::FrameList, onion, palette, properties, slice_list::SliceList, timeline::Timeline,
+        tools,
     },
 };
 
@@ -78,16 +79,23 @@ pub struct Right<'a> {
     /// The animation on show, when one is, as its panel shows it, and the onion skin with it.
     pub animation: Option<animation::Shown<'a>>,
     pub skin: Option<onion::Shown>,
+    /// What the palette tab shows, when it is the one on show.
+    pub palette: &'a palette::Shown,
+    /// What the panel of the batch operations shows.
+    pub batch: &'a batch::Shown<'a>,
     pub export: &'a export_panel::Shown,
     pub template: &'a Entity<TextInput>,
 }
 
-/// The column right of the canvas: the slices, the frames or the animations, and under them the properties of
-/// the slice selected or of the frame on show, and the export.
+/// The column right of the canvas: the slices, the frames, the animations or the palette, and under them the
+/// properties of the slice selected or of the frame on show, and the export.
 ///
 /// With an animation on show, there is the animation's panel and the onion skin's, and no export: the folder
 /// and the slices' writing out are the sheet's, and the animation has its own writing in its panel. That
-/// leaves the timeline the room the export would have had.
+/// leaves the timeline the room the export would have had. With the palette on show, the panel of the batch
+/// operations stands under the swatches in the properties' place, and again there is no export: two panels
+/// under the list left the swatches no room at all in an 800-pixel window. The export is of the sheet and the
+/// frames, and has its panel in their tabs; Ctrl+E writes out from anywhere.
 pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
     let (counts, selected, frame_shown) = {
         let doc = given.doc.read(cx);
@@ -102,7 +110,11 @@ pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
                 .map(|frame| (frame.w, frame.h)),
         )
     };
-    let under: AnyElement = match (&given.animation, frame_shown) {
+    let under: AnyElement = if given.list == List::Palette {
+        // The palette's tab: the batch operations, done to the frame on show or to every frame.
+        batch::view(given.batch, cx).into_any_element()
+    } else {
+        match (&given.animation, frame_shown) {
         // An animation on show: its name, the way through it, what can be done to its moment, and how it is
         // written; and under it the onion skin, which is of an animation.
         (Some(shown), _) => {
@@ -129,6 +141,7 @@ pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
         )
         .into_any_element(),
         (None, None) => properties::view(given.name, given.doc, cx).into_any_element(),
+        }
     };
     let mut column = v_stack()
         .size_full()
@@ -137,6 +150,7 @@ pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
         .child(listing(
             given.list,
             counts,
+            given.palette,
             selected,
             given.animation.is_some(),
             given.slices,
@@ -146,16 +160,18 @@ pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
             cx,
         ))
         .child(under);
-    if given.animation.is_none() {
+    if given.animation.is_none() && given.list != List::Palette {
         column = column.child(export_panel::view(given.export, given.template, cx));
     }
     column
 }
 
-/// The titled panel holding the slices, the frames or the animations, with a way to change between them.
+/// The titled panel holding the slices, the frames, the animations or the palette, with a way to change between
+/// them.
 fn listing(
     list: List,
     counts: (usize, usize, usize),
+    swatches: &palette::Shown,
     selected: usize,
     animated: bool,
     slices: &Entity<SliceList>,
@@ -168,6 +184,10 @@ fn listing(
         List::Slices => ("slice.title", counts.0),
         List::Frames => ("frames.title", counts.1),
         List::Animations => ("anim.title", counts.2),
+        List::Palette => (
+            "palette.title",
+            swatches.palette.as_ref().map_or(0, |palette| palette.len()),
+        ),
     };
     let mut panel = Panel::new(i18n::text_with(cx, said, &[("n", &count.to_string())]))
         .flex_1()
@@ -206,6 +226,10 @@ fn listing(
                 ),
             );
         }
+    }
+    // The palette's controls stand over its swatches, which are the part that scrolls.
+    if list == List::Palette {
+        panel = panel.child(palette::controls(swatches, cx));
     }
     let rows: AnyElement = if list == List::Animations {
         if animated {
@@ -248,6 +272,8 @@ fn listing(
         }
     } else if list == List::Frames {
         frames.clone().into_any_element()
+    } else if list == List::Palette {
+        palette::swatches(swatches, cx)
     } else {
         slices.clone().into_any_element()
     };
@@ -256,9 +282,10 @@ fn listing(
         .into_any_element()
 }
 
-/// Three buttons, the slices, the frames and the animations; the one on show is marked.
+/// Four buttons, the slices, the frames, the animations and the palette; the one on show is marked.
 fn switcher(list: List, cx: &mut Context<Editor>) -> gpui::Div {
-    let (to_slices, to_frames, to_animations) = (
+    let (to_slices, to_frames, to_animations, to_palette) = (
+        clicked_value(cx, Editor::show_list),
         clicked_value(cx, Editor::show_list),
         clicked_value(cx, Editor::show_list),
         clicked_value(cx, Editor::show_list),
@@ -288,6 +315,14 @@ fn switcher(list: List, cx: &mut Context<Editor>) -> gpui::Div {
             list == List::Animations,
             move |event: &ClickEvent, window: &mut Window, cx| {
                 to_animations(List::Animations, event, window, cx)
+            },
+        ))
+        .child(toggle(
+            "list-palette",
+            i18n::text(cx, "palette.tab"),
+            list == List::Palette,
+            move |event: &ClickEvent, window: &mut Window, cx| {
+                to_palette(List::Palette, event, window, cx)
             },
         ))
 }

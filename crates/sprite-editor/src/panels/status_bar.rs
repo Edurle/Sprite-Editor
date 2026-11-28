@@ -1,4 +1,4 @@
-//! The bar across the bottom: the sheet, the pixel under the cursor, the zoom, the slices.
+//! The bar across the bottom: the sheet, the pixel under the cursor, the indexed mode, the zoom, the slices.
 
 use ely_core::{
     primitives::IconName,
@@ -38,6 +38,16 @@ pub fn view(readout: &Readout, cx: &mut Context<Editor>) -> impl IntoElement {
                 cx,
                 "status.moment",
                 &[("at", &(at + 1).to_string()), ("n", &n.to_string())],
+            )),
+        );
+    }
+    // The indexed mode says how many colours the frames are kept to.
+    if let Some(colours) = readout.indexed {
+        bar = bar.left(
+            StatusBarItem::new("status-indexed").label(i18n::text_with(
+                cx,
+                "status.indexed",
+                &[("n", &colours.to_string())],
             )),
         );
     }

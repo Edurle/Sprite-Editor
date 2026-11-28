@@ -17,13 +17,13 @@ use gpui::{
 };
 use sprite_core::{Colour, Rect, Skin, Viewport, animation::Animation, export};
 use sprite_editor::{
-    app::{Editor, List, PlayReport, ReelForm},
+    app::{Editor, List, Operation, PlayReport, ReelForm, Scope},
     args::Args,
     canvas::{Canvas, Tool},
     i18n,
     panels::columns::Side,
 };
-use sprite_core::reel;
+use sprite_core::{palette::Source, reel};
 
 /// A path for a scratch file; each call gives a new name.
 fn scratch(name: &str) -> PathBuf {
@@ -2851,3 +2851,308 @@ fn the_frames_are_made_into_an_animation_and_changing_list_leaves_it(cx: &mut Te
     tell(&editor, cx, |editor, cx| editor.make_animation_of_selection(cx));
     assert_eq!(animations(&editor, cx), 1);
 }
+
+// The palette and the batch operations.
+
+/// The colours of the document's palette.
+fn colours(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<Colour> {
+    editor.read_with(cx, |editor, cx| {
+        editor
+            .doc()
+            .read(cx)
+            .palette
+            .as_ref()
+            .map(|palette| palette.colours.clone())
+            .expect("a palette")
+    })
+}
+
+/// How many pixels the document holds the palette to.
+fn palette_size(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Option<(usize, bool)> {
+    editor.read_with(cx, |editor, cx| {
+        let doc = editor.doc().read(cx);
+        doc.palette
+            .as_ref()
+            .map(|palette| (palette.len(), doc.indexed))
+    })
+}
+
+/// Whether the frame on show is previewed as the batch would leave it, and how many pixels it says would change.
+fn previewed(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Option<usize> {
+    editor.read_with(cx, |editor, _| {
+        editor.preview().map(|preview| preview.set)
+    })
+}
+
+/// The frame on show as the document has it, which the canvas is to show without a preview.
+fn frame_shown(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<u8> {
+    editor.read_with(cx, |editor, cx| {
+        let index = editor.frame().expect("a frame on show");
+        editor.doc().read(cx).frame_picture(index).expect("a frame").bgra
+    })
+}
+
+/// What the document says the batch would set over the frame on show, kept to the canvas's selection.
+fn would_set(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<u8> {
+    editor.read_with(cx, |editor, cx| {
+        let batch = editor.batch();
+        let clip = editor.canvas().read(cx).marquee();
+        let index = editor.frame().expect("a frame on show");
+        editor
+            .doc()
+            .read(cx)
+            .previewed(index, &batch, clip)
+            .expect("a frame")
+            .0
+            .bgra
+    })
+}
+
+/// Asks for the preview, and lets it come back and the canvas show it.
+fn preview(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
+    tell(editor, cx, Editor::toggle_preview);
+    assert!(
+        editor.read_with(cx, |editor, cx| editor.shows_preview(cx)),
+        "the preview came back and is on show"
+    );
+}
+
+#[gpui::test]
+fn a_sheet_opens_with_the_palette_of_its_slices_and_the_palette_tab_shows_them(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "swatches.png", 8.0);
+    // What export shows of the slices: the ink, and not the key colour nor the paper.
+    assert_eq!(colours(&editor, cx), [INK]);
+    assert_eq!(palette_size(&editor, cx), Some((1, false)), "not indexed until asked");
+
+    tell(&editor, cx, |editor, cx| editor.show_list(List::Palette, cx));
+    assert_eq!(editor.read_with(cx, |editor, _| editor.listing()), List::Palette);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), Some(0), "the frame stays on show");
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((10, 8)));
+
+    // Painted in, a colour is a colour of the frames from then on.
+    take(&editor, cx, Tool::Pencil);
+    paint_with(&editor, cx, RED);
+    click_pixel(&editor, cx, 0, 0);
+    let painted = frame_pixels(&editor, cx, 0);
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_palette_limit(1.0, cx);
+            editor.extract(Source::Frames, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(editor.read_with(cx, |editor, _| editor.palette_limit()), 2, "two at least");
+    assert_eq!(colours(&editor, cx), [INK, RED]);
+    assert_eq!(frame_pixels(&editor, cx, 0), painted, "looking changes no pixel");
+
+    // The sheet again: the red is no colour of the sheet's slices.
+    tell(&editor, cx, |editor, cx| editor.extract(Source::Sheet, cx));
+    assert_eq!(colours(&editor, cx), [INK]);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 0, 0), RED.0, "and the red stays where it was painted");
+}
+
+#[gpui::test]
+fn turning_on_the_indexed_mode_takes_the_frame_to_the_palette_and_the_brush_paints_its_colours(
+    cx: &mut TestAppContext,
+) {
+    let (editor, cx) = frame_open(cx, "indexed.png", 8.0);
+    take(&editor, cx, Tool::Pencil);
+    paint_with(&editor, cx, RED);
+    click_pixel(&editor, cx, 0, 0);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 0, 0), RED.0);
+
+    // On: the red takes the ink, the palette's one colour; and what is painted in red shows the ink.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_indexed(true, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(palette_size(&editor, cx), Some((1, true)));
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 0, 0), INK.0);
+    click_pixel(&editor, cx, 9, 7);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 9, 7), INK.0, "painted in red, shown in the ink");
+    assert_eq!(shown_pixels(&editor, cx), frame_shown(&editor, cx), "the canvas shows the frame as it stands");
+
+    // Off: the same brush paints its own colour again, and the pixels stand.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_indexed(false, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(palette_size(&editor, cx), Some((1, false)));
+    click_pixel(&editor, cx, 9, 6);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 9, 6), RED.0);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 0, 0), INK.0, "taken to the palette before, and so it stays");
+
+    // The mode came on as a step: taken back twice, the two clicks are not there and the mode is on again.
+    step_back(&editor, cx);
+    step_back(&editor, cx);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 9, 6), KEY_CLEAR);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 9, 7), INK.0, "taken back to when the mode was on");
+    step_back(&editor, cx);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 9, 7), KEY_CLEAR);
+    step_back(&editor, cx);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 0, 0), RED.0, "and to before it came on");
+    assert_eq!(palette_size(&editor, cx), Some((1, false)));
+}
+
+#[gpui::test]
+fn a_batch_operation_is_previewed_over_the_frame_then_done_and_taken_back(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "outlined.png", 8.0);
+    let stood = frame_pixels(&editor, cx, 0);
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_operation(Operation::Outline, cx);
+            editor.set_corners(true, cx);
+        })
+    });
+    paint_with(&editor, cx, RED);
+    preview(&editor, cx);
+
+    // Around the blob of ink, four by four: the twenty pixels it touches, edge to edge and at a corner.
+    assert_eq!(previewed(&editor, cx), Some(20));
+    assert_eq!(shown_pixels(&editor, cx), would_set(&editor, cx), "the canvas shows the preview");
+    assert_eq!(frame_pixels(&editor, cx, 0), stood, "and the document stands");
+
+    // The brush's colour is the outline's: another brush, another preview.
+    paint_with(&editor, cx, BLUE);
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(previewed(&editor, cx), Some(20));
+    assert!(shown_pixels(&editor, cx).chunks_exact(4).any(|pixel| pixel == BLUE.0));
+    assert!(!shown_pixels(&editor, cx).chunks_exact(4).any(|pixel| pixel == RED.0));
+
+    // While the preview is on show the tools wait for it.
+    take(&editor, cx, Tool::Pencil);
+    click_pixel(&editor, cx, 0, 7);
+    assert_eq!(frame_pixels(&editor, cx, 0), stood, "the pencil changed nothing");
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    assert_eq!(frame_pixels(&editor, cx, 0), stood, "nor did Delete");
+
+    // A selection is what the operation is kept to, and the preview follows it.
+    take(&editor, cx, Tool::Marquee);
+    drag_pixels_from(&editor, cx, (1, 1), (3, 6));
+    assert_eq!(
+        canvas(&editor, cx).read_with(cx, |canvas, _| canvas.marquee()),
+        Some(Rect::new(1, 1, 3, 6))
+    );
+    cx.run_until_parked();
+    draw(cx);
+    // The column left of the blob, and two pixels above and below for each of the two columns beside it.
+    assert_eq!(previewed(&editor, cx), Some(10), "fewer pixels inside the selection");
+    assert_eq!(shown_pixels(&editor, cx), would_set(&editor, cx));
+    // With no selection it is whole again.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.previewing()), false, "Escape takes the preview first");
+    assert_eq!(canvas(&editor, cx).read_with(cx, |canvas, _| canvas.marquee()), Some(Rect::new(1, 1, 3, 6)), "and the selection stands");
+    assert_eq!(shown_pixels(&editor, cx), frame_shown(&editor, cx), "the canvas shows the frame again");
+    // A second Escape takes the selection, as ever.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(canvas(&editor, cx).read_with(cx, |canvas, _| canvas.marquee()), None);
+
+    // Done: the frame is what the preview showed, and it is a step.
+    paint_with(&editor, cx, RED);
+    preview(&editor, cx);
+    assert_eq!(previewed(&editor, cx), Some(20), "whole again with no selection");
+    let preview = shown_pixels(&editor, cx);
+    tell(&editor, cx, Editor::apply_batch);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.previewing()), false);
+    assert_eq!(frame_shown(&editor, cx), preview, "what was previewed is what was done");
+    assert_eq!(shown_pixels(&editor, cx), preview);
+    step_back(&editor, cx);
+    assert_eq!(frame_pixels(&editor, cx, 0), stood, "one step back");
+    assert_eq!(shown_pixels(&editor, cx), frame_shown(&editor, cx));
+}
+
+#[gpui::test]
+fn a_replace_takes_the_colour_the_eyedropper_reads_and_the_tool_comes_back(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "replaced.png", 8.0);
+    let brush = editor.read_with(cx, |editor, _| editor.colour());
+    take(&editor, cx, Tool::Pencil);
+    tell(&editor, cx, Editor::pick_replace_from);
+    assert_eq!(canvas(&editor, cx).read_with(cx, |canvas, _| canvas.options().tool), Tool::Eyedropper);
+    click_pixel(&editor, cx, 2, 2);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.replace_from()), INK);
+    assert_eq!(canvas(&editor, cx).read_with(cx, |canvas, _| canvas.options().tool), Tool::Pencil, "the tool in hand before");
+    assert_eq!(editor.read_with(cx, |editor, _| editor.colour()), brush, "the brush's colour is not what was read");
+
+    // Sixteen pixels of ink become the brush's colour, in the preview and when done; over every frame, both.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame_of_sheet(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_frame(0, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_operation(Operation::Replace, cx);
+            editor.set_scope(Scope::All, cx);
+        })
+    });
+    assert_eq!(editor.read_with(cx, |editor, _| editor.scope()), Scope::All);
+    preview(&editor, cx);
+    assert_eq!(previewed(&editor, cx), Some(16));
+    tell(&editor, cx, Editor::apply_batch);
+    assert_eq!(frame_pixels(&editor, cx, 0).chunks_exact(4).filter(|pixel| *pixel == brush.0).count(), 16);
+    // The frame of the whole sheet has the ink three times over.
+    assert_eq!(frame_pixels(&editor, cx, 1).chunks_exact(4).filter(|pixel| *pixel == brush.0).count(), 48);
+    step_back(&editor, cx);
+    assert_eq!(frame_pixels(&editor, cx, 1).chunks_exact(4).filter(|pixel| *pixel == brush.0).count(), 0, "one step takes both back");
+}
+
+#[gpui::test]
+fn leaving_the_palette_tab_or_showing_another_frame_takes_the_preview_away(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "leaving.png", 8.0);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_list(List::Palette, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    preview(&editor, cx);
+
+    // Another frame on show: the preview was of the one before.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame_of_sheet(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.previewing()), false);
+    assert_eq!(shown_pixels(&editor, cx), frame_shown(&editor, cx));
+
+    // Another tab: the preview is the palette panel's. Making the frame took the tab to the frames', and the
+    // frame made is on show: back to the palette's tab, and the first frame.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_frame(0, cx)));
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_list(List::Palette, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.listing()), List::Palette);
+    preview(&editor, cx);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_list(List::Frames, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.previewing()), false);
+    assert_eq!(shown_pixels(&editor, cx), frame_shown(&editor, cx));
+}
+
+#[gpui::test]
+fn a_frame_is_saved_as_an_indexed_png_in_the_indexed_mode(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "written.png", 8.0);
+    let dir = scratch("indexed-frame");
+    std::fs::create_dir_all(&dir).expect("a folder");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_frames_to(dir.clone(), cx)));
+    cx.run_until_parked();
+    let plain = std::fs::read(dir.join("written_0001.png")).expect("the PNG");
+    assert_eq!(export::read_indexed(&plain).expect("a PNG"), None, "true colours while not indexed");
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_indexed(true, cx)));
+    cx.run_until_parked();
+    std::fs::remove_dir_all(&dir).expect("the folder goes");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_frames_to(dir.clone(), cx)));
+    cx.run_until_parked();
+    let written = std::fs::read(dir.join("written_0001.png")).expect("the PNG");
+    let indexed = export::read_indexed(&written)
+        .expect("a PNG")
+        .expect("indexed: the palette, and black after it for what shows nothing");
+    assert_eq!(indexed.entries, [[0x20, 0x40, 0x80], [0, 0, 0]]);
+    assert_eq!(indexed.clear, Some(1));
+    assert_ne!(written, plain);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
