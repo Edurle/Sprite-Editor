@@ -31,30 +31,9 @@ impl Palette {
     /// more: the one that shows the most first, and where as many show, the lesser colour first. Past the limit
     /// the colours are cut apart as [`cut`] cuts them, and of each part the colour that shows the most is kept.
     pub fn of(pixels: impl Iterator<Item = [u8; 4]>, limit: usize) -> Self {
-        let limit = limit.clamp(1, MOST);
-        // Each colour that shows, and how many pixels show it. How much of a pixel shows is no part of its colour.
-        let mut times: HashMap<[u8; 3], usize> = HashMap::new();
-        for [blue, green, red, alpha] in pixels {
-            if alpha != 0 {
-                *times.entry([red, green, blue]).or_insert(0) += 1;
-            }
-        }
-        let mut by_times: Vec<(usize, [u8; 3])> = times
-            .into_iter()
-            .map(|(colour, times)| (times, colour))
-            .collect();
-        by_times.sort_unstable_by_key(|&(times, colour)| (std::cmp::Reverse(times), colour));
-        let found = by_times.len();
-        let kept = if found <= limit {
-            by_times.into_iter().map(|(_, colour)| colour).collect()
-        } else {
-            cut(by_times, limit)
-        };
-        let colours = kept
-            .into_iter()
-            .map(|[red, green, blue]| Colour::rgb(red, green, blue))
-            .collect();
-        Self { colours, found }
+        let mut tally = Tally::default();
+        tally.count(pixels);
+        tally.palette(limit)
     }
 
     /// How many colours it holds.
@@ -87,6 +66,48 @@ impl Palette {
         self.colours
             .get(self.nearest(pixel))
             .map_or(pixel, |colour| colour.0)
+    }
+}
+
+/// A counting of the colours that show, over pictures that come one at a time, to make a palette of.
+#[derive(Default)]
+pub(crate) struct Tally {
+    /// Each colour that shows, by red, green and blue, and how many pixels show it.
+    times: HashMap<[u8; 3], usize>,
+}
+
+impl Tally {
+    /// Counts the colours of `pixels`, blue, green, red, alpha: of those that show. How much of a pixel shows is
+    /// no part of its colour.
+    pub fn count(&mut self, pixels: impl Iterator<Item = [u8; 4]>) {
+        for [blue, green, red, alpha] in pixels {
+            if alpha != 0 {
+                *self.times.entry([red, green, blue]).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// The palette of the colours counted, kept to `limit` as [`Palette::of`] keeps them.
+    pub fn palette(self, limit: usize) -> Palette {
+        let limit = limit.clamp(1, MOST);
+        // The most shown first; where as many show, the lesser colour, so that a picture gives the same palette every time.
+        let mut by_times: Vec<(usize, [u8; 3])> = self
+            .times
+            .into_iter()
+            .map(|(colour, times)| (times, colour))
+            .collect();
+        by_times.sort_unstable_by_key(|&(times, colour)| (std::cmp::Reverse(times), colour));
+        let found = by_times.len();
+        let kept = if found <= limit {
+            by_times.into_iter().map(|(_, colour)| colour).collect()
+        } else {
+            cut(by_times, limit)
+        };
+        let colours = kept
+            .into_iter()
+            .map(|[red, green, blue]| Colour::rgb(red, green, blue))
+            .collect();
+        Palette { colours, found }
     }
 }
 

@@ -1,5 +1,5 @@
 //! The open sheet as the editor changes it: its slices, the frames made of it, the animations made of them, which
-//! slices are selected, and the way back.
+//! slices are selected, the palette its colours are kept to, and the way back.
 
 use std::{cell::RefCell, sync::Arc};
 
@@ -13,6 +13,7 @@ use crate::{
     export,
     frame::Frame,
     paint::{self, Surface},
+    palette::{self, Palette, Source, Tally},
     rect::Rect,
     slicer::{self, Slice, SliceParams, SliceRun},
 };
@@ -48,6 +49,11 @@ pub struct Document {
     /// The animations made of the frames, in the order they were made. Each moment of one shows a frame by its
     /// place among them: a frame taken away takes its moments with it.
     pub animations: Vec<Animation>,
+    /// The colours of the sheet, or of the frames, kept to a number, once they were extracted.
+    pub palette: Option<Palette>,
+    /// Whether the frames show the palette's colours alone: whatever is written in a frame shows whole, in the
+    /// colour of the palette nearest to the one written.
+    pub indexed: bool,
     undo: Vec<Step>,
     redo: Vec<Step>,
     /// How many pixels the steps to undo keep.
@@ -71,6 +77,8 @@ struct Snapshot {
     slices: Vec<Slice>,
     ignored: Vec<Rect>,
     selection: Vec<usize>,
+    /// Whether the frames showed the palette's colours alone.
+    indexed: bool,
 }
 
 /// What one step changed, to be put back when the step is undone and taken again when it is redone.
@@ -281,6 +289,11 @@ impl Touch {
         })
     }
 
+    /// Where each block kept lies.
+    fn kept_at(&self) -> impl Iterator<Item = Rect> + '_ {
+        (0..self.blocks.len()).filter_map(|at| self.blocks[at].is_some().then(|| self.place(at)))
+    }
+
     /// The box around the blocks kept; empty when there are none.
     fn covered(&self) -> Rect {
         (0..self.blocks.len())
@@ -306,6 +319,11 @@ fn write(pixels: &mut [u8], w: i32, rect: Rect, what: &[u8]) {
         let to = ((y * w + rect.x) * 4) as usize;
         pixels[to..to + row.len()].copy_from_slice(row);
     }
+}
+
+/// The pixels of a BGRA buffer, blue, green, red, alpha each.
+fn pixels(bgra: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
+    bgra.chunks_exact(4).map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
 }
 
 /// A layer's pixels as an edit of them sees: what it sets is kept for the step under way, block by block.
@@ -379,6 +397,8 @@ impl Document {
             dirty,
             frames: Vec::new(),
             animations: Vec::new(),
+            palette: None,
+            indexed: false,
             undo: Vec::new(),
             redo: Vec::new(),
             undo_bytes: 0,
@@ -677,12 +697,14 @@ impl Document {
             slices,
             ignored,
             selection,
+            indexed,
         } = snapshot;
         self.background = background;
         self.params = params;
         self.slices = slices;
         self.ignored = ignored;
         self.selection = selection;
+        self.indexed = indexed;
         self.whole();
     }
 
@@ -756,6 +778,8 @@ impl Document {
             pending,
             dirty,
             version,
+            palette,
+            indexed,
             ..
         } = self;
         let Some(frame) = frames.get_mut(index) else {
@@ -763,28 +787,46 @@ impl Document {
             return Rect::default();
         };
         let (w, h) = (frame.w, frame.h);
-        let top = frame.layers.len().checked_sub(1);
-        let Some(layer) = top.and_then(|top| frame.layers.get_mut(top)) else {
+        let Some(top) = frame.layers.len().checked_sub(1) else {
             *dirty = Rect::default();
             return Rect::default();
         };
-        let touched = pending
-            .as_mut()
-            .and_then(|pending| pending.touch(index, top.expect("a top layer"), w, h));
+        let touched = pending.as_mut().and_then(|pending| pending.touch(index, top, w, h));
         let mut edit_of = Edit {
             w,
             h,
-            bgra: &mut layer.bgra,
+            bgra: &mut frame.layers[top].bgra,
             touch: touched,
         };
         edit(&mut edit_of);
         // The layer is let go of here, for the frame's number to be set.
         let Edit { touch, .. } = edit_of;
-        let touched = touch.map_or(Rect::default(), |touch| touch.covered());
+        let touched = touch.as_ref().map_or(Rect::default(), |touch| touch.covered());
+        // In the indexed mode what was written shows the palette's colours: the blocks the step keeps, since they
+        // are what it can put back; where it keeps the frame whole, or there is no step, the whole frame.
+        let kept: Option<Vec<Rect>> = touch.as_ref().map(|touch| touch.kept_at().collect());
         *dirty = touched;
         if !touched.is_empty() {
             *version += 1;
             frame.version = *version;
+        }
+        if *indexed && let Some(palette) = palette.as_ref() {
+            let mut edit_of = Edit {
+                w,
+                h,
+                bgra: &mut frame.layers[top].bgra,
+                touch: None,
+            };
+            match kept {
+                Some(rects) => {
+                    for rect in rects {
+                        palette::snap(&mut edit_of, rect, palette);
+                    }
+                }
+                None => {
+                    palette::snap(&mut edit_of, Rect::new(0, 0, w, h), palette);
+                }
+            }
         }
         touched
     }
@@ -1105,8 +1147,24 @@ impl Document {
         Ok(Frame::from_image(&self.source, name)?)
     }
 
-    /// Adds `frame` after the other frames; its place among them.
+    /// Adds `frame` after the other frames; its place among them. In the indexed mode the frame shows the
+    /// palette's colours from the first.
     pub fn add_frame(&mut self, mut frame: Frame) -> usize {
+        if self.indexed && let Some(palette) = self.palette.as_ref() {
+            let (w, h, rect) = (frame.w, frame.h, frame.rect());
+            if let Some(layer) = frame.layers.last_mut() {
+                palette::snap(
+                    &mut Edit {
+                        w,
+                        h,
+                        bgra: &mut layer.bgra,
+                        touch: None,
+                    },
+                    rect,
+                    palette,
+                );
+            }
+        }
         let index = self.frames.len();
         self.frame_changing(index);
         frame.version = self.fresh_version();
@@ -1325,6 +1383,87 @@ impl Document {
         self.dirty
     }
 
+    // The palette. What is written in a frame shows the palette's colours while the document is indexed; the
+    // palette itself changes no pixel until a frame is taken to it.
+
+    /// The palette of `source`, kept to `limit` colours: what export shows of the slices, one at a time, or what
+    /// the top layer of each frame shows. Nothing in the document stands otherwise.
+    pub fn palette_of(&self, source: Source, limit: usize) -> Palette {
+        let mut tally = Tally::default();
+        match source {
+            Source::Sheet => {
+                for (index, slice) in self.slices.iter().enumerate() {
+                    let picture = export::picture(
+                        &self.source,
+                        &self.background,
+                        slice.rect,
+                        self.key_box(index),
+                    );
+                    tally.count(pixels(&picture.bgra));
+                }
+            }
+            Source::Frames => {
+                for frame in &self.frames {
+                    if let Some(layer) = frame.top() {
+                        tally.count(pixels(&layer.bgra));
+                    }
+                }
+            }
+        }
+        tally.palette(limit)
+    }
+
+    /// Makes `palette` the palette from now on. In the indexed mode every frame is taken to its colours. How
+    /// many pixels changed.
+    pub fn set_palette(&mut self, palette: Palette) -> usize {
+        self.palette = Some(palette);
+        self.dirty = Rect::default();
+        if self.indexed {
+            self.snap_all()
+        } else {
+            0
+        }
+    }
+
+    /// Extracts the palette of `source` and makes it the palette. How many colours it holds.
+    pub fn extract_palette(&mut self, source: Source, limit: usize) -> usize {
+        let palette = self.palette_of(source, limit);
+        let kept = palette.len();
+        self.set_palette(palette);
+        kept
+    }
+
+    /// Whether the frames show the palette's colours alone from now on. Turning it on takes every frame to the
+    /// nearest of them, and takes nothing to turn on to without a palette: then it stands as it stood. Whether
+    /// it stands as asked.
+    pub fn set_indexed(&mut self, on: bool) -> bool {
+        if on && self.palette.as_ref().is_none_or(|palette| palette.is_empty()) {
+            return false;
+        }
+        self.indexed = on;
+        self.dirty = Rect::default();
+        if on {
+            self.snap_all();
+        }
+        true
+    }
+
+    /// Takes every frame to the palette's colours. How many pixels changed. The step under way keeps what stood.
+    fn snap_all(&mut self) -> usize {
+        let Some(palette) = self.palette.clone() else {
+            return 0;
+        };
+        let mut changed = 0;
+        let mut dirty = Rect::default();
+        for index in 0..self.frames.len() {
+            let rect = self.frames[index].rect();
+            let touched = self.edit(index, |edit| changed += palette::snap(edit, rect, &palette));
+            dirty = dirty.union(touched);
+        }
+        self.dirty = dirty;
+        changed
+    }
+
     // Animations. Each moment of one shows a frame by its place among the frames. An edit of them changes no
     // pixel; what the canvas shows of one follows from what it is asked to show.
 
@@ -1520,6 +1659,7 @@ impl Snapshot {
             slices: document.slices.clone(),
             ignored: document.ignored.clone(),
             selection: document.selection.clone(),
+            indexed: document.indexed,
         }
     }
 
@@ -1530,6 +1670,7 @@ impl Snapshot {
             || self.slices != document.slices
             || self.ignored != document.ignored
             || self.selection != document.selection
+            || self.indexed != document.indexed
     }
 }
 
@@ -1546,6 +1687,8 @@ mod tests {
         colour::Colour,
         export,
         frame::Frame,
+        paint,
+        palette::{self, Palette, Source},
         rect::Rect,
         slicer::{SliceParams, SliceRun},
         testkit::{self, INK, KEY, PAPER},
@@ -2676,5 +2819,238 @@ mod tests {
         if !cfg!(debug_assertions) {
             assert!(took < std::time::Duration::from_secs(1), "{took:?}");
         }
+    }
+
+    // The palette.
+
+    /// A blue no sample wears, to write in a frame.
+    const BLUE: Colour = Colour::rgb(0x00, 0x00, 0xFF);
+
+    /// `document()` with a pixel of the paper's colour walled into the first frame and one of red in the second:
+    /// colours the sprites wear.
+    fn wearing() -> Document {
+        let mut image = sheet();
+        testkit::fill(&mut image, Rect::new(4, 4, 1, 1), PAPER);
+        testkit::fill(&mut image, Rect::new(FRAMES[1].x + 2, FRAMES[1].y + 2, 1, 1), RED);
+        let background = Background::detect(&image).expect("a background");
+        Document::sliced(Arc::new(image), background, SliceParams::default()).expect("a document")
+    }
+
+    /// `wearing()` with a frame of each of its first two slices.
+    fn wearing_two() -> Document {
+        let mut document = wearing();
+        for (index, name) in [(0usize, "first"), (1, "second")] {
+            document.checkpoint();
+            let frame = document.frame_from_slice(index, name.into()).expect("a frame");
+            document.add_frame(frame);
+        }
+        document
+    }
+
+    /// The colours of the document's palette.
+    fn colours(document: &Document) -> Option<Vec<Colour>> {
+        document.palette.as_ref().map(|palette| palette.colours.clone())
+    }
+
+    #[test]
+    fn the_palette_of_the_sheet_is_what_export_shows_and_of_the_frames_what_they_show() {
+        let mut document = wearing();
+        assert!(document.palette.is_none() && !document.indexed, "nothing extracted, not indexed");
+
+        // The sheet: the ink, the paper's colour where a sprite wears it inside its frame, and the red. Not the
+        // key colour, nor the paper between the frames.
+        let sheet = document.palette_of(Source::Sheet, palette::MOST);
+        assert_eq!(sheet.colours, [INK, PAPER, RED]);
+        assert_eq!(sheet.found, 3);
+        assert_eq!(
+            document.palette_of(Source::Sheet, 2).colours,
+            [INK, PAPER],
+            "kept to two"
+        );
+        assert!(document.palette.is_none(), "looking changes nothing");
+        assert!(!document.can_undo());
+
+        assert_eq!(document.extract_palette(Source::Sheet, palette::MOST), 3);
+        assert_eq!(colours(&document), Some(vec![INK, PAPER, RED]));
+        assert!(!document.can_undo(), "no pixel changed, so there is no step");
+        assert_eq!(document.dirty, Rect::default());
+
+        // With no frame there is no colour of the frames.
+        assert!(document.palette_of(Source::Frames, palette::MOST).is_empty());
+
+        // A frame of each of the first two slices: the first wears the paper's colour, the second the red.
+        document.checkpoint();
+        let first = document.frame_from_slice(0, "first".into()).expect("a frame");
+        document.add_frame(first);
+        document.checkpoint();
+        let second = document.frame_from_slice(1, "second".into()).expect("a frame");
+        document.add_frame(second);
+        let frames = document.palette_of(Source::Frames, palette::MOST);
+        assert_eq!(frames.colours, [INK, PAPER, RED], "the ink thirty times, and each other once");
+        assert_eq!(frames.found, 3);
+        assert_eq!(document.extract_palette(Source::Frames, palette::MOST), 3);
+
+        // What is painted in a frame is a colour of the frames from then on.
+        document.checkpoint();
+        document.line(1, (0, 0), (9, 0), BLUE, None);
+        assert_eq!(document.extract_palette(Source::Frames, palette::MOST), 4);
+        assert_eq!(colours(&document), Some(vec![INK, BLUE, PAPER, RED]));
+        assert_eq!(
+            document.extract_palette(Source::Frames, 3),
+            3,
+            "kept to three: the colours are cut apart"
+        );
+        assert_eq!(document.palette.as_ref().map(|palette| palette.found), Some(4));
+    }
+
+    #[test]
+    fn turning_on_the_indexed_mode_takes_every_frame_to_the_palette_and_is_one_step() {
+        let mut document = wearing_two();
+        // A colour no palette holds, four pixels of it over what showed nothing in the second frame.
+        document.checkpoint();
+        document.line(1, (0, 0), (3, 0), BLUE, None);
+        document.checkpoint();
+        let before: Vec<Vec<u8>> = (0..2).map(|index| top(&document, index)).collect();
+
+        // With no palette to show the colours of, the mode does not come on.
+        assert!(!document.set_indexed(true));
+        assert!(!document.indexed);
+        assert_eq!(top(&document, 1), before[1]);
+        document.extract_palette(Source::Sheet, palette::MOST);
+        assert_eq!(document.extract_palette(Source::Frames, 1), 1);
+        assert_eq!(colours(&document), Some(vec![INK]), "one colour, the ink");
+        assert!(!document.indexed, "extracting is not turning on");
+        assert_eq!((0..2).map(|index| top(&document, index)).collect::<Vec<_>>(), before);
+
+        assert!(document.set_indexed(true));
+        assert!(document.indexed);
+        assert!(document.can_undo(), "the taking of the frames is a step under way");
+        assert_eq!(
+            document.dirty,
+            Rect::new(0, 0, 10, 8),
+            "both frames were written in, each over its whole frame"
+        );
+        document.checkpoint();
+        for index in 0..2 {
+            assert!(
+                top(&document, index)
+                    .chunks_exact(4)
+                    .all(|pixel| pixel[3] == 0 || pixel == INK.0),
+                "frame {index} shows the ink alone"
+            );
+        }
+        assert_eq!(at(&document, 2, 2), INK.0, "the paper's colour went with the rest");
+
+        // One step back: the pixels as they stood, and the mode off with them.
+        assert!(document.undo());
+        assert!(!document.indexed);
+        assert_eq!((0..2).map(|index| top(&document, index)).collect::<Vec<_>>(), before);
+        assert!(document.redo());
+        assert!(document.indexed);
+        assert_ne!(top(&document, 1), before[1]);
+
+        // Turning it off changes no pixel, and is a step.
+        document.checkpoint();
+        let snapped: Vec<Vec<u8>> = (0..2).map(|index| top(&document, index)).collect();
+        assert!(document.set_indexed(false));
+        assert!(!document.indexed);
+        assert_eq!((0..2).map(|index| top(&document, index)).collect::<Vec<_>>(), snapped);
+        assert!(document.undo());
+        assert!(document.indexed, "on again with the step");
+
+        // An empty palette is none to show the colours of.
+        document.palette = Some(Palette::of([paint::CLEAR; 3].into_iter(), palette::MOST));
+        assert!(document.set_indexed(false));
+        assert!(!document.set_indexed(true));
+    }
+
+    #[test]
+    fn in_the_indexed_mode_whatever_is_written_in_a_frame_shows_the_palette_s_colours() {
+        let mut document = framed();
+        document.set_palette(Palette::of([INK.0, RED.0].into_iter(), palette::MOST));
+        assert_eq!(colours(&document), Some(vec![INK, RED]), "as many each, the lesser colour first");
+        assert!(document.set_indexed(true));
+        assert_eq!(document.dirty, Rect::default(), "the frame showed the ink already");
+        document.checkpoint();
+        let before = top(&document, 0);
+
+        // A colour near the red, written with the pencil, shows the red.
+        document.line(0, (0, 0), (9, 0), Colour::rgb(0xF0, 0x10, 0x10), None);
+        assert_eq!(at(&document, 0, 0), RED.0);
+        assert_eq!(at(&document, 5, 0), RED.0);
+        // The fill writes a colour near the ink's over what showed nothing, and the ink shows.
+        document.fill(0, (0, 7), Colour::rgb(0x21, 0x3F, 0x82), None);
+        assert_eq!(at(&document, 0, 7), INK.0);
+        assert_eq!(at(&document, 9, 7), INK.0);
+        assert!(top(&document, 0)
+            .chunks_exact(4)
+            .all(|pixel| pixel == RED.0 || pixel == INK.0));
+        // The eraser leaves nothing, and nothing is no colour to take.
+        document.erase(0, (0, 0), (0, 0), None);
+        assert_eq!(at(&document, 0, 0), paint::CLEAR);
+
+        // What the step wrote goes back as it stood, and comes again as it was taken.
+        assert!(document.undo());
+        assert_eq!(top(&document, 0), before);
+        assert!(document.redo());
+        assert_eq!(at(&document, 0, 0), paint::CLEAR);
+        assert_eq!(at(&document, 1, 0), RED.0);
+        assert_eq!(at(&document, 0, 7), INK.0);
+        document.checkpoint();
+
+        // A frame that joins the document shows the palette's colours from the first.
+        let mut stray = document.frame_from_slice(0, "stray".into()).expect("a frame");
+        stray.layers[0].bgra[0..4].copy_from_slice(&Colour::rgb(0x30, 0x50, 0x90).0);
+        let index = document.add_frame(stray);
+        assert_eq!(top(&document, index)[0..4], INK.0[..]);
+        // One that joins while the document is not indexed keeps what it came with.
+        assert!(document.set_indexed(false));
+        let free = document.add_frame(document.frame_from_slice(0, "free".into()).expect("a frame"));
+        assert_eq!(top(&document, free)[0..4], [0xFF, 0x00, 0xFF, 0][..], "the key colour, showing nothing");
+
+        // After the step has taken the frame whole, as turning it does, what is written is taken to the palette
+        // still, and the whole frame may be.
+        assert!(document.set_indexed(true));
+        document.checkpoint();
+        let stood = document.frames[0].clone();
+        document.rotate(0, 1);
+        document.line(0, (0, 0), (7, 0), Colour::rgb(0xF0, 0x10, 0x10), None);
+        assert_eq!(at(&document, 0, 0), RED.0);
+        assert!(document.undo());
+        assert_eq!(document.frames[0].layers, stood.layers, "the pixels before the step");
+        assert!(document.redo());
+        assert_eq!(at(&document, 0, 0), RED.0);
+    }
+
+    #[test]
+    fn a_palette_the_indexed_document_takes_up_takes_the_frames_with_it() {
+        let mut document = framed();
+        document.set_palette(Palette::of([INK.0, RED.0].into_iter(), palette::MOST));
+        assert!(document.set_indexed(true));
+        document.checkpoint();
+        document.line(0, (0, 0), (9, 0), RED, None);
+        document.checkpoint();
+        let before = top(&document, 0);
+
+        // The palette narrows to the ink: the red line goes with it, as a step.
+        assert_eq!(document.extract_palette(Source::Sheet, 1), 1);
+        assert!(document.can_undo());
+        assert_eq!(at(&document, 0, 0), INK.0);
+        assert_eq!(document.dirty, document.frames[0].rect());
+        assert!(document.undo());
+        assert_eq!(top(&document, 0), before);
+        assert!(document.redo());
+        assert_eq!(at(&document, 0, 0), INK.0);
+        let redone = top(&document, 0);
+
+        // Outside the indexed mode a new palette changes no pixel, and is no step.
+        assert!(document.set_indexed(false));
+        document.checkpoint();
+        let steps = document.undo.len();
+        assert_eq!(document.extract_palette(Source::Sheet, palette::MOST), 1);
+        assert_eq!(colours(&document), Some(vec![INK]));
+        document.checkpoint();
+        assert_eq!(document.undo.len(), steps, "nothing to undo");
+        assert_eq!(top(&document, 0), redone);
     }
 }
