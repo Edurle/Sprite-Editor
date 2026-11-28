@@ -12,10 +12,12 @@ use std::{
 
 use super::{
     SheetImage,
+    animation::{self, Animation},
     background::Background,
     document::Document,
     export::{self, ExportOptions, FrameSize, SheetName},
     frame::Frame,
+    reel,
     slicer::{self, SliceParams, SliceRun},
 };
 
@@ -265,4 +267,57 @@ fn the_samples_frames_save_as_they_show() {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&exports);
     }
+}
+
+/// The walk among the first slices of Blue Mary writes as a GIF and as a strip, which read back as they were
+/// written: a frame for each moment, each for its time, on the stage.
+#[test]
+fn the_sample_walk_writes_as_a_gif_and_a_strip() {
+    let Some(blue) = sheet("Blue Mary") else {
+        return;
+    };
+    let background = Background::detect(&blue).expect("a background");
+    let mut document =
+        Document::sliced(Arc::new(blue), background, SliceParams::default()).expect("a document");
+    // The first thirteen slices: a stand, and the walk after it.
+    let stem = "Blue Mary";
+    let mut frames = Vec::new();
+    for index in 0..13 {
+        let name = export::name_of(&document.slices, index, export::DEFAULT_TEMPLATE, stem)
+            .expect("a name");
+        let frame = document
+            .frame_from_slice(index, name)
+            .expect("a frame");
+        frames.push(document.add_frame(frame));
+    }
+    document.checkpoint();
+    let at = document
+        .add_animation(
+            Animation::new("Blue Mary walk", frames, animation::DEFAULT_MS)
+                .expect("an animation"),
+        )
+        .expect("an animation");
+
+    let started = Instant::now();
+    let reel = reel::Reel::of(&document, at).expect("a reel");
+    let taken = started.elapsed();
+    let dir = std::env::temp_dir().join(format!("sprite-core-sample-walk-{}", std::process::id()));
+    let gif = dir.join("walk.gif");
+    reel::write_gif(&reel, &gif).expect("written");
+    let strip = reel::write_strip(&reel, &dir).expect("written");
+    let (w, h) = (reel.moments[0].picture.w, reel.moments[0].picture.h);
+    println!(
+        "sample: Blue Mary, {taken:?} to take the reel, {:?} to write {} moments as a GIF and a strip, {w} x {h} each, {} bytes of GIF",
+        started.elapsed() - taken,
+        reel.len(),
+        std::fs::metadata(&gif).expect("the file").len()
+    );
+
+    let back = reel::read(&gif).expect("read back");
+    assert_eq!(back.ms, vec![animation::DEFAULT_MS; 13]);
+    assert_eq!(back.size, (80, 112), "the widest and the tallest of the frames");
+    assert!(back.repeat);
+    let strip = SheetImage::load(&strip.png).expect("a PNG");
+    assert_eq!((strip.w, strip.h), (80 * 13, 112));
+    let _ = std::fs::remove_dir_all(&dir);
 }

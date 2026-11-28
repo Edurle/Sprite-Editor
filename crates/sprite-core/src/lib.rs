@@ -12,6 +12,7 @@ pub mod export;
 pub mod frame;
 pub mod image;
 pub mod paint;
+pub mod reel;
 pub mod rect;
 pub mod slicer;
 pub mod tiles;
@@ -25,6 +26,7 @@ pub use export::{DEFAULT_TEMPLATE, ExportOptions, FrameSize};
 pub use frame::Frame;
 pub use image::SheetImage;
 pub use rect::Rect;
+pub use reel::Reel;
 pub use slicer::{Slice, SliceMode, SliceParams, SliceRun};
 pub use viewport::Viewport;
 
