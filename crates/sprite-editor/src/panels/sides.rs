@@ -5,12 +5,12 @@ use ely_core::{
     forms::TextInput,
     layout::{Panel, ScrollArea, h_stack, v_stack},
     menus::{Menu, MenuItem, SearchableMenu},
-    primitives::IconName,
+    primitives::{IconName, Tooltip},
     theme::ControlSize,
 };
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Window,
-    div,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 use sprite_core::Document;
 
@@ -313,7 +313,13 @@ fn listing(
         .into_any_element()
 }
 
-/// Four buttons, the slices, the frames, the animations and the palette; the one on show is marked.
+/// Four buttons, the slices, the frames, the animations and the palette; the one on show is marked. Each as
+/// wide as its name and no wider, sharing what is left alike: alike from the start, the longer names were cut
+/// short in English, where the column is 280 points. Narrower than the four names, they give way together,
+/// and each says its whole name while the pointer is over it.
+///
+/// The button is not told to fill its wrapper: a width in per cent has no width of its own to size the wrapper
+/// by, and the wrappers come out alike after all.
 fn switcher(list: List, cx: &mut Context<Editor>) -> gpui::Div {
     let (to_slices, to_frames, to_animations, to_palette) = (
         clicked_value(cx, Editor::show_list),
@@ -321,9 +327,11 @@ fn switcher(list: List, cx: &mut Context<Editor>) -> gpui::Div {
         clicked_value(cx, Editor::show_list),
         clicked_value(cx, Editor::show_list),
     );
+    // Close together and close to the panel's edges: the four names in English fill a 280-point column as it
+    // is, and the names are set a little heavier than they measure.
     h_stack()
-        .gap_1()
-        .p_2()
+        .gap_0p5()
+        .px_1()
         .child(toggle(
             "list-slices",
             i18n::text(cx, "slice.tab"),
@@ -358,23 +366,29 @@ fn switcher(list: List, cx: &mut Context<Editor>) -> gpui::Div {
         ))
 }
 
-/// One side of a choice, marked when it is the one on show.
+/// One side of a choice, marked when it is the one on show, saying its whole name while the pointer is over it.
 fn toggle(
     id: &'static str,
     name: SharedString,
     on: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    wrap(
-        Button::new(id, name)
-            .variant(if on {
-                ButtonVariant::Secondary
-            } else {
-                ButtonVariant::Ghost
-            })
-            .size(ControlSize::Sm)
-            .full_width()
-            .on_click(on_click),
-    )
-    .into_any_element()
+    let whole = name.clone();
+    div()
+        .id((ElementId::from(id), "tip"))
+        .tooltip(Tooltip::text(whole))
+        .debug_selector(move || format!("{id}-tab"))
+        .flex_auto()
+        .min_w_0()
+        .child(
+            Button::new(id, name)
+                .variant(if on {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .size(ControlSize::Sm)
+                .on_click(on_click),
+        )
+        .into_any_element()
 }

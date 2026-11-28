@@ -49,6 +49,64 @@ pub struct Settings {
     pub right: Column,
 }
 
+/// What stands between a file's name and its folder in a list of the files opened last.
+const FOLDER_AFTER: &str = " — ";
+
+/// How many names of a folder are said at most; deeper than that, only its last ones are.
+const NAMED: usize = 3;
+
+/// How a file is called in a list of those opened last: its name, and its folder after it, so that two of one
+/// name in different folders are told apart. The home folder is `~`; a folder deeper than [`NAMED`] names
+/// keeps its last ones, with `…` for what is above them.
+pub fn labelled(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+    let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty()) else {
+        return name;
+    };
+    // Whether the folder is the home folder or under it, and the names that make it up from there.
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute());
+    let (under_home, names) = match home.as_ref().and_then(|home| folder.strip_prefix(home).ok()) {
+        Some(rest) => (true, rest.components().collect::<Vec<_>>()),
+        None => (false, folder.components().collect::<Vec<_>>()),
+    };
+    let shown: Vec<&std::ffi::OsStr> = names
+        .iter()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(*name),
+            _ => None,
+        })
+        .collect();
+    let said = match shown.len() {
+        // The home folder itself, or a root: nothing more to say.
+        0 if under_home => "~".to_string(),
+        0 => folder.display().to_string(),
+        _ => {
+            let last: Vec<String> = shown
+                .iter()
+                .rev()
+                .take(NAMED)
+                .rev()
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect();
+            let mut said = last.join("/");
+            if shown.len() > last.len() {
+                said = format!("…/{said}");
+            }
+            match under_home {
+                true => format!("~/{said}"),
+                // A folder from the root: the root's own sign, unless only its tail is shown.
+                false if folder.is_absolute() && shown.len() == last.len() => format!("/{said}"),
+                false => said,
+            }
+        }
+    };
+    format!("{name}{FOLDER_AFTER}{said}")
+}
+
 impl Settings {
     /// Puts `path` first among the recent files, wherever it stood among them, and lets the oldest go past
     /// [`RECENT`].
@@ -116,11 +174,11 @@ pub fn system_locale() -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::{
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::atomic::{AtomicU32, Ordering},
     };
 
-    use super::{COLUMN, RECENT, Column, Settings};
+    use super::{COLUMN, FOLDER_AFTER, Column, RECENT, Settings, labelled};
 
     /// A path for a scratch file; each call gives a new name.
     fn scratch() -> PathBuf {
@@ -190,6 +248,31 @@ mod tests {
         std::fs::write(&path, "{}").expect("write");
         assert_eq!(Settings::load_from(&path), Settings::default());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_file_is_called_by_its_name_and_its_folder() {
+        let home = std::env::var("HOME").expect("a home folder");
+        let under: PathBuf = [home.as_str(), "a", "b"].iter().collect();
+        assert_eq!(labelled(&under.join("one.png")), format!("one.png{FOLDER_AFTER}~/a/b"));
+        assert_eq!(
+            labelled(&under.join("c").join("d").join("e").join("one.png")),
+            format!("one.png{FOLDER_AFTER}~/…/c/d/e"),
+            "four names deep: the last three, and what is above them unsaid"
+        );
+        assert_eq!(
+            labelled(&Path::new(&home).join("one.png")),
+            format!("one.png{FOLDER_AFTER}~")
+        );
+        // Not under the home folder: from the root, and deep down only its last two names.
+        assert_eq!(labelled(Path::new("/tmp/one.png")), format!("one.png{FOLDER_AFTER}/tmp"));
+        assert_eq!(labelled(Path::new("/tmp/a/b/one.png")), format!("one.png{FOLDER_AFTER}/tmp/a/b"));
+        assert_eq!(labelled(Path::new("/tmp/a/b/c/one.png")), format!("one.png{FOLDER_AFTER}…/a/b/c"));
+        assert_eq!(labelled(Path::new("/one.png")), format!("one.png{FOLDER_AFTER}/"), "the root itself");
+        // Two of one name are told apart; a file said by its name alone is as it was.
+        assert_ne!(labelled(Path::new("/tmp/a/one.png")), labelled(Path::new("/tmp/b/one.png")));
+        assert_eq!(labelled(Path::new("one.png")), "one.png");
+        assert_eq!(labelled(Path::new("")), "");
     }
 
     #[test]

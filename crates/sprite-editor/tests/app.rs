@@ -12,7 +12,10 @@ use std::{
     },
 };
 
-use ely_core::{primitives::Severity, theme::ActiveTheme};
+use ely_core::{
+    primitives::Severity,
+    theme::{ActiveTheme, TextSize},
+};
 use gpui::{
     Context, point, px, CursorStyle, Decorations, Entity, ExternalPaths, FileDropEvent, Modifiers,
     MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, Tiling, VisualTestContext, size,
@@ -27,7 +30,7 @@ use sprite_editor::{
     canvas::{Canvas, Tool},
     i18n,
     panels::{columns::Side, thumbs::Thumbs},
-    settings::{Column, Settings},
+    settings::{Column, Settings, labelled},
 };
 use sprite_core::{palette::Source, reel};
 
@@ -4241,3 +4244,219 @@ fn the_columns_and_the_window_open_as_they_were_left(cx: &mut TestAppContext) {
     let _ = std::fs::remove_file(path);
 }
 
+/// How wide `text` sets at the size of a small control's name.
+fn said_wide(cx: &mut VisualTestContext, text: &str) -> Pixels {
+    cx.update(|window, cx| {
+        let size = cx.theme().text_size(TextSize::Sm).to_pixels(window.rem_size());
+        ely_core::typography::text_width(text, size, window)
+    })
+}
+
+/// The tabs: their buttons' names as the checks find them, their words, and the lists they stand for.
+const TABS: [(&str, &str, List); 4] = [
+    ("list-slices-tab", "slice.tab", List::Slices),
+    ("list-frames-tab", "frames.tab", List::Frames),
+    ("list-animations-tab", "anim.tab", List::Animations),
+    ("list-palette-tab", "palette.tab", List::Palette),
+];
+
+/// The rows of a four-moment timeline, as the checks find them.
+const ROWS: [&str; 4] = ["moment-0", "moment-1", "moment-2", "moment-3"];
+
+/// What a tab needs to say its name whole: the name, the padding of a small button, and a little for its
+/// weight.
+fn tab_needs(cx: &mut VisualTestContext, key: &str) -> (String, Pixels) {
+    let said: String = cx.read(|cx| i18n::text(cx, key).to_string());
+    let width = said_wide(cx, &said) + px(19.0);
+    (said, width)
+}
+
+#[gpui::test]
+fn the_tabs_change_the_list_and_each_is_as_wide_as_its_name(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "tabs.png");
+    for (id, _, list) in TABS {
+        draw(cx);
+        let tab = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} is laid out"));
+        cx.simulate_click(tab.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(editor.read_with(cx, |editor, _| editor.listing()), list, "{id}");
+    }
+    // In a column with room for the four names, each is whole, and each is as wide as its own name: the
+    // widest-named tab wider than the narrowest-named by what their names differ, and no more. English has
+    // the longest names; Chinese follows.
+    for language in 0..2 {
+        let needs: Vec<Pixels> = TABS.iter().map(|(_, key, _)| tab_needs(cx, key).1).collect();
+        // What the row takes beyond the tabs: the column's padding and border, the row's padding, the gaps.
+        let room: f32 = needs.iter().map(|need| f32::from(*need)).sum::<f32>() + 39.0 + 60.0;
+        let path = sheet(&format!("tabs-{language}.png"), 40, 20);
+        let (_wide, cx) = keeping(
+            cx,
+            args(&path, None),
+            Settings {
+                right: Column {
+                    open: true,
+                    width: room.min(520.0),
+                },
+                ..Settings::default()
+            },
+            &scratch(&format!("tabs-{language}.json")),
+        );
+        cx.run_until_parked();
+        draw(cx);
+        let column = cx.debug_bounds("right-column").expect("the right column");
+        let widths: Vec<Pixels> = TABS
+            .iter()
+            .map(|(id, _, _)| cx.debug_bounds(id).expect("a tab").size.width)
+            .collect();
+        for (((id, key, _), width), need) in TABS.iter().zip(&widths).zip(&needs) {
+            let (said, _) = tab_needs(cx, key);
+            assert!(width >= need, "{said:?} needs {need:?} and has {width:?}");
+            assert!(cx.debug_bounds(id).expect("a tab").right() <= column.right() - px(12.0));
+        }
+        // In English, where the names are set in the font of the test itself, the widest-named tab is wider
+        // than the narrowest-named by what their names differ by, and no more. The Chinese names are set in
+        // whatever the test has for them, and are only held to be whole.
+        if language == 0 {
+            let (wide, narrow) = (*needs.iter().max().unwrap(), *needs.iter().min().unwrap());
+            let (wide_at, narrow_at) = (
+                needs.iter().position(|need| *need == wide).unwrap(),
+                needs.iter().position(|need| *need == narrow).unwrap(),
+            );
+            assert!(
+                ((widths[wide_at] - widths[narrow_at]) - (wide - narrow)).abs() <= px(1.5),
+                "as wide as their names: {:?} against {:?}",
+                widths[wide_at],
+                widths[narrow_at]
+            );
+        }
+        let _ = std::fs::remove_file(path);
+        cx.update(|window, cx| editor.update(cx, |editor, cx| editor.toggle_language(window, cx)));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn in_a_column_narrower_than_their_names_the_tabs_give_way_together(cx: &mut TestAppContext) {
+    let path = sheet("narrow.png", 40, 20);
+    let (_editor, cx) = keeping(
+        cx,
+        args(&path, None),
+        Settings {
+            right: Column {
+                open: true,
+                width: 200.0,
+            },
+            ..Settings::default()
+        },
+        &scratch("narrow.json"),
+    );
+    cx.run_until_parked();
+    draw(cx);
+    let column = cx.debug_bounds("right-column").expect("the right column");
+    assert_eq!(column.size.width, px(200.0));
+    let mut right = column.left();
+    for (id, _, _) in TABS {
+        let tab = cx.debug_bounds(id).expect("a tab");
+        assert!(tab.left() >= right, "{id} does not stand over the one before it");
+        assert!(tab.right() <= column.right(), "{id} stays in the column: {tab:?} in {column:?}");
+        right = tab.right();
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// An editor with a frame of each slice and an animation, every name as long as a file torn from a sheet's
+/// own long name, the animation on show.
+fn long_named<'a>(cx: &'a mut TestAppContext, name: &str) -> (Entity<Editor>, &'a mut VisualTestContext) {
+    let (editor, cx) = opened(cx, name, 8.0);
+    let long = "Neo Geo _ NGCD - The King of Fighters 2000 - Fighters - Blue Mary_";
+    cx.cx.update(|cx| {
+        let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+        doc.update(cx, |doc, cx| {
+            for index in 0..3 {
+                doc.checkpoint();
+                let frame = doc.frame_from_slice(index, format!("{long}{index:04}")).expect("a frame");
+                doc.add_frame(frame);
+            }
+            doc.checkpoint();
+            doc.add_animation(Animation::new(format!("{long}walk"), [0, 1, 2, 1], 100).expect("an animation"))
+                .expect("an animation");
+            cx.notify();
+        });
+        editor.update(cx, |editor, cx| editor.show_animation(0, cx));
+    });
+    cx.run_until_parked();
+    draw(cx);
+    (editor, cx)
+}
+
+/// Whether the column right of the canvas keeps its width and its margin with names as long as they come.
+fn check_long_names(client: bool, cx: &mut TestAppContext) {
+    let (_editor, cx) = long_named(cx, &format!("long-{client}.png"));
+    if client {
+        bare_window(true, cx);
+    }
+    draw(cx);
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let inset = cx.update(|window, _| window.client_inset().unwrap_or(px(0.0)));
+    let column = cx.debug_bounds("right-column").expect("the right column");
+    assert_eq!(column.size.width, px(280.0), "as wide as it opens, whatever the names");
+    // Within the line a desktop that leaves the window bare draws round it.
+    assert!(
+        (column.right() - (viewport.width - inset)).abs() <= px(1.0),
+        "its margin kept at the window's edge: {} of {}",
+        column.right(),
+        viewport.width - inset
+    );
+    for (at, name) in ROWS.iter().enumerate() {
+        let row = cx.debug_bounds(name).expect("a row of the timeline");
+        assert!(
+            row.left() >= column.left() + px(12.0) && row.right() <= column.right() - px(12.0),
+            "the row {at} lies within the column's padding: {row:?} in {column:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn a_long_frame_name_neither_widens_the_column_nor_costs_it_its_margin(cx: &mut TestAppContext) {
+    check_long_names(false, cx);
+}
+
+#[gpui::test]
+fn a_long_frame_name_neither_widens_the_column_on_a_window_the_desktop_leaves_bare(cx: &mut TestAppContext) {
+    check_long_names(true, cx);
+}
+
+#[gpui::test]
+fn the_welcome_page_lists_the_files_opened_last_and_opens_the_one_asked_for(cx: &mut TestAppContext) {
+    // Two files of one name in different folders: told apart by the folder said under the name.
+    let (one, two) = (scratch("one"), scratch("two"));
+    std::fs::create_dir_all(&one).expect("a folder");
+    std::fs::create_dir_all(&two).expect("another");
+    let first = one.join("same.png");
+    let second = two.join("same.png");
+    let drawn = framed("same.png");
+    std::fs::copy(&drawn, &first).expect("a sheet");
+    std::fs::copy(&first, &second).expect("the sheet again");
+    let (editor, cx) = keeping(
+        cx,
+        Args::default(),
+        Settings {
+            recent: vec![first.clone(), second.clone()],
+            ..Settings::default()
+        },
+        &scratch("welcome.json"),
+    );
+    draw(cx);
+    assert!(cx.debug_bounds("welcome-recent-0").is_some() && cx.debug_bounds("welcome-recent-1").is_some());
+    assert_eq!(labelled(&first), format!("same.png — {}", one.display()));
+    assert_ne!(labelled(&first), labelled(&second), "two of one name, called apart");
+    // The second one opens, and is the one in the second folder.
+    let at = cx.debug_bounds("welcome-recent-1").expect("the second").center();
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(standing(&editor, cx).0, Some(Opened::Sheet(second)));
+    let _ = std::fs::remove_dir_all(one);
+    let _ = std::fs::remove_dir_all(two);
+    let _ = std::fs::remove_dir_all(drawn.parent().unwrap());
+}

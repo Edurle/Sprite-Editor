@@ -219,13 +219,12 @@ fn recent(
     let editor = cx.weak_entity();
     let mut menu = Menu::new();
     for path in &bar.recent {
-        let name = path
-            .file_name()
-            .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+        // By its name, with its folder after it: two of one name are told apart.
+        let said = crate::settings::labelled(path);
         let to = path.clone();
         let editor = editor.clone();
         menu = menu.item(
-            MenuItem::new(name)
+            MenuItem::new(said)
                 .icon(IconName::FileImage)
                 .on_click(move |_, cx| {
                     let _ = editor.update(cx, |editor, cx| editor.open_path(to.clone(), cx));

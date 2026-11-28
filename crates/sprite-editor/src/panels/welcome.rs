@@ -8,11 +8,12 @@ use ely_core::{
     forms::{Input, TextInput},
     layout::v_stack,
     primitives::IconName,
-    theme::ControlSize,
-    typography::Caption,
+    theme::{ActiveTheme, ControlSize, TextSize},
+    typography::{Caption, MiddleEllipsis},
 };
 use gpui::{
-    Context, Entity, IntoElement, ParentElement, SharedString, Styled, Window, div, px, prelude::*,
+    Context, Entity, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
+    prelude::*,
 };
 
 use crate::{app::Editor, i18n};
@@ -25,25 +26,42 @@ pub fn view(
     cx: &mut Context<Editor>,
 ) -> impl IntoElement {
     let editor = cx.weak_entity();
-    // The files opened last, by their names: two of one name are told apart by where they lie, which the
-    // toolbar's list of them does not say either.
+    // The files opened last, each by its name with its folder in small print after it: two of one name are
+    // told apart by where they lie, as the toolbar's list of them says too.
+    let (muted, small) = (cx.theme().colors.fg_muted, cx.theme().text_size(TextSize::Sm));
     let mut files = v_stack().gap_1();
-    for path in recent {
+    for (at, path) in recent.iter().enumerate() {
         let name: SharedString = path
             .file_name()
             .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
+            .into();
+        let folder: SharedString = path
+            .parent()
+            .map_or_else(String::new, |folder| folder.display().to_string())
             .into();
         let id: SharedString = format!("welcome-recent-{}", path.display()).into();
         let to = path.clone();
         let editor = editor.clone();
         files = files.child(
-            Button::new(id, name)
-                .icon(IconName::FileImage)
-                .variant(ButtonVariant::Ghost)
-                .size(ControlSize::Sm)
-                .on_click(move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
-                    let _ = editor.update(cx, |editor, cx| editor.open_path(to.clone(), cx));
-                }),
+            v_stack()
+                .debug_selector(move || format!("welcome-recent-{at}"))
+                .child(
+                    Button::new(id, name)
+                        .icon(IconName::FileImage)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .on_click(move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+                            let _ = editor.update(cx, |editor, cx| editor.open_path(to.clone(), cx));
+                        }),
+                )
+                .child(
+                    div()
+                        .pl(px(30.0))
+                        .min_w_0()
+                        .text_size(small)
+                        .text_color(muted)
+                        .child(MiddleEllipsis::new(folder)),
+                ),
         );
     }
     div()

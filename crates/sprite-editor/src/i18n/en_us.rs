@@ -101,7 +101,8 @@ pub const TABLE: &[(&str, &str)] = &[
     ("export.save_frame", "Save this frame"),
     ("export.save_frames", "Save {n} frames"),
     ("error.frame_failed", "Could not make the frame: {message}"),
-    ("anim.tab", "Animations"),
+    // Short: four names share one row of the column, and the panel's title says it in full.
+    ("anim.tab", "Anims"),
     ("anim.title", "ANIMATIONS ({n})"),
     ("anim.of_frames", "Make an animation of the frames"),
     ("anim.from_slices", "From the selected slices"),
