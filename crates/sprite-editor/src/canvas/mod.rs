@@ -1,5 +1,5 @@
-//! The canvas: the sheet drawn as tiles with the slices drawn over them, with zoom, pan, tools, and a readout of
-//! the pixel under the cursor.
+//! The canvas: the sheet drawn as tiles with the slices drawn over them, or one frame of the document in its
+//! place, with zoom, pan, tools, and a readout of the pixel under the cursor.
 
 mod cache;
 mod check;
@@ -20,13 +20,15 @@ use gpui::{
     ParentElement, Pixels, Point, Render, ScrollEvent, ShapedLine, Window, black, canvas, div,
     font, point, px, size, white,
 };
-use sprite_core::{Document, Rect, SheetImage, Viewport, tiles, viewport};
+use sprite_core::{Colour, Document, Rect, SheetImage, Viewport, paint, tiles, viewport};
 
 pub use check::Verify;
 
 use crate::keys::{
     self, Delete, Deselect, NextSlice, NudgeDown, NudgeDownFar, NudgeLeft, NudgeLeftFar, NudgeRight,
-    NudgeRightFar, NudgeUp, NudgeUpFar, PrevSlice, Redo, Undo, ZoomActual, ZoomFit, ZoomIn, ZoomOut,
+    NudgeRightFar, NudgeUp, NudgeUpFar, PrevSlice, Redo, ToolEraser, ToolEllipse, ToolEyedropper,
+    ToolFill, ToolLine, ToolMarquee, ToolMove, ToolPencil, ToolRectangle, Undo, ZoomActual, ZoomFit,
+    ZoomIn, ZoomOut,
 };
 
 /// Room around a fitted sheet, in device pixels.
@@ -49,6 +51,12 @@ pub enum CanvasEvent {
         at: Point<Pixels>,
         sheet: Cursor,
     },
+    /// A key chose a tool. Whether the pointer can use it where it is, is the editor's to say.
+    Tool(Tool),
+    /// There is nothing left to step back from in the frame on show, and the editor may leave it.
+    LeaveFrame,
+    /// The frame the canvas showed is gone from the document.
+    FrameGone,
 }
 
 /// A sheet pixel and its colour.
@@ -65,6 +73,8 @@ pub struct Cursor {
 pub enum Start {
     /// Fit it to the canvas.
     Fit,
+    /// As large as the zoom steps go and still whole on the canvas, centred: its pixels stay squares.
+    Crisp,
     /// Show it at this scale, device pixels per sheet pixel, centred.
     Scale(f32),
 }
@@ -77,6 +87,22 @@ pub enum Tool {
     Select,
     /// Draws a new slice.
     New,
+    /// Draws a line of the colour, a pixel wide.
+    Pencil,
+    /// Draws a line of nothing.
+    Eraser,
+    /// Fills the pixels of one colour with the colour.
+    Fill,
+    /// Draws a straight line from where the pointer went down to where it is.
+    Line,
+    /// Draws a rectangle from where the pointer went down to where it is.
+    Rectangle,
+    /// Draws the ellipse that fills the rectangle from where the pointer went down to where it is.
+    Ellipse,
+    /// Draws a selection, a rectangle the other tools keep to.
+    Marquee,
+    /// Carries the pixels of the selection.
+    Move,
     /// Reads the colour of the pixel under the pointer.
     Eyedropper,
 }
@@ -87,7 +113,115 @@ impl Tool {
         match self {
             Tool::Select => "tool-select",
             Tool::New => "tool-new-slice",
+            Tool::Pencil => "tool-pencil",
+            Tool::Eraser => "tool-eraser",
+            Tool::Fill => "tool-fill",
+            Tool::Line => "tool-line",
+            Tool::Rectangle => "tool-rectangle",
+            Tool::Ellipse => "tool-ellipse",
+            Tool::Marquee => "tool-marquee",
+            Tool::Move => "tool-move",
             Tool::Eyedropper => "tool-eyedropper",
+        }
+    }
+
+    /// The key that puts it in hand while the canvas has the keyboard.
+    pub const fn key(self) -> Option<&'static str> {
+        match self {
+            Tool::Select | Tool::New => None,
+            Tool::Pencil => Some("b"),
+            Tool::Eraser => Some("e"),
+            Tool::Fill => Some("g"),
+            Tool::Line => Some("l"),
+            Tool::Rectangle => Some("r"),
+            Tool::Ellipse => Some("o"),
+            Tool::Marquee => Some("m"),
+            Tool::Move => Some("v"),
+            Tool::Eyedropper => Some("i"),
+        }
+    }
+
+    /// Whether the pointer uses it on the sheet.
+    pub const fn on_sheet(self) -> bool {
+        matches!(self, Tool::Select | Tool::New | Tool::Eyedropper)
+    }
+
+    /// Whether the pointer uses it on a frame.
+    pub const fn on_frame(self) -> bool {
+        !matches!(self, Tool::Select | Tool::New)
+    }
+
+    /// The tool to hold where this one does nothing, when going from where it does something: the select tool
+    /// on the sheet, the pencil on a frame.
+    pub const fn elsewhere(self) -> Tool {
+        if self.on_frame() {
+            Tool::Select
+        } else {
+            Tool::Pencil
+        }
+    }
+}
+
+/// A line, a rectangle or an ellipse from one pixel to another, as a tool draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub tool: Tool,
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+}
+
+impl Shape {
+    /// The rectangle from one corner to the pixel at `to`, whichever is up or left of the other.
+    pub fn rect(&self) -> Rect {
+        Rect::spanning(self.from.0, self.from.1, self.to.0, self.to.1)
+    }
+
+    /// The pixels it paints, drawn filled when `filled`, and off the pixels outside `clip` when there is one.
+    pub fn pixels(&self, filled: bool, clip: Option<Rect>) -> Vec<(i32, i32)> {
+        // A line's box runs from one end to the other; a shape's is the rectangle itself.
+        let rect = match self.tool {
+            Tool::Line => Rect::new(
+                self.from.0.min(self.to.0),
+                self.from.1.min(self.to.1),
+                (self.to.0 - self.from.0).abs() + 1,
+                (self.to.1 - self.from.1).abs() + 1,
+            ),
+            _ => self.rect(),
+        };
+        let mut dots = Dots {
+            size: (rect.w.max(1), rect.h.max(1)),
+            origin: (rect.x, rect.y),
+            at: Vec::new(),
+        };
+        match self.tool {
+            Tool::Line => paint::line(&mut dots, self.from, self.to, paint::CLEAR, clip),
+            Tool::Rectangle => paint::rectangle(&mut dots, self.rect(), paint::CLEAR, filled, clip),
+            _ => paint::ellipse(&mut dots, self.rect(), paint::CLEAR, filled, clip),
+        };
+        dots.at
+    }
+}
+
+/// Where a shape's pixels fall, for the canvas to draw them as it is drawn.
+struct Dots {
+    size: (i32, i32),
+    origin: (i32, i32),
+    at: Vec<(i32, i32)>,
+}
+
+impl paint::Surface for Dots {
+    fn size(&self) -> (i32, i32) {
+        self.size
+    }
+
+    fn get(&self, _: i32, _: i32) -> Option<[u8; 4]> {
+        None
+    }
+
+    fn set(&mut self, x: i32, y: i32, _: [u8; 4]) {
+        let inside = Rect::new(self.origin.0, self.origin.1, self.size.0, self.size.1).contains(x, y);
+        if inside {
+            self.at.push((x, y));
         }
     }
 }
@@ -96,6 +230,12 @@ impl Tool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub tool: Tool,
+    /// The frame to show in place of the sheet, by its place in the document's frames; `None` shows the sheet.
+    pub frame: Option<usize>,
+    /// The colour the pencil, the fill and the shapes draw in.
+    pub colour: Colour,
+    /// Whether the rectangle and the ellipse are drawn filled.
+    pub filled: bool,
     /// Show the key colour and the paper inside the frames the way export writes them: transparent.
     pub preview: bool,
     /// Mark the regions the slicer left out as too small to be a frame.
@@ -108,6 +248,9 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             tool: Tool::Select,
+            frame: None,
+            colour: Colour([0, 0, 0, 255]),
+            filled: false,
             preview: false,
             show_ignored: false,
             overlay: true,
@@ -187,6 +330,42 @@ pub enum Press {
     Pick {
         key: bool,
     },
+    /// Filled, where the pointer went down; the press is over.
+    Fill,
+    /// Draw with the pencil or the eraser from this pixel of the frame on show, which is where the stroke has
+    /// got to.
+    Stroke {
+        last: (i32, i32),
+        tool: Tool,
+    },
+    /// Draw a line, a rectangle or an ellipse from this pixel of the frame.
+    Shape {
+        from: (i32, i32),
+        tool: Tool,
+    },
+    /// Draw a selection from this pixel of the frame; `dragged` once the pointer has moved.
+    Marquee {
+        from: (i32, i32),
+        dragged: bool,
+    },
+    /// Carry the selection from this pixel of the frame; its corner stood at `corner`.
+    Carry {
+        from: (i32, i32),
+        corner: (i32, i32),
+    },
+}
+
+/// What the move tool carries: a frame's pixels cut out of it, standing with their corner at `at`.
+struct Floating {
+    pixels: sprite_core::Frame,
+    at: (i32, i32),
+}
+
+impl Floating {
+    /// Where the pixels stand, in the frame's pixels.
+    fn place(&self) -> Rect {
+        Rect::new(self.at.0, self.at.1, self.pixels.w, self.pixels.h)
+    }
 }
 
 /// `rect` with its handle `anchor` dragged to the sheet pixel `to`. An edge dragged past the one across from it
@@ -232,8 +411,10 @@ struct Painted {
     bounds: Bounds<Pixels>,
 }
 
-/// The slices as the overlay draws them, read once while a frame is laid out.
+/// What the overlay draws, read once while a frame of the window is laid out.
 struct Drawn {
+    /// What belongs to the frame on show, in place of the slices.
+    frame: Option<overlay::OnFrame>,
     slices: Vec<Rect>,
     selection: Vec<usize>,
     /// The regions too small to be frames, when they are to be marked.
@@ -246,8 +427,8 @@ struct Drawn {
     seen: Rect,
 }
 
-/// What one frame paints, and where: its tiles, the slices over them, and how the sheet stood.
-struct Frame {
+/// What one pass of the canvas paints, and where: its tiles, what is drawn over them, and how the sheet stood.
+struct Pass {
     tiles: Vec<Painted>,
     /// `None` when the sheet is drawn bare, for the screenshot check.
     drawn: Option<Drawn>,
@@ -304,6 +485,18 @@ pub struct Canvas {
     live: Option<Rect>,
     /// The slices' numbers, shaped once each and kept until the slices change.
     labels: HashMap<usize, ShapedLine>,
+    /// The frame on show in place of the sheet, by its place in the document; `None` while the sheet is on show.
+    shown: Option<usize>,
+    /// How the editor wants the next frame placed; set until the canvas shows it.
+    frame_place: Option<Start>,
+    /// Where the sheet stood when a frame took its place, to go back to.
+    sheet_view: Option<Viewport>,
+    /// What the move tool carries, while it carries it.
+    floating: Option<Floating>,
+    /// The selection in the frame on show, in its pixels.
+    marquee: Option<Rect>,
+    /// The line, rectangle or ellipse being drawn, as it stands so far.
+    shape: Option<Shape>,
 }
 
 impl EventEmitter<CanvasEvent> for Canvas {}
@@ -340,6 +533,12 @@ impl Canvas {
             hover_slice: None,
             live: None,
             labels: HashMap::new(),
+            shown: None,
+            frame_place: None,
+            sheet_view: None,
+            floating: None,
+            marquee: None,
+            shape: None,
         }
     }
 
@@ -357,7 +556,32 @@ impl Canvas {
         self.labels.clear();
         self.transparency = None;
         self.stale = Rect::default();
+        self.shown = None;
+        self.sheet_view = None;
+        self.floating = None;
+        self.marquee = None;
+        self.shape = None;
         cx.notify();
+    }
+
+    /// Shows the frame the editor asks for in place of the sheet, placed by `start` when it first comes on show.
+    pub fn show_frame(&mut self, start: Start, cx: &mut Context<Self>) {
+        if self.shown.is_none() {
+            self.frame_place = Some(start);
+        }
+        self.marquee = None;
+        self.shape = None;
+        cx.notify();
+    }
+
+    /// The frame on show in place of the sheet, if any.
+    pub fn shows_frame(&self) -> Option<usize> {
+        self.shown
+    }
+
+    /// The selection in the frame on show, in its pixels.
+    pub fn marquee(&self) -> Option<Rect> {
+        self.marquee
     }
 
     /// What the editor asked of the canvas.
@@ -378,12 +602,104 @@ impl Canvas {
         self.hover_slice
     }
 
-    /// The slices changed: what they show may have, and their numbers may be other ones.
+    /// The document changed: what the slices show may have, their numbers may be other ones, and the frame on
+    /// show may have other pixels, or be gone.
     fn slices_changed(&mut self, cx: &mut Context<Self>) {
-        self.stale = self.stale.union(self.doc.read(cx).dirty);
+        let doc = self.doc.read(cx);
+        self.stale = self.stale.union(doc.dirty);
+        if self.shown.is_some_and(|index| doc.frames.get(index).is_none()) {
+            cx.emit(CanvasEvent::FrameGone);
+        }
         self.transparency = None;
         self.labels.clear();
         cx.notify();
+    }
+
+    /// Makes the image on show the frame the editor asks for, as it stands in the document: one other than was
+    /// on show, whole, or the same one changed over `stale`. A sheet asked for goes back to where it stood.
+    ///
+    /// Called from the canvas's prepaint. Whether every tile is to be cut again.
+    fn settle_frame(&mut self, stale: Rect, cx: &mut Context<Self>) -> bool {
+        let doc = self.doc.read(cx);
+        let asked = self.options.frame;
+        let frame = asked.and_then(|index| Some((index, doc.frames.get(index)?)));
+        let Some((index, frame)) = frame else {
+            if self.shown.take().is_none() {
+                return false;
+            };
+            // Back to the sheet, where it stood.
+            self.image = Some(doc.source.clone());
+            self.floating = None;
+            self.marquee = None;
+            self.shape = None;
+            self.transparency = None;
+            self.labels.clear();
+            self.fitting = false;
+            if let Some(view) = self.sheet_view.take() {
+                self.viewport = view;
+            }
+            return true;
+        };
+        let same = self.shown == Some(index)
+            && self
+                .image
+                .as_ref()
+                .is_some_and(|image| (image.w, image.h) == (frame.w, frame.h));
+        if same {
+            if !stale.is_empty() {
+                self.refresh(stale, cx);
+            }
+            return false;
+        }
+        let image = SheetImage::from_bgra(frame.w, frame.h, doc.composite(index, frame.rect()))
+            .expect("a frame's composite is the size of the frame");
+        if self.shown.is_none() {
+            // A frame takes the sheet's place; the sheet's view is kept for going back.
+            self.sheet_view = Some(self.viewport);
+            self.place = Some(self.frame_place.take().unwrap_or(Start::Crisp));
+        } else {
+            // The same frame after another size: the zoom stays, about the middle.
+            self.viewport = self.centred(self.viewport.scale);
+        }
+        self.image = Some(Arc::new(image));
+        self.shown = Some(index);
+        self.floating = None;
+        self.transparency = None;
+        self.labels.clear();
+        true
+    }
+
+    /// Writes into the image on show what the frame shows over `region` of it, and what the move tool carries
+    /// there. Nothing comes of it while the sheet is on show.
+    fn refresh(&mut self, region: Rect, cx: &mut Context<Self>) {
+        let Some(index) = self.shown else {
+            return;
+        };
+        let image = Arc::make_mut(self.image.as_mut().expect("a frame is on show"));
+        let region = region.clip_to(image.rect());
+        if region.is_empty() {
+            return;
+        }
+        let shown = self.doc.read(cx).composite(index, region);
+        let row = (region.w * 4) as usize;
+        for (y, pixels) in (region.y..region.bottom()).zip(shown.chunks_exact(row)) {
+            let to = ((y * image.w + region.x) * 4) as usize;
+            image.bgra[to..to + row].copy_from_slice(pixels);
+        }
+        if let Some(floating) = &self.floating {
+            let at = floating.at;
+            for y in 0..floating.pixels.h {
+                for x in 0..floating.pixels.w {
+                    let (tx, ty) = (at.0 + x, at.1 + y);
+                    if !region.contains(tx, ty) {
+                        continue;
+                    }
+                    let from = ((y * floating.pixels.w + x) * 4) as usize;
+                    let to = ((ty * image.w + tx) * 4) as usize;
+                    image.bgra[to..to + 4].copy_from_slice(&floating.pixels.top().expect("a layer").bgra[from..from + 4]);
+                }
+            }
+        }
     }
 
     /// How export makes the slices transparent, worked out again when they changed.
@@ -655,17 +971,39 @@ impl Canvas {
     /// Called from the canvas's prepaint with its size in device pixels and the window's scale factor.
     fn view_resized(&mut self, view: (f32, f32), scale_factor: f32, cx: &mut Context<Self>) {
         self.scale_factor = scale_factor;
-        if self.view == view {
-            return;
-        }
+        let resized = self.view != view;
         self.view = view;
-        match self.place.take() {
-            Some(Start::Fit) => self.viewport = self.fitted(),
-            Some(Start::Scale(scale)) => self.viewport = self.centred(scale),
-            None if self.fitting => self.viewport = self.fitted(),
-            None => {}
+        // Where the editor asked to have the sheet or a frame placed it is placed, whenever that is asked.
+        let placed = self.place.take().is_some_and(|start| {
+            self.viewport = match start {
+                Start::Fit => self.fitted(),
+                Start::Crisp => self.crisp(),
+                Start::Scale(scale) => self.centred(scale),
+            };
+            self.fitting = start == Start::Fit;
+            true
+        });
+        if !placed && resized && self.fitting {
+            self.viewport = self.fitted();
         }
-        cx.notify();
+        if placed || resized {
+            cx.notify();
+        }
+    }
+
+    /// The view that shows what is on show as large as the zoom steps go and still whole, in the middle.
+    fn crisp(&self) -> Viewport {
+        let Some(image) = &self.image else {
+            return self.viewport;
+        };
+        let fit = Viewport::fit_scale(self.view.0, self.view.1, image.w as f32, image.h as f32, MARGIN);
+        let scale = viewport::STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|step| *step <= fit)
+            .unwrap_or(viewport::STEPS[0]);
+        Viewport::centred(self.view.0, self.view.1, image.w as f32, image.h as f32, scale)
     }
 
     /// Each frame's share of an automatic pan; called from the canvas's prepaint.
@@ -813,16 +1151,81 @@ impl Canvas {
         self.focus.focus(window, cx);
         let at = event.position;
         self.pointer = Some(at);
+        let on_frame = self.shown.is_some();
         let press = match self.options.tool {
             // The space bar pans, whatever the tool.
             _ if self.space => Some(Press::Pan { last: at }),
             Tool::Eyedropper => Some(Press::Pick { key: false }),
-            Tool::New => self.sheet_pixel_near(at).map(|from| Press::Draw { from }),
-            Tool::Select => self.select_or_move(at, event.modifiers, cx),
+            Tool::New if !on_frame => self.sheet_pixel_near(at).map(|from| Press::Draw { from }),
+            Tool::Select if !on_frame => self.select_or_move(at, event.modifiers, cx),
+            _ if on_frame => self.frame_pressed(at, self.options.tool, cx),
+            _ => None,
         }
         .or(Some(Press::Pan { last: at }));
         self.press = press;
         cx.notify();
+    }
+
+    /// A press with the left button on a frame that is on show: the tool says what the press set out to do. Off
+    /// the frame, or over what the tool has nothing to hold of, it is `None`.
+    fn frame_pressed(&mut self, at: Point<Pixels>, tool: Tool, cx: &mut Context<Self>) -> Option<Press> {
+        let index = self.shown?;
+        let on = self.cursor_at(at)?;
+        let pixel = (on.x, on.y);
+        let clip = self.marquee;
+        let colour = self.options.colour;
+        Some(match tool {
+            Tool::Pencil | Tool::Eraser => {
+                self.doc.update(cx, |doc, cx| {
+                    doc.checkpoint();
+                    if tool == Tool::Pencil {
+                        doc.line(index, pixel, pixel, colour, clip);
+                    } else {
+                        doc.erase(index, pixel, pixel, clip);
+                    }
+                    cx.notify();
+                });
+                Press::Stroke {
+                    last: pixel,
+                    tool,
+                }
+            }
+            Tool::Fill => {
+                self.doc.update(cx, |doc, cx| {
+                    doc.checkpoint();
+                    doc.fill(index, pixel, colour, clip);
+                    cx.notify();
+                });
+                Press::Fill
+            }
+            Tool::Line | Tool::Rectangle | Tool::Ellipse => Press::Shape {
+                from: pixel,
+                tool,
+            },
+            Tool::Marquee => Press::Marquee {
+                from: pixel,
+                dragged: false,
+            },
+            Tool::Move => {
+                let rect = clip.filter(|rect| rect.contains(pixel.0, pixel.1))?;
+                // The step begins with the cut: putting the pixels back where they stood undoes it all.
+                let pixels = self.doc.update(cx, |doc, cx| {
+                    doc.checkpoint();
+                    let carried = doc.cut(index, rect);
+                    cx.notify();
+                    carried
+                })?;
+                self.floating = Some(Floating {
+                    pixels,
+                    at: (rect.x, rect.y),
+                });
+                Press::Carry {
+                    from: pixel,
+                    corner: (rect.x, rect.y),
+                }
+            }
+            _ => return None,
+        })
     }
 
     /// A press with the select tool: a handle of the selected slice resizes it, a slice is selected to be moved,
@@ -877,10 +1280,15 @@ impl Canvas {
         })
     }
 
-    /// The right button went down on the canvas: the eyedropper reads the key colour, anything else asks for a menu.
+    /// The right button went down on the canvas: the eyedropper reads a colour, anything else asks for a menu of
+    /// the slice under the pointer, where there are slices.
     fn right_pressed(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.options.tool == Tool::Eyedropper {
-            self.pick(event.position, true, cx);
+            // On the sheet the right button reads the key colour; on a frame there is one colour to read.
+            self.pick(event.position, self.shown.is_none(), cx);
+            return;
+        }
+        if self.shown.is_some() {
             return;
         }
         let Some(sheet) = self.cursor_at(event.position) else {
@@ -937,9 +1345,65 @@ impl Canvas {
                 }
             }
             Press::Pick { key } => self.pick(event.position, key, cx),
+            Press::Shape { from, tool } => {
+                // Let go over a panel or past the window, it is drawn to the frame's nearest pixel.
+                if let Some(to) = self.sheet_pixel_near(event.position) {
+                    self.put_shape(Shape { tool, from, to }, cx);
+                } else {
+                    self.shape = None;
+                }
+            }
+            // A click that did not drag draws no selection: it takes the one there is away.
+            Press::Marquee { dragged, .. } => {
+                if !dragged && self.marquee.take().is_some() {
+                    cx.notify();
+                }
+            }
+            Press::Carry { .. } => {
+                if let Some(floating) = self.floating.take()
+                    && let Some(index) = self.shown
+                {
+                    self.doc.update(cx, |doc, cx| {
+                        doc.paste(index, &floating.pixels, floating.at);
+                        cx.notify();
+                    });
+                }
+            }
             _ => {}
         }
         cx.notify();
+    }
+
+    /// Draws `shape` on the frame on show, as a step.
+    fn put_shape(&mut self, shape: Shape, cx: &mut Context<Self>) {
+        self.shape = None;
+        let Some(index) = self.shown else {
+            return;
+        };
+        let (colour, filled, clip) = (self.options.colour, self.options.filled, self.marquee);
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            match shape.tool {
+                Tool::Line => {
+                    doc.line(index, shape.from, shape.to, colour, clip);
+                }
+                Tool::Rectangle => {
+                    doc.rectangle(index, shape.rect(), colour, filled, clip);
+                }
+                _ => {
+                    doc.ellipse(index, shape.rect(), colour, filled, clip);
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    /// The selection from one pixel of the frame on show to another, cut to the frame; `None` when it is no
+    /// pixel thick.
+    fn rect_between(&self, from: (i32, i32), to: (i32, i32)) -> Option<Rect> {
+        let inside = self.image.as_ref().map(|image| image.rect())?;
+        let rect = Rect::spanning(from.0, from.1, to.0, to.1).clip_to(inside);
+        (!rect.is_empty()).then_some(rect)
     }
 
     /// A drag with the left button reaches the canvas from anywhere in the window, so a slice follows the
@@ -1014,11 +1478,85 @@ impl Canvas {
                     return;
                 };
                 let inside = self.image.as_ref().map_or(Rect::default(), |image| image.rect());
-                self.live = Some(Rect::from_corners(from.0, from.1, to.0 + 1, to.1 + 1).clip_to(inside));
+                self.live = Some(Rect::spanning(from.0, from.1, to.0, to.1).clip_to(inside));
                 cx.notify();
                 press
             }
-            press @ Press::Pick { .. } => press,
+            // The pencil and the eraser join where the stroke was to where the pointer is, a pixel a step, so
+            // that a stroke has no gap however fast the pointer goes.
+            press @ Press::Stroke { .. } => {
+                let Press::Stroke { last, tool } = press else {
+                    unreachable!("a stroke");
+                };
+                let Some((index, to)) = self.shown.zip(self.sheet_pixel_near(at)) else {
+                    return;
+                };
+                if to == last {
+                    return;
+                }
+                let (colour, clip) = (self.options.colour, self.marquee);
+                self.doc.update(cx, |doc, cx| {
+                    if tool == Tool::Pencil {
+                        doc.line(index, last, to, colour, clip);
+                    } else {
+                        doc.erase(index, last, to, clip);
+                    }
+                    cx.notify();
+                });
+                Press::Stroke {
+                    last: to,
+                    tool,
+                }
+            }
+            press @ Press::Shape { from, tool } => {
+                let Some(to) = self.sheet_pixel_near(at) else {
+                    return;
+                };
+                let shape = Shape { tool, from, to };
+                if self.shape != Some(shape) {
+                    self.shape = Some(shape);
+                    cx.notify();
+                }
+                press
+            }
+            Press::Marquee { from, .. } => {
+                let Some(to) = self.sheet_pixel_near(at) else {
+                    return;
+                };
+                if self.marquee != self.rect_between(from, to) {
+                    self.marquee = self.rect_between(from, to);
+                    cx.notify();
+                }
+                Press::Marquee {
+                    from,
+                    dragged: true,
+                }
+            }
+            // The selection follows the pointer from where it went down, as far as the frame lets it go.
+            press @ Press::Carry { from, corner } => {
+                let Some(to) = self.sheet_pixel_near(at) else {
+                    return;
+                };
+                let Some(size) = self.floating.as_ref().map(|carried| (carried.pixels.w, carried.pixels.h))
+                else {
+                    return;
+                };
+                let inside = self.image.as_ref().map_or(Rect::default(), |image| image.rect());
+                let want = Rect::new(corner.0 + to.0 - from.0, corner.1 + to.1 - from.1, size.0, size.1)
+                    .moved_inside(inside);
+                let was = self.floating.as_ref().map(Floating::place).expect("carried");
+                if (want.x, want.y) != (was.x, was.y) {
+                    let (stood, stands) = (was, want);
+                    self.floating.as_mut().expect("carried").at = (want.x, want.y);
+                    let changed = stood.union(stands);
+                    self.stale = self.stale.union(changed);
+                    self.refresh(changed, cx);
+                    cx.notify();
+                }
+                press
+            }
+            // The fill and the eyedropper are over with the press.
+            press @ (Press::Pick { .. } | Press::Fill) => press,
         };
         self.press = Some(press);
     }
@@ -1035,20 +1573,44 @@ impl Canvas {
         });
     }
 
+    /// Takes the selection away: the slices on the sheet, the pixels inside the selection on a frame.
     fn delete(&mut self, cx: &mut Context<Self>) {
+        let inside = self.shown.zip(self.marquee);
         self.doc.update(cx, |doc, cx| {
             doc.checkpoint();
-            doc.delete_selection();
+            if let Some((index, rect)) = inside {
+                doc.clear(index, rect, None);
+            } else {
+                doc.delete_selection();
+            }
             cx.notify();
         });
     }
 
-    /// Moves the selected slices by (`dx`, `dy`) sheet pixels; `far` makes it ten of them.
+    /// Moves the selection by (`dx`, `dy`) pixels; `far` makes it ten of them. On the sheet the selected slices
+    /// go; on a frame the pixels inside the selection, and the selection with them.
     fn nudge(&mut self, dx: i32, dy: i32, far: bool, cx: &mut Context<Self>) {
         let times = if far { 10 } else { 1 };
+        let (dx, dy) = (dx * times, dy * times);
+        let carried = self.shown.zip(self.marquee);
+        if let Some((index, rect)) = carried {
+            // As far as the frame lets the selection go.
+            let inside = self.image.as_ref().map_or(rect, |image| image.rect());
+            let to = rect.translated(dx, dy).moved_inside(inside);
+            self.doc.update(cx, |doc, cx| {
+                doc.checkpoint();
+                if let Some(pixels) = doc.cut(index, rect) {
+                    doc.paste(index, &pixels, (to.x, to.y));
+                }
+                cx.notify();
+            });
+            self.marquee = Some(to);
+            cx.notify();
+            return;
+        }
         self.doc.update(cx, |doc, cx| {
             doc.checkpoint();
-            doc.move_selection(dx * times, dy * times);
+            doc.move_selection(dx, dy);
             cx.notify();
         });
     }
@@ -1069,11 +1631,26 @@ impl Canvas {
         }
     }
 
+    /// Escape: on the sheet the slices are unselected; on a frame the selection goes, and with none there the
+    /// editor may leave the frame.
     fn deselect(&mut self, cx: &mut Context<Self>) {
+        if self.shown.is_some() {
+            if self.marquee.take().is_some() {
+                cx.notify();
+            } else {
+                cx.emit(CanvasEvent::LeaveFrame);
+            }
+            return;
+        }
         self.doc.update(cx, |doc, cx| {
             doc.select(Vec::new());
             cx.notify();
         });
+    }
+
+    /// A key chose a tool.
+    fn take_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        cx.emit(CanvasEvent::Tool(tool));
     }
 
     /// A key went down or came up: the canvas pans while the space bar is held.
@@ -1085,10 +1662,27 @@ impl Canvas {
         }
     }
 
+    /// Whether the pointer is over the selection in the frame on show.
+    fn over_marquee(&self) -> bool {
+        self.marquee.is_some_and(|rect| {
+            self.hover
+                .is_some_and(|hover| rect.contains(hover.x, hover.y))
+        })
+    }
+
     /// The cursor over the canvas: what the pointer would do there.
     fn cursor_style(&self, cx: &App) -> CursorStyle {
         if self.space {
             return CursorStyle::OpenHand;
+        }
+        // On a frame the tools draw in a crosshair, the move tool holds a hand over what it carries.
+        if self.shown.is_some() {
+            return match self.options.tool {
+                Tool::Move if self.over_marquee() => CursorStyle::PointingHand,
+                Tool::Eyedropper => CursorStyle::Crosshair,
+                _ if self.hover.is_some() => CursorStyle::Crosshair,
+                _ => CursorStyle::Arrow,
+            };
         }
         match self.options.tool {
             Tool::Eyedropper => CursorStyle::Crosshair,
@@ -1099,7 +1693,8 @@ impl Canvas {
                     CursorStyle::Arrow
                 }
             }
-            Tool::Select => {
+            // The other tools are for frames, where the pointer is not; there they would pan.
+            _ => {
                 if let Some((_, anchor)) = self.pointer.and_then(|at| self.handle_at(at, cx)) {
                     let (_, down) = overlay::ANCHORS[anchor];
                     // gpui has no cursor for a diagonal pull.
@@ -1225,7 +1820,7 @@ impl Render for Canvas {
         };
 
         let painted = this.clone();
-        let prepaint = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| -> (Frame, Instant) {
+        let prepaint = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| -> (Pass, Instant) {
             let begun = Instant::now();
             let scale_factor = window.scale_factor();
             let device = bounds.to_device_pixels(scale_factor);
@@ -1236,14 +1831,19 @@ impl Render for Canvas {
                 canvas.view_resized(view, scale_factor, cx);
                 canvas.tick(cx);
                 let stale = std::mem::take(&mut canvas.stale);
-                let hidden = canvas.options.preview.then_some(());
+                // The frame the editor asks for takes the sheet's place, or gives it back, and the part of it
+                // that changed is written into what is on show, before a tile is cut from it.
+                canvas.settle_frame(stale, cx);
+                canvas.view_resized(view, scale_factor, cx);
+                // The preview leaves out what export leaves out of the slices; a frame already shows that.
+                let hidden = (canvas.options.preview && canvas.shown.is_none()).then_some(());
                 (stale, hidden, canvas.options)
             });
             let (image, viewport) = {
                 let canvas = this.read(cx);
                 let Some(image) = canvas.image.clone() else {
                     return (
-                        Frame {
+                        Pass {
                             tiles: Vec::new(),
                             drawn: None,
                             viewport: canvas.viewport,
@@ -1268,7 +1868,19 @@ impl Render for Canvas {
             let drawn = options.overlay.then(|| {
                 let canvas = this.read(cx);
                 let doc = canvas.doc.read(cx);
+                let frame = canvas.shown.is_some().then(|| {
+                    overlay::OnFrame {
+                        frame: canvas.image.as_ref().map_or(Rect::default(), |image| image.rect()),
+                        marquee: canvas.marquee,
+                        carried: canvas.floating.as_ref().map(Floating::place),
+                        shape: canvas
+                            .shape
+                            .map(|shape| shape.pixels(canvas.options.filled, canvas.marquee))
+                            .unwrap_or_default(),
+                    }
+                });
                 Drawn {
+                    frame,
                     slices: doc.slices.iter().map(|slice| slice.rect).collect(),
                     selection: doc.selection.clone(),
                     ignored: if options.show_ignored {
@@ -1300,7 +1912,7 @@ impl Render for Canvas {
                 })
                 .collect();
             (
-                Frame {
+                Pass {
                     tiles,
                     drawn,
                     viewport,
@@ -1310,13 +1922,13 @@ impl Render for Canvas {
             )
         };
 
-        let paint = move |bounds: Bounds<Pixels>, (frame, begun): (Frame, Instant), window: &mut Window, cx: &mut App| {
+        let paint = move |bounds: Bounds<Pixels>, (pass, begun): (Pass, Instant), window: &mut Window, cx: &mut App| {
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture {
                     released(event, window, cx);
                 }
             });
-            for tile in &frame.tiles {
+            for tile in &pass.tiles {
                 let visible = tile.bounds.intersect(&bounds);
                 if visible.size.width > px(0.0) && visible.size.height > px(0.0) {
                     if let Err(error) = window.paint_image(
@@ -1331,20 +1943,20 @@ impl Render for Canvas {
                     }
                 }
             }
-            if let Some(drawn) = &frame.drawn {
+            if let Some(drawn) = &pass.drawn {
                 // The slices large enough to hold a number get one.
-                let least = f32::from(overlay::NUMBER_SIZE) * 1.3 * frame.scale_factor;
+                let least = f32::from(overlay::NUMBER_SIZE) * 1.3 * pass.scale_factor;
                 let numbered: Vec<usize> = drawn
                     .slices
                     .iter()
                     .enumerate()
                     .filter(|(_, rect)| {
-                        rect.intersects(drawn.seen) && rect.h as f32 * frame.viewport.scale >= least
+                        rect.intersects(drawn.seen) && rect.h as f32 * pass.viewport.scale >= least
                     })
                     .map(|(index, _)| index)
                     .collect();
                 let labels = painted.update(cx, |canvas, _| canvas.labels(&numbered, window, &font, ink.number));
-                overlay::paint(window, cx, drawn, bounds, frame.viewport, frame.scale_factor, &ink, &labels);
+                overlay::paint(window, cx, drawn, bounds, pass.viewport, pass.scale_factor, &ink, &labels);
             }
             painted.update(cx, |canvas, cx| {
                 canvas.worked(begun.elapsed());
@@ -1385,6 +1997,15 @@ impl Render for Canvas {
             .on_action(cx.listener(|this, _: &NextSlice, _, cx| this.step_selection(true, cx)))
             .on_action(cx.listener(|this, _: &PrevSlice, _, cx| this.step_selection(false, cx)))
             .on_action(cx.listener(|this, _: &Deselect, _, cx| this.deselect(cx)))
+            .on_action(cx.listener(|this, _: &ToolPencil, _, cx| this.take_tool(Tool::Pencil, cx)))
+            .on_action(cx.listener(|this, _: &ToolEraser, _, cx| this.take_tool(Tool::Eraser, cx)))
+            .on_action(cx.listener(|this, _: &ToolFill, _, cx| this.take_tool(Tool::Fill, cx)))
+            .on_action(cx.listener(|this, _: &ToolLine, _, cx| this.take_tool(Tool::Line, cx)))
+            .on_action(cx.listener(|this, _: &ToolRectangle, _, cx| this.take_tool(Tool::Rectangle, cx)))
+            .on_action(cx.listener(|this, _: &ToolEllipse, _, cx| this.take_tool(Tool::Ellipse, cx)))
+            .on_action(cx.listener(|this, _: &ToolMarquee, _, cx| this.take_tool(Tool::Marquee, cx)))
+            .on_action(cx.listener(|this, _: &ToolMove, _, cx| this.take_tool(Tool::Move, cx)))
+            .on_action(cx.listener(|this, _: &ToolEyedropper, _, cx| this.take_tool(Tool::Eyedropper, cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.space_key(&KeyPress::Down(event), true, cx)
             }))

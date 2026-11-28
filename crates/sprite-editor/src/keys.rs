@@ -7,7 +7,8 @@ actions!(
     [
         Open, Export, Undo, Redo, Delete, NudgeUp, NudgeDown, NudgeLeft, NudgeRight, NudgeUpFar,
         NudgeDownFar, NudgeLeftFar, NudgeRightFar, NextSlice, PrevSlice, Deselect, ZoomIn, ZoomOut,
-        ZoomActual, ZoomFit
+        ZoomActual, ZoomFit, ToolPencil, ToolEraser, ToolFill, ToolLine, ToolRectangle, ToolEllipse,
+        ToolMarquee, ToolMove, ToolEyedropper
     ]
 );
 
@@ -23,7 +24,7 @@ pub fn bind(cx: &mut App) {
     bind_canvas(cx);
 }
 
-/// Binds the keys that need the canvas to have the keyboard.
+/// Binds the keys that need the canvas to have the keyboard: the zoom, the slices, the tools, undo and redo.
 pub fn bind_canvas(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("=", ZoomIn, Some(CONTEXT)),
@@ -47,5 +48,15 @@ pub fn bind_canvas(cx: &mut App) {
         KeyBinding::new("tab", NextSlice, Some(CONTEXT)),
         KeyBinding::new("shift-tab", PrevSlice, Some(CONTEXT)),
         KeyBinding::new("escape", Deselect, Some(CONTEXT)),
+        // The tools by a letter, as the canvas says with each of them.
+        KeyBinding::new("b", ToolPencil, Some(CONTEXT)),
+        KeyBinding::new("e", ToolEraser, Some(CONTEXT)),
+        KeyBinding::new("g", ToolFill, Some(CONTEXT)),
+        KeyBinding::new("l", ToolLine, Some(CONTEXT)),
+        KeyBinding::new("r", ToolRectangle, Some(CONTEXT)),
+        KeyBinding::new("o", ToolEllipse, Some(CONTEXT)),
+        KeyBinding::new("m", ToolMarquee, Some(CONTEXT)),
+        KeyBinding::new("v", ToolMove, Some(CONTEXT)),
+        KeyBinding::new("i", ToolEyedropper, Some(CONTEXT)),
     ]);
 }

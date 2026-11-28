@@ -7,35 +7,49 @@ use ely_core::{
     theme::{ActiveTheme, ControlSize},
     typography::Caption,
 };
-use gpui::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled};
+use gpui::{AnyElement, ClickEvent, Context, IntoElement, ParentElement, SharedString, Styled, Window};
 
 use crate::{app::Editor, canvas::Tool, i18n, panels::clicked_value};
 
-/// The tools of the editor, `tool` the one in hand.
-pub fn view(tool: Tool, cx: &mut Context<Editor>) -> impl IntoElement {
+/// The tools of the editor, `tool` the one in hand. On a frame they draw; on the sheet they see to the slices.
+pub fn view(frame: bool, tool: Tool, cx: &mut Context<Editor>) -> impl IntoElement {
     let subtle = cx.theme().colors.fg_subtle;
-    let hint = i18n::text(cx, "tools.hint");
-    let tools = [
-        (
-            Tool::Select,
-            i18n::text(cx, "tools.select"),
-            IconName::MousePointer2,
-        ),
-        (
-            Tool::New,
-            i18n::text(cx, "tools.new_slice"),
-            IconName::Frame,
-        ),
-        (
-            Tool::Eyedropper,
-            i18n::text(cx, "tools.eyedropper"),
-            IconName::Pipette,
-        ),
-    ];
+    let tools: Vec<(Tool, &str, IconName)> = if frame {
+        vec![
+            (Tool::Pencil, "tools.pencil", IconName::Pencil),
+            (Tool::Eraser, "tools.eraser", IconName::Eraser),
+            (Tool::Fill, "tools.fill", IconName::Brush),
+            (Tool::Line, "tools.line", IconName::Slash),
+            (Tool::Rectangle, "tools.rectangle", IconName::Square),
+            (Tool::Ellipse, "tools.ellipse", IconName::Circle),
+            (Tool::Marquee, "tools.marquee", IconName::Crop),
+            (Tool::Move, "tools.move", IconName::Move),
+            (Tool::Eyedropper, "tools.eyedropper", IconName::Pipette),
+        ]
+    } else {
+        vec![
+            (Tool::Select, "tools.select", IconName::MousePointer2),
+            (Tool::New, "tools.new_slice", IconName::Frame),
+            (Tool::Eyedropper, "tools.eyedropper", IconName::Pipette),
+        ]
+    };
     let mut column = v_stack().gap_1().p_3();
-    for (which, name, icon) in tools {
+    for (which, said, icon) in tools {
+        // The letter that puts the tool in hand stands after its name.
+        let name: SharedString = match which.key() {
+            Some(letter) => {
+                let letter = letter.to_uppercase();
+                format!("{}   {letter}", i18n::text(cx, said)).into()
+            }
+            None => i18n::text(cx, said),
+        };
         column = column.child(choice(which, name, icon, tool, cx));
     }
+    let hint = if frame {
+        i18n::text(cx, "tools.keys")
+    } else {
+        i18n::text(cx, "tools.hint")
+    };
     column.child(Caption::new(hint).text_color(subtle))
 }
 
@@ -57,6 +71,6 @@ fn choice(
             ButtonVariant::Ghost
         })
         .full_width()
-        .on_click(move |event, window, cx| take(which, event, window, cx))
+        .on_click(move |event: &ClickEvent, window: &mut Window, cx| take(which, event, window, cx))
         .into_any_element()
 }

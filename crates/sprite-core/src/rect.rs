@@ -54,6 +54,17 @@ impl Rect {
         Self::new(left, top, right - left, bottom - top)
     }
 
+    /// The smallest rectangle holding the pixels (`ax`, `ay`) and (`bx`, `by`), whichever lies up or left of the
+    /// other: a drag from one to the other.
+    pub const fn spanning(ax: i32, ay: i32, bx: i32, by: i32) -> Self {
+        Self::from_corners(
+            if ax <= bx { ax } else { bx },
+            if ay <= by { ay } else { by },
+            if ax <= bx { bx + 1 } else { ax + 1 },
+            if ay <= by { by + 1 } else { ay + 1 },
+        )
+    }
+
     /// How many pixels the rectangle covers.
     pub const fn area(&self) -> u32 {
         if self.is_empty() {
@@ -140,6 +151,17 @@ mod tests {
         assert_eq!(Rect::from_corners(5, 9, 2, 4), Rect::new(2, 4, 3, 5));
         assert_eq!(Rect::from_corners(2, 4, 5, 9), Rect::new(2, 4, 3, 5));
         assert!(Rect::from_corners(3, 3, 3, 8).is_empty(), "no width");
+    }
+
+    #[test]
+    fn a_drag_from_one_pixel_to_another_takes_them_both_whichever_way_it_goes() {
+        assert_eq!(Rect::spanning(2, 3, 5, 7), Rect::new(2, 3, 4, 5));
+        // Back up and to the left: the first pixel is the far corner now.
+        assert_eq!(Rect::spanning(5, 7, 2, 3), Rect::new(2, 3, 4, 5));
+        assert_eq!(Rect::spanning(5, 3, 2, 7), Rect::new(2, 3, 4, 5));
+        // One pixel, or one row.
+        assert_eq!(Rect::spanning(4, 4, 4, 4), Rect::new(4, 4, 1, 1));
+        assert_eq!(Rect::spanning(6, 2, 1, 2), Rect::new(1, 2, 6, 1));
     }
 
     #[test]

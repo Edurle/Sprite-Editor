@@ -1,4 +1,5 @@
-//! What is drawn over the tiles: the slices' outlines and numbers, the selection, and the lines between pixels.
+//! What is drawn over the tiles: the slices' outlines and numbers, the selection, the lines between pixels, and
+//! on a frame on show its edge, the selection and the shape being drawn.
 
 use std::collections::HashMap;
 
@@ -15,6 +16,12 @@ pub const NUMBER_SIZE: Pixels = px(10.0);
 
 /// From this scale up, one device pixel to a sheet pixel, the lines between the sheet's pixels are drawn.
 const GRID_AT: f32 = 16.0;
+
+/// A shape being drawn has at most this many of its pixels drawn one by one; past it, its outline stands in.
+const DOTS_MOST: usize = 4000;
+
+/// How long a dash of a selection's outline is, in device pixels.
+const DASH: f32 = 4.0;
 
 /// How long a handle is, in device pixels.
 pub const HANDLE: f32 = 7.0;
@@ -52,6 +59,19 @@ pub struct Ink {
     /// The lines between the sheet's pixels, dark and light side by side.
     pub grid_dark: Hsla,
     pub grid_light: Hsla,
+}
+
+/// What belongs to a frame on show, in its own pixels.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnFrame {
+    /// The frame from its corner.
+    pub frame: Rect,
+    /// The selection in it.
+    pub marquee: Option<Rect>,
+    /// Where the pixels the move tool carries stand.
+    pub carried: Option<Rect>,
+    /// The pixels the shape being drawn would paint.
+    pub shape: Vec<(i32, i32)>,
 }
 
 /// A rectangle of the sheet as it stands on the canvas: its left, top, right and bottom in canvas device pixels.
@@ -143,6 +163,15 @@ pub fn paint(
         factor: scale_factor,
     };
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        // A frame on show has no slices over it: its own edge, a selection and the shape being drawn.
+        if let Some(on) = &drawn.frame {
+            frame(window, &scale, on, viewport, ink);
+            if viewport.scale >= GRID_AT {
+                grid(window, &scale, drawn.seen, viewport, ink);
+            }
+            return;
+        }
+
         for rect in &drawn.ignored {
             if !rect.intersects(drawn.seen) {
                 continue;
@@ -254,6 +283,89 @@ pub fn paint(
             grid(window, &scale, drawn.seen, viewport, ink);
         }
     });
+}
+
+/// Draws what belongs to a frame on show, over it.
+fn frame(window: &mut Window, scale: &Scale, on: &OnFrame, viewport: Viewport, ink: &Ink) {
+    // Its own edge: the canvas shows through the pixels at its side that show nothing, and would run into it.
+    let at = place(on.frame, viewport);
+    if at.2 - at.0 >= 2.0 && at.3 - at.1 >= 2.0 {
+        stroke(
+            window,
+            scale,
+            (at.0 - 1.0, at.1 - 1.0, at.2 + 1.0, at.3 + 1.0),
+            scale.thin(),
+            ink.shade,
+        );
+        stroke(window, scale, at, scale.thin(), ink.line);
+    }
+
+    // What the move tool carries.
+    if let Some(carried) = on.carried {
+        stroke(
+            window,
+            scale,
+            place(carried, viewport),
+            px(2.0 / scale.factor),
+            ink.selected,
+        );
+    }
+
+    // The selection: large enough on screen, a line of dashes light and dark by turns, which reads over any
+    // colour; small, a line in the accent colour.
+    if let Some(marquee) = on.marquee {
+        let at = place(marquee, viewport);
+        if at.2 - at.0 >= 3.0 * DASH && at.3 - at.1 >= 3.0 * DASH {
+            dashed(window, scale, at, ink);
+        } else {
+            stroke(window, scale, at, scale.thin(), ink.selected);
+        }
+    }
+
+    // The shape being drawn: each pixel it would paint, in the accent colour half way, so that what is drawn
+    // is what will be painted.
+    if on.shape.len() > DOTS_MOST {
+        if let Some(around) = on.shape.iter().copied().fold(None::<Rect>, |around, (x, y)| {
+            let at = Rect::new(x, y, 1, 1);
+            Some(around.map_or(at, |around| around.union(at)))
+        }) {
+            stroke(window, scale, place(around, viewport), scale.thin(), ink.selected);
+        }
+        return;
+    }
+    let half = ink.selected.opacity(0.6);
+    for &(x, y) in &on.shape {
+        patch(
+            window,
+            scale,
+            place(Rect::new(x, y, 1, 1), viewport),
+            half,
+        );
+    }
+}
+
+/// A rectangle's outline in dashes, a light one and a dark one by turns.
+fn dashed(window: &mut Window, scale: &Scale, at: Place, ink: &Ink) {
+    let mut x = at.0;
+    let mut light = true;
+    while x < at.2 {
+        let end = (x + DASH).min(at.2);
+        let colour = if light { ink.line } else { ink.shade };
+        patch(window, scale, (x, at.1, end, at.1 + 1.0), colour);
+        patch(window, scale, (x, at.3 - 1.0, end, at.3), colour);
+        x = end;
+        light = !light;
+    }
+    let mut y = at.1;
+    let mut light = true;
+    while y < at.3 {
+        let end = (y + DASH).min(at.3);
+        let colour = if light { ink.line } else { ink.shade };
+        patch(window, scale, (at.0, y, at.0 + 1.0, end), colour);
+        patch(window, scale, (at.2 - 1.0, y, at.2, end), colour);
+        y = end;
+        light = !light;
+    }
 }
 
 /// The lines between the sheet's pixels over `seen`, dark and light side by side to read on any colour.

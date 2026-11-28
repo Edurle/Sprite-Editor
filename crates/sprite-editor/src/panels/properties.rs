@@ -5,6 +5,7 @@ use ely_core::{
     forms::{Input, NumberInput, TextInput},
     layout::{Panel, h_stack, v_stack},
     menus::{DropdownMenu, Menu, MenuItem},
+    primitives::IconName,
     theme::ControlSize,
     typography::Caption,
 };
@@ -89,11 +90,21 @@ pub fn view(
                     );
                     pair(left, right)
                 })
-                .child(h_stack().gap_2().child(remove(cx)).child(DropdownMenu::new(
+                // A slice with pixels of its own to draw on: a frame made of it.
+                .child(h_stack().gap_2().child(remove(cx)).child(
+                    div().flex_1().min_w_0().child(
+                        Button::new("props-make-frame", i18n::text(cx, "props.make_frame"))
+                            .icon(IconName::Plus)
+                            .size(ControlSize::Sm)
+                            .full_width()
+                            .on_click(clicked(cx, Editor::make_frame)),
+                    ),
+                ))
+                .child(DropdownMenu::new(
                     "props-more",
                     i18n::text(cx, "props.more"),
                     more_menu(false, cx),
-                )))
+                ))
                 .into_any_element()
         }
         many => {

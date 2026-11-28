@@ -15,11 +15,11 @@ use gpui::{
     MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, Tiling,
     VisualTestContext,
 };
-use sprite_core::{Rect, Viewport};
+use sprite_core::{Colour, Rect, Viewport, export};
 use sprite_editor::{
     app::Editor,
     args::Args,
-    canvas::Canvas,
+    canvas::{Canvas, Tool},
     i18n,
     panels::columns::Side,
 };
@@ -1064,6 +1064,27 @@ fn the_new_slice_tool_draws_a_slice(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_slice_drawn_from_its_far_corner_takes_both_corners(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "drawn-back.png");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_tool(Tool::New, cx)));
+    draw(cx);
+
+    // From the bottom-right corner up and to the left: the same slice as the other way round.
+    let from = over_sheet(&editor, cx, 30.5, 18.5);
+    let to = over_sheet(&editor, cx, 20.5, 13.5);
+    drag(cx, from, to);
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), [FRAMES[0], FRAMES[1], FRAMES[2], Rect::new(20, 13, 11, 6)]);
+
+    // And inside a single pixel's row: one pixel wide.
+    let from = over_sheet(&editor, cx, 30.5, 15.5);
+    let to = over_sheet(&editor, cx, 25.5, 15.5);
+    drag(cx, from, to);
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx)[4], Rect::new(25, 15, 6, 1));
+}
+
+#[gpui::test]
 fn the_eyedropper_reads_the_paper_and_the_key_colour(cx: &mut TestAppContext) {
     let (editor, cx) = cut_open(cx, "picked.png");
     let ink = sprite_core::Colour::rgb(0x20, 0x40, 0x80);
@@ -1401,3 +1422,660 @@ fn an_export_waits_for_a_template_it_can_read(cx: &mut TestAppContext) {
     assert_eq!((cut.w, cut.h), (4, 4));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// Frames.
+
+/// The ink of `framed()`, and two colours no sheet holds.
+const INK: Colour = Colour::rgb(0x20, 0x40, 0x80);
+const RED: Colour = Colour::rgb(0xFF, 0x00, 0x00);
+const BLUE: Colour = Colour::rgb(0x00, 0x00, 0xFF);
+/// Nothing shows: the eraser's pixel.
+const CLEAR: [u8; 4] = [0, 0, 0, 0];
+/// The frame's key colour as export leaves it in a frame: its colour kept, showing nothing.
+const KEY_CLEAR: [u8; 4] = [0xFF, 0x00, 0xFF, 0x00];
+
+/// An editor with `framed()` open and cut, shown at `scale`, with the editor and its window.
+fn opened<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+    scale: f32,
+) -> (Entity<Editor>, &'a mut VisualTestContext) {
+    let path = framed(name);
+    let (editor, cx) = editor(cx, args(&path, Some(scale)));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    (editor, cx)
+}
+
+/// An editor with a frame made of the first slice on show, each of its pixels `scale` device pixels wide.
+fn frame_open<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+    scale: f32,
+) -> (Entity<Editor>, &'a mut VisualTestContext) {
+    let (editor, cx) = opened(cx, name, scale);
+    click_sheet(&editor, cx, 8.5, 7.5, Modifiers::default());
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    (editor, cx)
+}
+
+/// The pixels of the top layer of the frame at `index`, as they stand.
+fn frame_pixels(editor: &Entity<Editor>, cx: &mut VisualTestContext, index: usize) -> Vec<u8> {
+    editor.read_with(cx, |editor, cx| {
+        editor.doc().read(cx).frames[index]
+            .top()
+            .expect("a layer")
+            .bgra
+            .clone()
+    })
+}
+
+/// The pixel at (`x`, `y`) of the top layer of the frame at `index`, by the width it had when `pixels` was taken.
+fn pixel(pixels: &[u8], w: i32, x: i32, y: i32) -> [u8; 4] {
+    let at = ((y * w + x) * 4) as usize;
+    pixels[at..at + 4].try_into().expect("a pixel")
+}
+
+/// The size of the frame at `index`.
+fn frame_size(editor: &Entity<Editor>, cx: &mut VisualTestContext, index: usize) -> (i32, i32) {
+    editor.read_with(cx, |editor, cx| {
+        let frame = &editor.doc().read(cx).frames[index];
+        (frame.w, frame.h)
+    })
+}
+
+/// How many frames the document holds.
+fn frames(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> usize {
+    editor.read_with(cx, |editor, cx| editor.doc().read(cx).frames.len())
+}
+
+/// The window point over the pixel (`x`, `y`) of whatever the canvas shows.
+fn over_pixel(editor: &Entity<Editor>, cx: &mut VisualTestContext, x: i32, y: i32) -> Point<Pixels> {
+    over_sheet(editor, cx, x as f32 + 0.5, y as f32 + 0.5)
+}
+
+/// Drags with the left button along the pixels `path`, from one to the next. The first move is the one that
+/// starts the drag, which the canvas does not hear.
+fn drag_pixels(cx: &mut VisualTestContext, path: &[Point<Pixels>]) {
+    let (first, rest) = path.split_first().expect("somewhere to start");
+    press(cx, MouseButton::Left, *first);
+    move_along(cx, rest, Some(MouseButton::Left));
+    release(cx, MouseButton::Left, *rest.last().expect("a drag moves"));
+}
+
+/// Makes `tool` the one in hand, and lays the canvas out with it.
+fn take(editor: &Entity<Editor>, cx: &mut VisualTestContext, tool: Tool) {
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_tool(tool, cx)));
+    draw(cx);
+}
+
+/// Makes `colour` the one the tools draw in.
+fn paint_with(editor: &Entity<Editor>, cx: &mut VisualTestContext, colour: Colour) {
+    let [blue, green, red, alpha] = colour.0;
+    let share = |channel: u8| f32::from(channel) / 255.0;
+    let shown = gpui::Hsla::from(gpui::Rgba {
+        r: share(red),
+        g: share(green),
+        b: share(blue),
+        a: share(alpha),
+    });
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_colour(shown, cx)));
+}
+
+/// Takes a step back, and lays the canvas out.
+fn step_back(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.run_until_parked();
+    draw(cx);
+}
+
+/// A click at the pixel (`x`, `y`).
+fn click_pixel(editor: &Entity<Editor>, cx: &mut VisualTestContext, x: i32, y: i32) {
+    let at = over_pixel(editor, cx, x, y);
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// Drags with the left button from the pixel (`x0`, `y0`) to the pixel (`x1`, `y1`), by way of a pixel a step
+/// from the start, which starts the drag.
+fn drag_pixels_from(
+    editor: &Entity<Editor>,
+    cx: &mut VisualTestContext,
+    (x0, y0): (i32, i32),
+    (x1, y1): (i32, i32),
+) {
+    let (step_x, step_y) = ((x1 - x0).signum(), (y1 - y0).signum());
+    let path = [
+        over_pixel(editor, cx, x0, y0),
+        over_pixel(editor, cx, x0 + step_x, y0 + step_y),
+        over_pixel(editor, cx, x1, y1),
+    ];
+    drag_pixels(cx, &path);
+    cx.run_until_parked();
+}
+
+/// What export shows of the slice at `index` of the editor's sheet.
+fn exported(editor: &Entity<Editor>, cx: &mut VisualTestContext, index: usize) -> Vec<u8> {
+    editor.read_with(cx, |editor, cx| {
+        let doc = editor.doc().read(cx);
+        export::picture(
+            &doc.source,
+            &doc.background,
+            doc.slices[index].rect,
+            doc.key_box(index),
+        )
+        .bgra
+    })
+}
+
+#[gpui::test]
+fn a_slice_becomes_a_frame_that_takes_the_sheet_s_place_on_the_canvas(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "made.png", 16.0);
+
+    // One frame, showing what export shows of the slice, by the name export would give it.
+    assert_eq!(frames(&editor, cx), 1);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), Some(0));
+    assert_eq!(frame_size(&editor, cx, 0), (10, 8));
+    assert_eq!(frame_pixels(&editor, cx, 0), exported(&editor, cx, 0));
+    let named = editor.read_with(cx, |editor, cx| editor.doc().read(cx).frames[0].name.clone());
+    assert_eq!(named, "made_0001");
+
+    // The canvas shows the frame where the sheet was, at the scale asked for, with the list of frames beside.
+    let canvas = canvas(&editor, cx);
+    assert_eq!(shown(&canvas, cx).0, Some((10, 8)));
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.shows_frame()), Some(0));
+    assert_eq!(scale(&canvas, cx), 16.0);
+    let list = editor.read_with(cx, |editor, _| editor.frames().clone());
+    assert_eq!(list.read_with(cx, |list, _| list.state().item_count()), 1);
+    // The pencil is in hand: the select tool has nothing to do on a frame.
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.options().tool), Tool::Pencil);
+
+    // Painting on it leaves the sheet's slices alone: the two have nothing to do with each other.
+    take(&editor, cx, Tool::Pencil);
+    paint_with(&editor, cx, RED);
+    click_pixel(&editor, cx, 1, 1);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 1, 1), RED.0);
+    assert_eq!(slices(&editor, cx), FRAMES);
+
+    // Back to the sheet, where it stood, with the select tool.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_sheet(cx)));
+    draw(cx);
+    assert_eq!(shown(&canvas, cx).0, Some((50, 20)));
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.shows_frame()), None);
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.options().tool), Tool::Select);
+
+    // The stroke and the making of the frame are each a step.
+    step_back(&editor, cx);
+    assert_eq!(frame_pixels(&editor, cx, 0), exported(&editor, cx, 0));
+    step_back(&editor, cx);
+    assert_eq!(frames(&editor, cx), 0);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.redo(cx)));
+    cx.run_until_parked();
+    assert_eq!(frames(&editor, cx), 1);
+}
+
+#[gpui::test]
+fn a_frame_is_shown_again_unchanged_and_a_frame_taken_away_leaves_the_sheet(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "again.png", 8.0);
+    let before = view(&canvas(&editor, cx), cx);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_sheet(cx)));
+    draw(cx);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_frame(0, cx)));
+    draw(cx);
+    // Coming back to a frame already on show lately, it is placed as it was left.
+    assert_eq!(view(&canvas(&editor, cx), cx), before);
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.remove_frame(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(frames(&editor, cx), 0);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), None);
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)));
+    step_back(&editor, cx);
+    assert_eq!(frames(&editor, cx), 1, "taking it away is a step");
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), None, "but the sheet stays on show");
+}
+
+#[gpui::test]
+fn the_whole_sheet_becomes_a_frame_as_it_is(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "whole.png");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame_of_sheet(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(frame_size(&editor, cx, 0), (50, 20));
+    let source = editor.read_with(cx, |editor, cx| editor.doc().read(cx).source.bgra.clone());
+    assert_eq!(frame_pixels(&editor, cx, 0), source, "no colour made transparent");
+    assert_eq!(
+        editor.read_with(cx, |editor, cx| editor.doc().read(cx).frames[0].name.clone()),
+        "whole",
+        "named after the sheet"
+    );
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)));
+}
+
+#[gpui::test]
+fn the_pencil_paints_a_stroke_without_a_gap_and_a_click_one_pixel(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "stroke.png", 16.0);
+    let before = frame_pixels(&editor, cx, 0);
+    take(&editor, cx, Tool::Pencil);
+    paint_with(&editor, cx, RED);
+
+    // A click: one pixel.
+    click_pixel(&editor, cx, 2, 1);
+    let clicked = frame_pixels(&editor, cx, 0);
+    assert_eq!(pixel(&clicked, 10, 2, 1), RED.0);
+    for at in (0..clicked.len()).step_by(4) {
+        let (x, y) = ((at / 4 % 10) as i32, (at / 40) as i32);
+        if (x, y) != (2, 1) {
+            assert_eq!(&clicked[at..at + 4], &before[at..at + 4], "({x}, {y})");
+        }
+    }
+    step_back(&editor, cx);
+    assert_eq!(frame_pixels(&editor, cx, 0), before, "the click is a step");
+
+    // A drag: from where it went down to each place the pointer comes to, a pixel a step.
+    let along = [
+        over_pixel(&editor, cx, 0, 0),
+        over_pixel(&editor, cx, 2, 0),
+        over_pixel(&editor, cx, 4, 0),
+        over_pixel(&editor, cx, 4, 2),
+        over_pixel(&editor, cx, 7, 2),
+    ];
+    drag_pixels(cx, &along);
+    cx.run_until_parked();
+    let stroked = frame_pixels(&editor, cx, 0);
+    for (x, y) in [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (4, 1), (4, 2), (5, 2), (6, 2), (7, 2)] {
+        assert_eq!(pixel(&stroked, 10, x, y), RED.0, "({x}, {y}) is on the stroke");
+    }
+    for (x, y) in [(1, 1), (5, 0), (0, 7), (9, 7)] {
+        assert_eq!(pixel(&stroked, 10, x, y), pixel(&before, 10, x, y), "({x}, {y}) is off it");
+    }
+
+    // The stroke is one step, and what the canvas shows is what the frame holds.
+    step_back(&editor, cx);
+    assert_eq!(frame_pixels(&editor, cx, 0), before);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.redo(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(frame_pixels(&editor, cx, 0), stroked);
+}
+
+#[gpui::test]
+fn the_eraser_clears_and_the_fill_takes_one_colour_edge_to_edge(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "bucket.png", 16.0);
+
+    // The eraser: a drag leaves nothing where it went, in the colour it had.
+    take(&editor, cx, Tool::Eraser);
+    drag_pixels_from(&editor, cx, (4, 4), (7, 4));
+    let erased = frame_pixels(&editor, cx, 0);
+    for x in 4..8 {
+        assert_eq!(pixel(&erased, 10, x, 4), CLEAR, "({x}, 4)");
+    }
+    assert_eq!(pixel(&erased, 10, 4, 5), INK.0, "and nowhere else");
+    step_back(&editor, cx);
+
+    // The fill: a click on a pixel takes every pixel of its colour joined to it. The frame's key colour is
+    // transparent, and all one region around the blob of ink.
+    take(&editor, cx, Tool::Fill);
+    paint_with(&editor, cx, BLUE);
+    click_pixel(&editor, cx, 0, 0);
+    let filled = frame_pixels(&editor, cx, 0);
+    assert_eq!(pixel(&filled, 10, 9, 7), BLUE.0, "the far corner, by the same colour");
+    assert_eq!(pixel(&filled, 10, 5, 5), INK.0, "the blob is walled in by its colour");
+    step_back(&editor, cx);
+
+    // A click on the ink takes the blob, and no further than its edge.
+    click_pixel(&editor, cx, 3, 3);
+    let filled = frame_pixels(&editor, cx, 0);
+    for x in 2..6 {
+        assert_eq!(pixel(&filled, 10, x, 3), BLUE.0, "({x}, 3)");
+    }
+    assert_eq!(pixel(&filled, 10, 6, 3), KEY_CLEAR, "and no further than the blob's edge");
+}
+
+#[gpui::test]
+fn a_line_a_rectangle_and_an_ellipse_are_drawn_from_press_to_release(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "shapes.png", 16.0);
+    let before = frame_pixels(&editor, cx, 0);
+    paint_with(&editor, cx, RED);
+
+    take(&editor, cx, Tool::Line);
+    drag_pixels_from(&editor, cx, (0, 0), (9, 7));
+    let drawn = frame_pixels(&editor, cx, 0);
+    for (x, y) in [(0, 0), (1, 1), (2, 2), (3, 2), (4, 3), (5, 4), (6, 5), (7, 5), (8, 6), (9, 7)] {
+        assert_eq!(pixel(&drawn, 10, x, y), RED.0, "({x}, {y}) is on the line");
+    }
+    assert_eq!(pixel(&drawn, 10, 6, 4), pixel(&before, 10, 6, 4), "(6, 4) is beside it");
+    assert_eq!(pixel(&drawn, 10, 4, 4), pixel(&before, 10, 4, 4));
+    step_back(&editor, cx);
+
+    take(&editor, cx, Tool::Rectangle);
+    drag_pixels_from(&editor, cx, (1, 1), (6, 5));
+    let drawn = frame_pixels(&editor, cx, 0);
+    for (x, y) in [(1, 1), (6, 1), (1, 5), (6, 5), (3, 1), (1, 3), (6, 3), (3, 5)] {
+        assert_eq!(pixel(&drawn, 10, x, y), RED.0, "({x}, {y}) is on the sides");
+    }
+    assert_eq!(pixel(&drawn, 10, 3, 3), pixel(&before, 10, 3, 3), "inside is left");
+    step_back(&editor, cx);
+
+    // Filled, once asked.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_filled(true, cx)));
+    draw(cx);
+    drag_pixels_from(&editor, cx, (1, 1), (6, 5));
+    let drawn = frame_pixels(&editor, cx, 0);
+    assert_eq!(pixel(&drawn, 10, 3, 3), RED.0, "filled");
+    step_back(&editor, cx);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_filled(false, cx)));
+    draw(cx);
+
+    take(&editor, cx, Tool::Ellipse);
+    drag_pixels_from(&editor, cx, (0, 0), (8, 4));
+    let drawn = frame_pixels(&editor, cx, 0);
+    // A 9 x 5 ellipse: its ring as `paint::ellipse` draws it.
+    assert_eq!(pixel(&drawn, 10, 4, 0), RED.0, "top");
+    assert_eq!(pixel(&drawn, 10, 0, 2), RED.0, "left");
+    assert_eq!(pixel(&drawn, 10, 8, 2), RED.0, "right");
+    assert_eq!(pixel(&drawn, 10, 4, 4), RED.0, "bottom");
+    assert_eq!(pixel(&drawn, 10, 4, 2), pixel(&before, 10, 4, 2), "inside is left");
+    assert_eq!(pixel(&drawn, 10, 0, 0), pixel(&before, 10, 0, 0), "the corner is outside");
+    step_back(&editor, cx);
+
+    // A click without a drag draws a shape one pixel large.
+    click_pixel(&editor, cx, 7, 6);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 7, 6), RED.0);
+
+    // The click is a step too, as each shape was; with them all undone, the frame is as it began.
+    step_back(&editor, cx);
+    assert_eq!(frame_pixels(&editor, cx, 0), before);
+}
+
+#[gpui::test]
+fn a_selection_keeps_the_tools_to_it_delete_clears_it_and_the_move_tool_carries_it(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "select.png", 16.0);
+    let canvas = canvas(&editor, cx);
+
+    // A drag with the marquee tool draws a selection.
+    take(&editor, cx, Tool::Marquee);
+    drag_pixels_from(&editor, cx, (2, 2), (5, 5));
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.marquee()), Some(Rect::new(2, 2, 4, 4)));
+    // A click takes it away.
+    click_pixel(&editor, cx, 8, 7);
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.marquee()), None);
+    drag_pixels_from(&editor, cx, (5, 5), (2, 2));
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.marquee()), Some(Rect::new(2, 2, 4, 4)), "whichever corner it starts from");
+
+    // The pencil keeps to it.
+    let before = frame_pixels(&editor, cx, 0);
+    take(&editor, cx, Tool::Pencil);
+    paint_with(&editor, cx, RED);
+    drag_pixels_from(&editor, cx, (0, 0), (9, 7));
+    let drawn = frame_pixels(&editor, cx, 0);
+    for at in (0..drawn.len()).step_by(4) {
+        let (x, y) = ((at / 4 % 10) as i32, (at / 40) as i32);
+        if (2..6).contains(&x) && (2..6).contains(&y) {
+            continue;
+        }
+        assert_eq!(&drawn[at..at + 4], &before[at..at + 4], "({x}, {y}) is outside the selection");
+    }
+    step_back(&editor, cx);
+
+    // Delete clears what the selection holds, and nothing else.
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    let cleared = frame_pixels(&editor, cx, 0);
+    for x in 2..6 {
+        for y in 2..6 {
+            assert_eq!(pixel(&cleared, 10, x, y), CLEAR, "({x}, {y})");
+        }
+    }
+    assert_eq!(pixel(&cleared, 10, 1, 2), pixel(&before, 10, 1, 2));
+    assert_eq!(pixel(&cleared, 10, 6, 5), pixel(&before, 10, 6, 5));
+    step_back(&editor, cx);
+
+    // Something to carry: the frame filled with a colour round the blob.
+    take(&editor, cx, Tool::Fill);
+    paint_with(&editor, cx, BLUE);
+    click_pixel(&editor, cx, 9, 7);
+    let filled = frame_pixels(&editor, cx, 0);
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.marquee()), Some(Rect::new(2, 2, 4, 4)), "still selected");
+
+    // The move tool carries the selection's pixels from where the pointer holds them.
+    take(&editor, cx, Tool::Move);
+    let from = over_pixel(&editor, cx, 3, 3);
+    let past = over_pixel(&editor, cx, 6, 4);
+    let to = over_pixel(&editor, cx, 7, 5);
+    press(cx, MouseButton::Left, from);
+    move_along(cx, &[past, to], Some(MouseButton::Left));
+    release(cx, MouseButton::Left, to);
+    cx.run_until_parked();
+    let moved = frame_pixels(&editor, cx, 0);
+    for x in 0..4 {
+        for y in 0..4 {
+            let was = pixel(&filled, 10, x + 2, y + 2);
+            assert_eq!(pixel(&moved, 10, x + 6, y + 4), was, "({x}, {y}) carried three along and two down");
+            assert_eq!(pixel(&moved, 10, x + 2, y + 2), CLEAR, "and nothing left where it stood");
+        }
+    }
+    // The canvas shows the pixels where they were carried.
+    draw(cx);
+    let image = canvas.read_with(cx, |canvas, _| canvas.image().unwrap().clone());
+    let carried = pixel(&moved, 10, 7, 5);
+    let at = ((5 * image.w + 7) * 4) as usize;
+    assert_eq!(&image.bgra[at..at + 4], &carried);
+
+    // One step, with the fill's own step under it.
+    step_back(&editor, cx);
+    assert_eq!(frame_pixels(&editor, cx, 0), filled);
+}
+
+#[gpui::test]
+fn the_keys_of_the_frame_are_delete_the_arrows_and_escape(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "keys-frame.png", 16.0);
+    let canvas = canvas(&editor, cx);
+    take(&editor, cx, Tool::Fill);
+    paint_with(&editor, cx, BLUE);
+    click_pixel(&editor, cx, 9, 7);
+    take(&editor, cx, Tool::Marquee);
+    drag_pixels_from(&editor, cx, (0, 0), (3, 3));
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.marquee()), Some(Rect::new(0, 0, 4, 4)));
+    let before = frame_pixels(&editor, cx, 0);
+
+    // An arrow moves the selection's pixels a pixel, and the selection with them.
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.marquee()), Some(Rect::new(1, 0, 4, 4)));
+    let nudged = frame_pixels(&editor, cx, 0);
+    assert_eq!(pixel(&nudged, 10, 1, 0), pixel(&before, 10, 0, 0));
+    assert_eq!(pixel(&nudged, 10, 0, 0), CLEAR);
+    cx.simulate_keystrokes("shift-down");
+    cx.run_until_parked();
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.marquee()), Some(Rect::new(1, 4, 4, 4)), "ten, less the four the frame's bottom is short of");
+    let twice = frame_pixels(&editor, cx, 0);
+    assert_eq!(pixel(&twice, 10, 1, 4), pixel(&before, 10, 0, 0));
+    step_back(&editor, cx);
+    assert_eq!(frame_pixels(&editor, cx, 0), nudged);
+
+    // Escape takes the selection; with none, it leaves the frame.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.marquee()), None);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), Some(0));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), None);
+    assert_eq!(shown(&canvas, cx).0, Some((50, 20)));
+}
+
+#[gpui::test]
+fn flipping_and_turning_change_the_frame_and_its_size_on_the_canvas(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "turned.png", 16.0);
+    let canvas = canvas(&editor, cx);
+    take(&editor, cx, Tool::Pencil);
+    paint_with(&editor, cx, RED);
+    click_pixel(&editor, cx, 1, 1);
+    let red_at = |cx: &mut VisualTestContext, w: i32, x: i32, y: i32| pixel(&frame_pixels(&editor, cx, 0), w, x, y) == RED.0;
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.flip_frame(true, cx)));
+    cx.run_until_parked();
+    assert!(red_at(cx, 10, 8, 1), "left from right");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.flip_frame(false, cx)));
+    cx.run_until_parked();
+    assert!(red_at(cx, 10, 8, 6), "then top from bottom");
+    step_back(&editor, cx);
+    assert!(red_at(cx, 10, 8, 1), "one step for the second turn");
+
+    // A quarter turn the other way: the sides trade places, on the canvas too.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.turn_frame(-1, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(frame_size(&editor, cx, 0), (8, 10));
+    assert_eq!(shown(&canvas, cx).0, Some((8, 10)));
+    // Counter-clockwise from (8, 1) in a 10 x 8 frame: (y, w - 1 - x) = (1, 1).
+    assert!(red_at(cx, 8, 1, 1));
+    step_back(&editor, cx);
+    assert_eq!(frame_size(&editor, cx, 0), (10, 8));
+    draw(cx);
+    assert_eq!(shown(&canvas, cx).0, Some((10, 8)));
+
+    // With a selection, only it turns over.
+    take(&editor, cx, Tool::Marquee);
+    drag_pixels_from(&editor, cx, (6, 0), (9, 3));
+    paint_with(&editor, cx, BLUE);
+    take(&editor, cx, Tool::Pencil);
+    click_pixel(&editor, cx, 7, 1);
+    let before = frame_pixels(&editor, cx, 0);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.flip_frame(true, cx)));
+    cx.run_until_parked();
+    let flipped = frame_pixels(&editor, cx, 0);
+    // The selection is (6, 0, 4, 4): (7, 1) turns over to (6 + 3 - (7 - 6), 1) = (8, 1).
+    assert_eq!(pixel(&flipped, 10, 8, 1), BLUE.0);
+    assert_eq!(pixel(&flipped, 10, 1, 1), pixel(&before, 10, 1, 1), "outside it nothing moves");
+}
+
+#[gpui::test]
+fn a_frame_is_saved_as_it_shows_and_opens_again_the_same(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "roundtrip.png", 16.0);
+    take(&editor, cx, Tool::Pencil);
+    paint_with(&editor, cx, RED);
+    click_pixel(&editor, cx, 1, 1);
+    take(&editor, cx, Tool::Eraser);
+    click_pixel(&editor, cx, 5, 5);
+    let painted = editor.read_with(cx, |editor, cx| editor.doc().read(cx).frame_picture(0).expect("a frame").bgra.clone());
+
+    // Saved by its name, and the file is what the frame shows.
+    let dir = scratch("saved-frame");
+    std::fs::create_dir_all(&dir).expect("a folder");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_frames_to(dir.clone(), cx)));
+    cx.run_until_parked();
+    assert_eq!(files(&dir), ["roundtrip_0001.png"]);
+    let saved = std::fs::read(dir.join("roundtrip_0001.png")).expect("the PNG");
+
+    // Opened again, as the sheet this time, and made a frame of whole: the same pixels.
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| {
+            let typed = dir.join("roundtrip_0001.png").display().to_string();
+            editor.open_typed(typed, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame_of_sheet(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(frame_size(&editor, cx, 0), (10, 8));
+    let again = editor.read_with(cx, |editor, cx| editor.doc().read(cx).frame_picture(0).expect("a frame").bgra.clone());
+    assert_eq!(again, painted, "open, paint, save, open: the same pixels");
+    assert_eq!(frames(&editor, cx), 1, "the old sheet's frames went with the old sheet");
+
+    // Saved again, it is the same file.
+    let again_dir = scratch("saved-again");
+    std::fs::create_dir_all(&again_dir).expect("a folder");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_frames_to(again_dir.clone(), cx)));
+    cx.run_until_parked();
+    assert_eq!(files(&again_dir), ["roundtrip_0001.png"]);
+    assert_eq!(std::fs::read(again_dir.join("roundtrip_0001.png")).expect("the PNG"), saved);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(again_dir);
+}
+
+#[gpui::test]
+fn the_frames_list_follows_the_frame_on_show_and_every_frame_is_saved_by_its_name(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "listed.png", 8.0);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame_of_sheet(cx)));
+    cx.run_until_parked();
+    assert_eq!(frames(&editor, cx), 2);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), Some(1), "the one just made is on show");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_frame(0, cx)));
+    cx.run_until_parked();
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), Some(0));
+    draw(cx);
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((10, 8)));
+
+    let dir = scratch("all-frames");
+    std::fs::create_dir_all(&dir).expect("a folder");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_frames_to(dir.clone(), cx)));
+    cx.run_until_parked();
+    assert_eq!(files(&dir), ["listed.png", "listed_0001.png"]);
+    let toaster = editor.read_with(cx, |editor, _| editor.toaster().clone());
+    assert_eq!(
+        toaster.read_with(cx, |toaster, _| toaster.shown().len()),
+        1,
+        "it says so"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn the_tools_are_chosen_by_their_letters_and_the_eyedropper_sets_the_colour(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "letters.png", 8.0);
+    let canvas = canvas(&editor, cx);
+    let tool = |cx: &mut VisualTestContext| canvas.read_with(cx, |canvas, _| canvas.options().tool);
+    for (letter, expected) in [
+        ("e", Tool::Eraser),
+        ("g", Tool::Fill),
+        ("l", Tool::Line),
+        ("r", Tool::Rectangle),
+        ("o", Tool::Ellipse),
+        ("m", Tool::Marquee),
+        ("v", Tool::Move),
+        ("i", Tool::Eyedropper),
+        ("b", Tool::Pencil),
+    ] {
+        cx.simulate_keystrokes(letter);
+        cx.run_until_parked();
+        cx.run_until_parked();
+        draw(cx);
+        assert_eq!(tool(cx), expected, "{letter}");
+    }
+
+    // The eyedropper reads the colour under the pointer: the blob of ink.
+    take(&editor, cx, Tool::Eyedropper);
+    click_pixel(&editor, cx, 5, 5);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.colour()), INK);
+
+    // The eyedropper works on the sheet as well, so it stays in hand there; the pencil is put away for the
+    // select tool, and the letters of the frame's tools do nothing.
+    cx.simulate_keystrokes("b");
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(tool(cx), Tool::Pencil);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_sheet(cx)));
+    draw(cx);
+    assert_eq!(tool(cx), Tool::Select);
+    cx.simulate_keystrokes("e");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(tool(cx), Tool::Select);
+    // Back on the frame, the pencil comes back.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_frame(0, cx)));
+    draw(cx);
+    assert_eq!(tool(cx), Tool::Pencil);
+}
+

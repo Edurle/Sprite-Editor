@@ -1,4 +1,5 @@
-//! The window's root: the shell around the canvas, and the ways a sheet gets opened and cut.
+//! The window's root: the shell around the canvas, and the ways a sheet gets opened and cut, a frame made of it
+//! and shown, and frames and slices written out.
 
 use std::{
     path::{Path, PathBuf},
@@ -15,7 +16,7 @@ use ely_core::{
     theme::{ActiveTheme, TextSize, Theme},
 };
 use gpui::{
-    AnyElement, App, Context, Decorations, Entity, ExternalPaths, FocusHandle, IntoElement,
+    AnyElement, App, Context, Decorations, Entity, ExternalPaths, FocusHandle, Hsla, IntoElement,
     ParentElement, PathPromptOptions, Pixels, Point, Render, SharedString, Subscription, Task,
     Window, div, px,
     prelude::*,
@@ -23,7 +24,9 @@ use gpui::{
 
 use sprite_core::{
     DEFAULT_TEMPLATE, Document, ExportOptions, FrameSize, Rect, SheetImage, SliceMode,
-    SliceParams, SliceRun, background::Background, colour::Colour, export, slicer,
+    SliceParams, SliceRun, background::Background, colour::Colour,
+    export::{self, FramePlan, FramesReport},
+    slicer,
 };
 
 use crate::{
@@ -34,6 +37,7 @@ use crate::{
     panels::{
         self,
         columns::{ColumnDrag, ColumnPress, Side, column},
+        frame_list::FrameList,
         slice_list::SliceList,
         toolbar::Bar,
     },
@@ -46,17 +50,50 @@ const COLUMN: f32 = 280.0;
 const COLUMN_LEAST: f32 = 200.0;
 const COLUMN_MOST: f32 = 520.0;
 
+/// Which list the column right of the canvas shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum List {
+    Slices,
+    Frames,
+}
+
+/// What is to be written once a folder is chosen for it.
+enum Writing {
+    Frames(FramePlan),
+    Frame(FramePlan),
+}
+
+/// `colour` as the colour picker has it.
+pub(crate) fn shown(colour: Colour) -> Hsla {
+    let [blue, green, red, alpha] = colour.0;
+    let share = |channel: u8| f32::from(channel) / 255.0;
+    gpui::Rgba {
+        r: share(red),
+        g: share(green),
+        b: share(blue),
+        a: share(alpha),
+    }
+    .into()
+}
+
+/// `colour` as the document stores it: blue, green, red, alpha, each the nearest whole share of 255.
+fn stored(colour: Hsla) -> Colour {
+    let rgba = colour.to_rgb();
+    let byte = |share: f32| (share.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Colour([byte(rgba.b), byte(rgba.g), byte(rgba.r), byte(rgba.a)])
+}
+
 /// What the status bar shows.
 pub struct Readout {
-    /// The open sheet's file name.
+    /// The open sheet's file name, or the frame's name while one is on show.
     pub file: Option<SharedString>,
-    /// The sheet's size in pixels.
+    /// The sheet's size in pixels, or the frame's while one is on show.
     pub size: Option<(i32, i32)>,
     /// The sheet pixel under the cursor.
     pub cursor: Option<Cursor>,
     /// The zoom, in percent.
     pub percent: i32,
-    /// How many slices the sheet is cut into; `None` with no sheet.
+    /// How many slices the sheet is cut into; `None` with no sheet, or with a frame on show.
     pub slices: Option<usize>,
     /// How many of them are selected.
     pub selected: usize,
@@ -74,8 +111,14 @@ pub struct Editor {
     template: Entity<TextInput>,
     /// The field a selected slice's name is typed into.
     name_input: Entity<TextInput>,
+    /// The field the frame on show's name is typed into.
+    frame_name: Entity<TextInput>,
     /// The list of the slices, in the column right of the canvas.
     list: Entity<SliceList>,
+    /// The list of the frames, in the same column.
+    frames: Entity<FrameList>,
+    /// Which of the two lists that column shows.
+    listing: List,
     settings: Settings,
     /// The sheet on screen.
     path: Option<PathBuf>,
@@ -118,6 +161,14 @@ pub struct Editor {
     show_ignored: bool,
     /// What the pointer does on the canvas.
     tool: Tool,
+    /// The frame on show in place of the sheet, by its place among the document's frames.
+    frame: Option<usize>,
+    /// The colour the pencil, the fill and the shapes draw in.
+    colour: Colour,
+    /// Whether the rectangle and the ellipse are drawn filled.
+    filled: bool,
+    /// What the folder dialog being shown is to choose a folder for.
+    writing: Option<Writing>,
     /// The slice the pointer asked a menu for, and the request to open it: a number new each time, and where.
     menu_at: Option<Cursor>,
     menu: Option<(u64, Point<Pixels>)>,
@@ -169,7 +220,12 @@ impl Editor {
         let name_input = cx.new(|cx| {
             TextInput::new(window, cx).placeholder_key("props.name_placeholder")
         });
+        let frame_name = cx.new(|cx| {
+            TextInput::new(window, cx).placeholder_key("frame.name_placeholder")
+        });
         let list = cx.new(|cx| SliceList::new(doc.clone(), cx));
+        let editor = cx.weak_entity();
+        let frames = cx.new(|cx| FrameList::new(doc.clone(), editor, cx));
         let subscriptions = vec![
             // Follow the system's light and dark. A desktop may also hand the title bar over
             // while the window is up, so the shell is laid out again.
@@ -186,6 +242,19 @@ impl Editor {
                     this.menu = Some((number, *at));
                     cx.notify();
                 }
+                CanvasEvent::Tool(tool) => {
+                    // A tool goes in hand only where the pointer can use it.
+                    let works = if this.frame.is_some() {
+                        tool.on_frame()
+                    } else {
+                        tool.on_sheet()
+                    };
+                    if works {
+                        this.set_tool(*tool, cx);
+                    }
+                }
+                CanvasEvent::LeaveFrame => this.show_sheet(cx),
+                CanvasEvent::FrameGone => this.show_sheet(cx),
             }),
             cx.subscribe(&path_input, |this, _, event: &InputEvent, cx| {
                 if *event == InputEvent::Submit {
@@ -206,6 +275,12 @@ impl Editor {
                     this.name_committed(cx);
                 }
             }),
+            cx.subscribe_in(&frame_name, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::Submit) {
+                    let _ = window;
+                    this.frame_name_committed(cx);
+                }
+            }),
         ];
         let mut editor = Self {
             root,
@@ -214,7 +289,10 @@ impl Editor {
             path_input,
             template,
             name_input,
+            frame_name,
             list,
+            frames,
+            listing: List::Slices,
             settings,
             path: None,
             opening: None,
@@ -238,6 +316,10 @@ impl Editor {
             preview: false,
             show_ignored: false,
             tool: Tool::Select,
+            frame: None,
+            colour: Colour([0, 0, 0, 255]),
+            filled: false,
+            writing: None,
             menu_at: None,
             menu: None,
             cut_serial: 0,
@@ -279,6 +361,42 @@ impl Editor {
     /// The field the file names are written by.
     pub fn template(&self) -> &Entity<TextInput> {
         &self.template
+    }
+
+    /// The field the frame on show's name is typed into.
+    pub fn frame_name(&self) -> &Entity<TextInput> {
+        &self.frame_name
+    }
+
+    /// The list of the frames.
+    pub fn frames(&self) -> &Entity<FrameList> {
+        &self.frames
+    }
+
+    /// The frame on show in place of the sheet, by its place among the document's frames.
+    pub fn frame(&self) -> Option<usize> {
+        self.frame
+    }
+
+    /// The colour the pencil, the fill and the shapes draw in.
+    pub fn colour(&self) -> Colour {
+        self.colour
+    }
+
+    /// Whether the rectangle and the ellipse are drawn filled.
+    pub fn filled(&self) -> bool {
+        self.filled
+    }
+
+    /// Shows the slices or the frames in the column right of the canvas.
+    pub fn show_list(&mut self, list: List, cx: &mut Context<Self>) {
+        if self.listing != list {
+            self.listing = list;
+            if list == List::Slices {
+                self.show_sheet(cx);
+            }
+            cx.notify();
+        }
     }
 
     /// Whether there is something to write out and it can be written.
@@ -333,18 +451,31 @@ impl Editor {
     pub(crate) fn readout(&self, cx: &App) -> Readout {
         let canvas = self.canvas.read(cx);
         let doc = self.doc.read(cx);
+        // With a frame on show the status bar names it and its size rather than the sheet's.
+        let frame = self
+            .frame
+            .and_then(|index| doc.frames.get(index))
+            .map(|frame| (frame.name.clone(), (frame.w, frame.h)));
         Readout {
-            file: self
-                .path
-                .as_ref()
-                .and_then(|path| path.file_name())
-                .map(|name| name.to_string_lossy().into_owned().into()),
-            size: canvas
-                .image()
-                .map(|image| (image.w, image.h)),
+            file: frame
+                .clone()
+                .map(|(name, _)| name.into())
+                .or_else(|| {
+                    self.path
+                        .as_ref()
+                        .and_then(|path| path.file_name())
+                        .map(|name| name.to_string_lossy().into_owned().into())
+                }),
+            size: frame
+                .map(|(_, size)| size)
+                .or_else(|| canvas.image().map(|image| (image.w, image.h))),
             cursor: canvas.hover(),
             percent: canvas.percent(),
-            slices: self.path.as_ref().map(|_| doc.slices.len()),
+            slices: self
+                .path
+                .as_ref()
+                .filter(|_| self.frame.is_none())
+                .map(|_| doc.slices.len()),
             selected: doc.selection.len(),
         }
     }
@@ -458,6 +589,196 @@ impl Editor {
     pub fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
         self.tool = tool;
         cx.notify();
+    }
+
+    /// The colour the tools draw in, as the colour picker gives it.
+    pub fn set_colour(&mut self, colour: Hsla, cx: &mut Context<Self>) {
+        self.colour = stored(colour);
+        cx.notify();
+    }
+
+    /// Whether the rectangle and the ellipse are drawn filled.
+    pub fn set_filled(&mut self, filled: bool, cx: &mut Context<Self>) {
+        self.filled = filled;
+        cx.notify();
+    }
+
+    /// What a frame made of the slice at `index` is called: what export would name the slice.
+    fn frame_name_of(&self, index: usize, cx: &App) -> anyhow::Result<String> {
+        let doc = self.doc.read(cx);
+        let (_, stem) = self.path.as_deref().map_or_else(
+            || ("sheet".to_string(), "sheet".to_string()),
+            sheet_names,
+        );
+        let template = self.template.read(cx).text().to_string();
+        let template = if self.template_ok {
+            template
+        } else {
+            DEFAULT_TEMPLATE.to_string()
+        };
+        export::name_of(&doc.slices, index, &template, &stem)
+    }
+
+    /// Makes a frame of the one selected slice, showing what export shows of it, and shows it in place of the
+    /// sheet. One step.
+    pub fn make_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(only) = self.doc.read(cx).selection.first().copied() else {
+            return;
+        };
+        let name = self.frame_name_of(only, cx);
+        let made: anyhow::Result<usize> = self.doc.update(cx, |doc, cx| {
+            let name = name?;
+            doc.checkpoint();
+            let frame = doc.frame_from_slice(only, name)?;
+            let at = doc.add_frame(frame);
+            cx.notify();
+            Ok(at)
+        });
+        match made {
+            Ok(at) => self.show_frame(at, cx),
+            Err(error) => {
+                log::error!("frame: {error:#}");
+                self.toast(
+                    i18n::text_with(cx, "error.frame_failed", &[("message", &format!("{error:#}"))]),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Makes a frame of the whole sheet as it is, named after the sheet, and shows it. One step.
+    pub fn make_frame_of_sheet(&mut self, cx: &mut Context<Self>) {
+        let stem = self
+            .path
+            .as_deref()
+            .map_or("sheet".to_string(), |path| sheet_names(path).1);
+        let made: anyhow::Result<usize> = self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            let frame = doc.frame_from_sheet(stem)?;
+            let at = doc.add_frame(frame);
+            cx.notify();
+            Ok(at)
+        });
+        match made {
+            Ok(at) => self.show_frame(at, cx),
+            Err(error) => {
+                log::error!("frame: {error:#}");
+                self.toast(
+                    i18n::text_with(cx, "error.frame_failed", &[("message", &format!("{error:#}"))]),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Shows the frame at `index` in place of the sheet, with the tools that work on it and its list.
+    pub fn show_frame(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.doc.read(cx).frames.get(index).is_none() {
+            return;
+        }
+        self.frame = Some(index);
+        self.listing = List::Frames;
+        if !self.tool.on_frame() {
+            self.tool = self.tool.elsewhere();
+        }
+        let start = self.frame_start();
+        self.canvas.update(cx, |canvas, cx| canvas.show_frame(start, cx));
+        cx.notify();
+    }
+
+    /// Shows the sheet again, with the tools that work on it.
+    pub fn show_sheet(&mut self, cx: &mut Context<Self>) {
+        if self.frame.take().is_some() && !self.tool.on_sheet() {
+            self.tool = self.tool.elsewhere();
+        }
+        cx.notify();
+    }
+
+    /// How a frame is first placed on the canvas: at the scale the command line asks for, else as large as the
+    /// zoom steps go and still whole.
+    fn frame_start(&self) -> Start {
+        self.start_scale.map_or(Start::Crisp, Start::Scale)
+    }
+
+    /// The frame on show's name field was left or submitted: what it says is the frame's name, if it is a name.
+    pub fn frame_name_committed(&mut self, cx: &mut Context<Self>) {
+        let typed = self.frame_name.read(cx).text().trim().to_string();
+        let Some(only) = self.frame else {
+            return;
+        };
+        if self
+            .doc
+            .read(cx)
+            .frames
+            .get(only)
+            .is_some_and(|frame| frame.name == typed)
+        {
+            return;
+        }
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            if let Err(error) = doc.rename_frame(only, &typed) {
+                log::debug!("frame name: {error}");
+            }
+            cx.notify();
+        });
+    }
+
+    /// Puts the frame on show's name in its field, unless the field is being typed in.
+    fn show_frame_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (typed, typing) = {
+            let input = self.frame_name.read(cx);
+            (input.text().to_string(), input.focus().is_focused(window))
+        };
+        if typing {
+            return;
+        }
+        let shown = self
+            .frame
+            .and_then(|index| self.doc.read(cx).frames.get(index))
+            .map_or_default(|frame| frame.name.clone());
+        if typed != shown {
+            self.frame_name
+                .update(cx, |input, cx| input.set_text(shown, cx));
+        }
+    }
+
+    /// Turns the frame on show over, left from right or top from bottom: only the selection where there is one.
+    pub fn flip_frame(&mut self, horizontal: bool, cx: &mut Context<Self>) {
+        let Some(frame) = self.frame else {
+            return;
+        };
+        let within = self.canvas.read(cx).marquee();
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.flip(frame, horizontal, within);
+            cx.notify();
+        });
+    }
+
+    /// Turns the frame on show by `turns` quarter turns clockwise; negative the other way.
+    pub fn turn_frame(&mut self, turns: i32, cx: &mut Context<Self>) {
+        let Some(frame) = self.frame else {
+            return;
+        };
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.rotate(frame, turns);
+            cx.notify();
+        });
+    }
+
+    /// Takes the frame on show away, and shows the sheet. One step.
+    pub fn remove_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(frame) = self.frame else {
+            return;
+        };
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.remove_frame(frame);
+            cx.notify();
+        });
+        self.show_sheet(cx);
     }
 
     /// The name field was left or submitted: what it says is the selected slice's name.
@@ -710,11 +1031,22 @@ impl Editor {
         }
     }
 
+    /// What the brush panel shows.
+    fn brush(&self) -> panels::brush::Brush {
+        panels::brush::Brush {
+            colour: self.colour,
+            filled: self.filled,
+        }
+    }
+
     /// What the export panel shows.
     fn export_shown(&self, cx: &App) -> panels::export_panel::Shown {
         panels::export_panel::Shown {
             size: self.export_size,
             slices: self.doc.read(cx).slices.len(),
+            frames: self.doc.read(cx).frames.len(),
+            frame: self.frame.is_some(),
+            busy: self.exporting.is_some(),
             problem: self.template_problem.clone(),
             dir: self.export_dir.as_ref().map(|dir| dir.display().to_string().into()),
             ready: self.sliced
@@ -724,9 +1056,14 @@ impl Editor {
         }
     }
 
-    /// The eyedropper read a colour: the paper or the key colour is read by it from now on, and the sheet is
-    /// cut again.
+    /// The eyedropper read a colour. On a frame it is the colour the tools draw in from now on. On the sheet the
+    /// paper or the key colour is read by it from now on, and the sheet is cut again.
     fn picked(&mut self, colour: Colour, key: bool, cx: &mut Context<Self>) {
+        if self.frame.is_some() {
+            self.colour = colour;
+            cx.notify();
+            return;
+        }
         self.doc.update(cx, |doc, cx| {
             // One step with the slices it leads to, which arrive later.
             doc.checkpoint();
@@ -805,6 +1142,12 @@ impl Editor {
             }
         };
         Menu::new()
+            .item(
+                MenuItem::new(i18n::text(cx, "menu.make_frame"))
+                    .disabled(selected != 1)
+                    .on_click(run(Editor::make_frame)),
+            )
+            .separator()
             .item(
                 MenuItem::new(i18n::text(cx, "menu.split_vertical"))
                     .disabled(under.is_none())
@@ -1065,6 +1408,8 @@ impl Editor {
                     document.slices.len(),
                     document.ignored.len()
                 );
+                // The new sheet's slices are what there is; no frame of the old one is on show.
+                self.frame = None;
                 self.doc.update(cx, |doc, cx| {
                     *doc = document;
                     cx.notify();
@@ -1127,7 +1472,115 @@ impl Editor {
 
     fn export_picked(&mut self, dir: PathBuf, _: &mut Window, cx: &mut Context<Self>) {
         self.export_dir = Some(dir.clone());
-        self.export_to(dir, cx);
+        // The folder was chosen for whatever asked for it.
+        match self.writing.take() {
+            Some(Writing::Frame(plan)) => self.write_frames(plan, dir, true, cx),
+            Some(Writing::Frames(plan)) => self.write_frames(plan, dir, false, cx),
+            _ => self.export_to(dir, cx),
+        }
+    }
+
+    /// Opens the folder dialog for what is to be written to the folder it picks.
+    fn choose_folder_for(
+        &mut self,
+        for_what: Option<Writing>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.writing = for_what;
+        self.choose_export_dir(window, cx);
+    }
+
+    /// Writes every frame into `dir`, without asking.
+    pub fn save_frames_to(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let plan = FramePlan::of(self.doc.read(cx));
+        if plan.len() == 0 {
+            return;
+        }
+        self.export_dir = Some(dir.clone());
+        self.write_frames(plan, dir, false, cx);
+    }
+
+    /// Writes the frame on show into the folder the slices were last exported to, or to one chosen now.
+    pub fn save_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let plan = self
+            .frame
+            .and_then(|index| FramePlan::one(self.doc.read(cx), index));
+        let Some(plan) = plan else {
+            return;
+        };
+        match self.export_dir.clone() {
+            Some(dir) => self.write_frames(plan, dir, true, cx),
+            None => self.choose_folder_for(Some(Writing::Frame(plan)), window, cx),
+        }
+    }
+
+    /// Writes every frame into the folder the slices were last exported to, or to one chosen now.
+    pub fn save_frames(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let plan = FramePlan::of(self.doc.read(cx));
+        if plan.len() == 0 || self.exporting.is_some() {
+            return;
+        }
+        match self.export_dir.clone() {
+            Some(dir) => self.write_frames(plan, dir, false, cx),
+            None => self.choose_folder_for(Some(Writing::Frames(plan)), window, cx),
+        }
+    }
+
+    /// Writes the frames of `plan` into `dir` on a background thread, and says so when they are written. `one`
+    /// says whether it is the frame on show.
+    fn write_frames(&mut self, plan: FramePlan, dir: PathBuf, one: bool, cx: &mut Context<Self>) {
+        if self.exporting.is_some() {
+            return;
+        }
+        let size = self.export_size;
+        let to = dir.clone();
+        let writer = cx.background_spawn(async move { export::write_frames(&plan, &dir, size) });
+        self.exporting = Some(cx.spawn(async move |this, cx| {
+            let written = writer.await;
+            let _ = this.update(cx, |editor, cx| editor.frames_written(written, to, one, cx));
+        }));
+    }
+
+    fn frames_written(
+        &mut self,
+        written: anyhow::Result<FramesReport>,
+        dir: PathBuf,
+        one: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.exporting = None;
+        match written {
+            Ok(report) => {
+                let written: Vec<&PathBuf> = report.frames.iter().flatten().collect();
+                let dir = dir.display().to_string();
+                log::info!("frames: {} written to {dir}", written.len());
+                let message = if let [only] = written.as_slice()
+                    && one
+                {
+                    let name = only
+                        .file_stem()
+                        .map_or_else(|| "frame".into(), |stem| stem.to_string_lossy().into_owned());
+                    i18n::text_with(cx, "frame.saved_one", &[("name", &name), ("dir", &dir)])
+                } else {
+                    i18n::text_with(
+                        cx,
+                        "frames.saved",
+                        &[("n", &written.len().to_string()), ("dir", &dir)],
+                    )
+                };
+                self.toaster.update(cx, |toaster, cx| {
+                    toaster.push(Toast::new(message).severity(Severity::Success), cx);
+                });
+            }
+            Err(error) => {
+                log::error!("frames: {error:#}");
+                self.toast(
+                    i18n::text_with(cx, "error.export_failed", &[("message", &format!("{error:#}"))]),
+                    cx,
+                );
+            }
+        }
     }
 
     /// Writes the slices into `dir` on a background thread, and says so when they are written.
@@ -1207,6 +1660,9 @@ impl Editor {
             canvas.set_options(
                 Options {
                     tool: self.tool,
+                    frame: self.frame,
+                    colour: self.colour,
+                    filled: self.filled,
                     preview: self.preview,
                     show_ignored: self.show_ignored,
                     overlay: !self.bare,
@@ -1222,9 +1678,12 @@ impl Editor {
         let tool = self.tool;
         let read = self.background_read(cx);
         let shown = self.export_shown(cx);
-        let (list, name, doc, template) = (
+        let brush = self.brush();
+        let (list, name, frame_name, frames, doc, template) = (
             self.list.clone(),
             self.name_input.clone(),
+            self.frame_name.clone(),
+            self.frames.clone(),
             self.doc.clone(),
             self.template.clone(),
         );
@@ -1232,7 +1691,7 @@ impl Editor {
         if self.left_open {
             body = body.child(
                 column(Side::Left, self.left_width, cx)
-                    .child(panels::sides::left(tool, &read, cx)),
+                    .child(panels::sides::left(self.frame.is_some(), tool, &brush, &read, cx)),
             );
         }
         // The menu's host is a plain box: it has to be told to fill the room, or the canvas in it is nothing wide.
@@ -1242,9 +1701,20 @@ impl Editor {
             .child(self.canvas.clone());
         body = body.child(div().flex_1().min_w_0().relative().child(menu));
         if self.right_open {
-            body = body.child(column(Side::Right, self.right_width, cx).child(panels::sides::right(
-                &list, &name, &doc, &shown, &template, cx,
-            )));
+            let given = panels::sides::Right {
+                slices: &list,
+                frames: &frames,
+                list: self.listing,
+                name: &name,
+                frame_name: &frame_name,
+                doc: &doc,
+                frame: self.frame,
+                export: &shown,
+                template: &template,
+            };
+            body = body.child(
+                column(Side::Right, self.right_width, cx).child(panels::sides::right(given, cx)),
+            );
         }
         body.into_any_element()
     }
@@ -1260,6 +1730,7 @@ impl Render for Editor {
         let path_input = self.path_input().clone();
         if has_image {
             self.show_name(window, cx);
+            self.show_frame_name(window, cx);
         }
         let body: AnyElement = if has_image {
             self.body(cx)
@@ -1301,5 +1772,40 @@ impl Render for Editor {
                 ),
             )
             .child(ToastViewport::new("toasts", &toaster))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Hsla, Rgba, rgb};
+
+    use super::{shown, stored};
+    use sprite_core::Colour;
+
+    #[test]
+    fn a_colour_is_alike_in_the_document_and_the_colour_picker() {
+        // Every corner of the cube, greys, and one of each channel at its middle: each comes back as it went.
+        let mut colours = Vec::new();
+        for r in [0, 128, 255] {
+            for g in [0, 128, 255] {
+                for b in [0, 128, 255] {
+                    colours.push(Colour::rgb(r, g, b));
+                }
+            }
+        }
+        colours.extend((0..=255).map(|shade| Colour::rgb(shade, shade, shade)));
+        for colour in colours {
+            assert_eq!(stored(shown(colour)), colour, "{colour:?}");
+        }
+        // What the picker gives is taken as the nearest whole share of each channel.
+        let half = Hsla::from(Rgba {
+            r: 0.5,
+            g: 0.25,
+            b: 0.75,
+            a: 1.0,
+        });
+        assert_eq!(stored(half), Colour::rgb(128, 64, 191));
+        // Red as the picker has it from a packed colour.
+        assert_eq!(stored(Hsla::from(rgb(0xFF0000))), Colour::rgb(0xFF, 0x00, 0x00));
     }
 }

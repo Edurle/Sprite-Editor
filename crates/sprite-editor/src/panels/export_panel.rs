@@ -4,6 +4,7 @@ use ely_core::{
     buttons::Button,
     forms::{Choice, Input, RadioGroup, TextInput},
     layout::{Panel, h_stack, v_stack},
+    primitives::IconName,
     theme::ControlSize,
     typography::Ellipsis,
 };
@@ -19,6 +20,12 @@ use crate::{app::Editor, i18n};
 pub struct Shown {
     pub size: FrameSize,
     pub slices: usize,
+    /// How many frames the document holds.
+    pub frames: usize,
+    /// Whether a frame is on show, to be saved on its own.
+    pub frame: bool,
+    /// Whether something is being written, which keeps anything else from being.
+    pub busy: bool,
     /// Why the names would not do, when they would not.
     pub problem: Option<SharedString>,
     /// The folder written to last time.
@@ -91,7 +98,31 @@ pub fn view(
             .full_width()
             .disabled(!shown.ready)
             .on_click(clicked_in(cx, Editor::export)),
-        );
+        )
+        // The frames go to the same folder, by their names.
+        .when(shown.frame, |body| {
+            body.child(
+                Button::new("export-frame", i18n::text(cx, "export.save_frame"))
+                    .icon(IconName::Save)
+                    .size(ControlSize::Sm)
+                    .full_width()
+                    .disabled(shown.busy)
+                    .on_click(clicked_in(cx, Editor::save_frame)),
+            )
+        })
+        .when(shown.frames > 0, |body| {
+            body.child(
+                Button::new(
+                    "export-frames",
+                    i18n::text_with(cx, "export.save_frames", &[("n", &shown.frames.to_string())]),
+                )
+                .icon(IconName::Save)
+                .size(ControlSize::Sm)
+                .full_width()
+                .disabled(shown.busy)
+                .on_click(clicked_in(cx, Editor::save_frames)),
+            )
+        });
     Panel::new(i18n::text(cx, "panel.export"))
         .flex_none()
         .child(body)

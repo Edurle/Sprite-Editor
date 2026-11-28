@@ -1,8 +1,11 @@
 //! The parts of the window around the canvas.
 
 pub mod background;
+pub mod brush;
 pub mod columns;
 pub mod export_panel;
+pub mod frame;
+pub mod frame_list;
 pub mod properties;
 pub mod sides;
 pub mod slice_list;
