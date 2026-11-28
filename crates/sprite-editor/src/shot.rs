@@ -10,9 +10,9 @@ use std::{
 
 use std::path::PathBuf;
 
-use gpui::{App, Window, WindowHandle};
+use gpui::{App, Context, Window, WindowHandle};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use sprite_core::{Rect, SheetImage, Viewport};
+use sprite_core::{Rect, SheetImage, Viewport, export};
 use crate::{
     app::Editor,
     args::Args,
@@ -97,13 +97,39 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
                 }
             }
         }
+        // A palette: the sheet's colours kept to a number, and a frame showing them alone.
+        if args.palette {
+            let colours = args.colours.unwrap_or(16);
+            match window.update(cx, |editor, _, cx| editor.palette_check(colours, cx)) {
+                Ok(Ok((found, kept))) => {
+                    if !wait_settled(&window, cx).await {
+                        std::process::exit(1);
+                    }
+                    println!("palette: {found} colours in what the sheet's slices show, kept to {kept}; the frame on show in the indexed mode");
+                }
+                Ok(Err(error)) => {
+                    eprintln!("palette: {error:#}");
+                    code |= 1;
+                }
+                Err(error) => {
+                    eprintln!("palette: the window is gone: {error}");
+                    code |= 1;
+                }
+            }
+        }
         if let Some(path) = &args.gif {
             code |= gif_check(&window, path, cx).await;
         }
+        if let Some(path) = &args.png {
+            code |= indexed_png(&window, path, cx).await;
+        }
         if let Some(path) = &args.shot {
-            // An animation is held against each of its moments in turn; anything else, against the one picture.
+            // An animation is held against each of its moments in turn, and a palette against the batch
+            // operation previewed and done; anything else, against the one picture.
             if args.animate && args.verify {
                 code |= moments(&window, path, cx).await;
+            } else if args.palette {
+                code |= batch(&window, path, args.verify, cx).await;
             } else {
                 code |= screenshot(&window, path, args.verify, painted.as_deref(), cx).await;
             }
@@ -165,7 +191,7 @@ async fn still_capture(
     }
 }
 
-/// Waits until the canvas has taken the animation on show as the document has it, and two frames more have
+/// Waits until the canvas shows what the editor asks of it, as the document has it, and two frames more have
 /// been painted after the one that drew it. The frames are asked for: a window with nothing left to change
 /// draws none of itself, and the renderer is let present a frame before it starts the next, so two after it
 /// say it has reached the screen, however slowly the compositor takes the window. `false` in time for none.
@@ -178,7 +204,7 @@ async fn wait_shown(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) -> b
                 // Ask for the next frame, whether to draw the moment or to follow it: the canvas is told
                 // to draw again, as anything on screen is.
                 editor.canvas().update(cx, |_, cx| cx.notify());
-                editor.shows_stage(cx).then_some(editor.paints(cx))
+                editor.shows_asked(cx).then_some(editor.paints(cx))
             })
             .ok()
             .flatten();
@@ -432,6 +458,244 @@ async fn moments(window: &WindowHandle<Editor>, path: &Path, cx: &mut gpui::Asyn
         if flat && close && entire { "PASS" } else { "FAIL" }
     );
     i32::from(!(flat && close && entire))
+}
+
+/// Writes the frame on show as an indexed PNG to `path`, as the indexed mode writes frames out, reads it back,
+/// and holds it against the frame: a PNG of a palette, its palette no larger than the document's, and every
+/// pixel that shows in the frame's colour. The status is 0 when it holds.
+async fn indexed_png(window: &WindowHandle<Editor>, path: &Path, cx: &mut gpui::AsyncApp) -> i32 {
+    let written = window
+        .update(cx, |editor, _, cx| editor.write_indexed(path, cx))
+        .ok()
+        .and_then(|written| written.ok());
+    let Some((colours, stood)) = written else {
+        eprintln!("png: the frame was not written as the document stands");
+        return 1;
+    };
+    let png = export::read_indexed(&std::fs::read(path).expect("the PNG's bytes")).expect("a PNG");
+    let Some(png) = png.filter(|png| png.size == (stood.w, stood.h)) else {
+        eprintln!("png: FAIL: not an indexed PNG the size of the frame");
+        return 1;
+    };
+    // The place for the pixels that show nothing is black, and no colour of the palette.
+    let kept = png.entries.len() - usize::from(png.clear.is_some());
+    let back = SheetImage::load(path).expect("the PNG reads");
+    let alike = stood.bgra.len() == back.bgra.len()
+        && stood
+            .bgra
+            .chunks_exact(4)
+            .zip(back.bgra.chunks_exact(4))
+            .all(|(stood, back)| {
+                if stood[3] == 0 {
+                    back[3] == 0
+                } else {
+                    stood == back
+                }
+            });
+    let holds = kept <= colours && alike;
+    println!(
+        "png: indexed, {kept} colours of the palette's {colours}, {} x {}; every pixel that shows {} as on the frame",
+        stood.w,
+        stood.h,
+        if alike { "is" } else { "is NOT" }
+    );
+    println!("png: {}", if holds { "PASS" } else { "FAIL" });
+    i32::from(!holds)
+}
+
+/// What the checks on a batch operation came to over the frames of the window held.
+#[derive(Default)]
+struct Tally {
+    pixels: u32,
+    blocks: u32,
+    mixed: u32,
+    largest: u8,
+    /// Whether everything that was to be seen was, and every picture was as the document has it.
+    entire: bool,
+}
+
+impl Tally {
+    /// Takes in the verdict of one frame of the window held against a picture.
+    fn take(&mut self, verify: &Verify, opaque: u32) {
+        self.pixels += verify.pixels;
+        self.blocks += verify.blocks;
+        self.mixed += verify.mixed_blocks;
+        self.largest = self.largest.max(verify.max_diff);
+        self.entire &= verify.blocks == opaque;
+    }
+}
+
+/// How many pixels of a picture show.
+fn opaque_pixels(picture: &SheetImage) -> u32 {
+    picture
+        .bgra
+        .chunks_exact(4)
+        .filter(|pixel| pixel[3] == 255)
+        .count() as u32
+}
+
+/// Holds the still window against `expected`, pixel for pixel where it is opaque. The verdict, and how many
+/// pixels of the picture show; `None` when the window cannot be read or compared.
+async fn hold(
+    window: &WindowHandle<Editor>,
+    expected: &SheetImage,
+    what: &str,
+    cx: &mut gpui::AsyncApp,
+) -> Option<(Verify, u32)> {
+    let (width, height, bgrx) = still_capture(window, cx).await?;
+    let opaque = opaque_pixels(expected);
+    let verify = window
+        .update(cx, |editor, _, cx| {
+            editor.verify_against(expected, &colours(&bgrx), width, height, cx)
+        })
+        .ok()
+        .flatten();
+    let Some(verify) = verify else {
+        eprintln!("verify: {what}: nothing to compare with");
+        return None;
+    };
+    println!(
+        "verify: {what}: {} captured pixels on {} of {opaque} opaque pixels; {} not flat; largest channel difference {}",
+        verify.pixels, verify.blocks, verify.mixed_blocks, verify.max_diff
+    );
+    Some((verify, opaque))
+}
+
+/// Brings the canvas to show what the editor asks of it after `change`, and to stand still: `false` when that
+/// takes too long, and then it is said.
+async fn changed(
+    window: &WindowHandle<Editor>,
+    what: &str,
+    change: impl FnOnce(&mut Editor, &mut Context<Editor>) + Send + 'static,
+    cx: &mut gpui::AsyncApp,
+) -> bool {
+    if window.update(cx, |editor, _, cx| change(editor, cx)).is_err() {
+        eprintln!("verify: {what}: the window is gone");
+        return false;
+    }
+    // Not a count of milliseconds but of frames, as ever with a window the compositor may take slowly.
+    if !wait_shown(window, cx).await {
+        eprintln!("verify: {what} did not come on screen in time. {COVERED}");
+        return false;
+    }
+    wait_settled(window, cx).await
+}
+
+/// Holds the window against a batch operation on the frame on show, as the document has it in the indexed mode:
+/// the operation previewed over the frame; done, when the canvas must show what the preview showed; and taken
+/// back, when it must show the frame as it stood before, to the pixel. The picture of the window is kept with
+/// the preview on show. The status is 0 when all three hold.
+async fn batch(window: &WindowHandle<Editor>, path: &Path, verify: bool, cx: &mut gpui::AsyncApp) -> i32 {
+    // The frame as it stands before anything is done to it.
+    let stood = window
+        .read_with(cx, |editor, cx| editor.stood_frame(cx))
+        .ok()
+        .flatten();
+    let Some(stood) = stood else {
+        eprintln!("batch: no frame is on show to preview an operation over");
+        return 1;
+    };
+    let preview = window
+        .update(cx, |editor, _, cx| editor.outline_check(cx))
+        .ok()
+        .flatten();
+    let Some(preview) = preview else {
+        eprintln!("batch: no preview of an operation came");
+        return 1;
+    };
+    if !changed(window, "the preview", |_, cx| cx.notify(), cx).await {
+        return 1;
+    }
+    let Some((width, height, bgrx)) = still_capture(window, cx).await else {
+        return 1;
+    };
+    if let Err(error) = write_png(path, width, height, &bgrx) {
+        eprintln!("shot: {error}");
+        return 1;
+    }
+    println!("shot: {width}x{height} written to {}", path.display());
+    if !verify {
+        return 0;
+    }
+
+    let mut tally = Tally {
+        entire: true,
+        ..Tally::default()
+    };
+    let Some((verify, opaque)) = hold(window, &preview, "the preview", cx).await else {
+        return 1;
+    };
+    tally.take(&verify, opaque);
+
+    // Done: the frame is what the preview showed, pixel for pixel, and the canvas shows it.
+    let done = window
+        .update(cx, |editor, _, cx| {
+            editor.apply_batch(cx);
+            editor.stood_frame(cx)
+        })
+        .ok()
+        .flatten();
+    let Some(done) = done else {
+        eprintln!("verify: the frame is gone once the operation was done");
+        return 1;
+    };
+    let alike = done.bgra == preview.bgra;
+    println!(
+        "verify: done, the frame is what the preview showed, pixel for pixel: {}",
+        if alike { "yes" } else { "NO" }
+    );
+    tally.entire &= alike;
+    if !changed(window, "the operation done", |_, cx| cx.notify(), cx).await {
+        return 1;
+    }
+    let Some((verify, opaque)) = hold(window, &done, "the operation done", cx).await else {
+        return 1;
+    };
+    tally.take(&verify, opaque);
+
+    // Taken back: the frame is as it stood, to the pixel, and the canvas shows it.
+    let back = window
+        .update(cx, |editor, _, cx| {
+            editor.undo(cx);
+            editor.stood_frame(cx)
+        })
+        .ok()
+        .flatten();
+    let Some(back) = back else {
+        eprintln!("verify: the frame is gone once the operation was taken back");
+        return 1;
+    };
+    let alike = back.bgra == stood.bgra;
+    println!(
+        "verify: taken back, the frame is as it stood, to the pixel: {}",
+        if alike { "yes" } else { "NO" }
+    );
+    tally.entire &= alike;
+    if !changed(window, "the operation taken back", |_, cx| cx.notify(), cx).await {
+        return 1;
+    }
+    let Some((verify, opaque)) = hold(window, &back, "the operation taken back", cx).await else {
+        return 1;
+    };
+    tally.take(&verify, opaque);
+
+    // As ever with a frame: no pixel blended, no channel off by more than one, and every opaque pixel seen.
+    let flat = tally.mixed == 0 && tally.pixels > 0;
+    let close = tally.largest <= 1;
+    println!(
+        "verify: {} captured pixels on {} opaque pixels over the preview, the operation done and taken back; \
+         {} not flat; largest channel difference {}",
+        tally.pixels, tally.blocks, tally.mixed, tally.largest
+    );
+    println!(
+        "verify: {}",
+        if flat && close && tally.entire {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
+    i32::from(!(flat && close && tally.entire))
 }
 
 /// Writes the animation on show as a GIF to `path`, reads it back, and says whether it keeps the animation: a

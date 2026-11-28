@@ -33,11 +33,19 @@ pub struct Args {
     pub gif: Option<PathBuf>,
     /// With `perf`: measure the frame times without panning anything, as while an animation plays.
     pub still: bool,
+    /// Take the sheet's palette, make a frame of the first slice, keep the palette to `colours` colours and show
+    /// the frame in the indexed mode: for the checks on a palette.
+    pub palette: bool,
+    /// With `palette`: how many colours to keep, sixteen by default.
+    pub colours: Option<u16>,
+    /// With `palette`: write the frame as an indexed PNG to this file, read it back, and say whether it shows the
+    /// palette's colours alone.
+    pub png: Option<PathBuf>,
 }
 
 impl Args {
     /// How to call the editor.
-    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH]";
+    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH]";
 
     /// Reads arguments from `words`.
     pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
@@ -75,6 +83,17 @@ impl Args {
                 "--onion" => args.onion = true,
                 "--gif" => args.gif = Some(PathBuf::from(value("--gif")?)),
                 "--still" => args.still = true,
+                "--palette" => args.palette = true,
+                "--colours" => {
+                    let colours = value("--colours")?;
+                    args.colours = Some(
+                        u16::try_from(colours.parse::<u32>().with_context(|| format!("--colours {colours:?} is not a whole number"))?)
+                            .ok()
+                            .filter(|colours| (1..=sprite_core::palette::MOST as u16).contains(colours))
+                            .context("--colours lies between 1 and 255, a PNG's palette less one place")?,
+                    );
+                }
+                "--png" => args.png = Some(PathBuf::from(value("--png")?)),
                 option if option.starts_with('-') => bail!("unknown option {option}"),
                 sheet => args.path = Some(PathBuf::from(sheet)),
             }
@@ -82,15 +101,18 @@ impl Args {
         if args.verify && args.shot.is_none() {
             bail!("--verify compares a --shot; give both");
         }
-        if args.paint && args.scale.is_none() {
-            bail!("--paint shows the frame at a --scale; give both, as in --scale 4");
+        if (args.paint || args.palette) && args.scale.is_none() {
+            bail!("--paint and --palette show a frame at a --scale; give both, as in --scale 4");
         }
-        // The checks on a frame and on an animation each take the canvas.
-        if args.paint && args.animate {
-            bail!("--paint and --animate each take the canvas; give one of them");
+        // The checks on a frame, on an animation and on a palette each take the canvas.
+        if usize::from(args.paint) + usize::from(args.animate) + usize::from(args.palette) > 1 {
+            bail!("--paint, --animate and --palette each take the canvas; give one of them");
         }
         if (args.onion || args.gif.is_some()) && !args.animate {
             bail!("--onion and --gif are of an animation; give --animate too");
+        }
+        if (args.colours.is_some() || args.png.is_some()) && !args.palette {
+            bail!("--colours and --png are of a palette; give --palette too");
         }
         Ok(args)
     }
@@ -224,6 +246,12 @@ mod tests {
         assert_eq!(args.gif.as_deref(), Some(Path::new("walk.gif")));
         assert_eq!(args.perf, Some(5.0));
         assert_eq!(args.shot.as_deref(), Some(Path::new("out.png")));
+
+        let args = Args::from(words("a.png --scale 4 --palette --colours 8 --png indexed.png --shot out.png --verify"))
+            .expect("valid");
+        assert!(args.palette && args.verify);
+        assert_eq!(args.colours, Some(8));
+        assert_eq!(args.png.as_deref(), Some(Path::new("indexed.png")));
     }
 
     #[test]
@@ -246,6 +274,14 @@ mod tests {
             "a.png --animate --paint",
             "a.png --onion",
             "a.png --gif walk.gif",
+            "a.png --palette",
+            "a.png --animate --palette",
+            "a.png --colours 8",
+            "a.png --colours",
+            "a.png --colours many",
+            "a.png --colours 256",
+            "a.png --png indexed.png",
+            "a.png --palette --scale 4 --png",
         ] {
             let error = Args::from(words(text)).expect_err(text);
             assert!(!error.to_string().is_empty(), "{text}");
