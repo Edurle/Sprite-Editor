@@ -3050,6 +3050,73 @@ mod tests {
     }
 
     #[test]
+    fn a_moment_carried_from_its_place_shows_there_in_the_skins_and_the_reel_follows_the_stage() {
+        let mut document = four_frames();
+        document.checkpoint();
+        document.rotate(2, 1);
+        document.checkpoint();
+        document
+            .add_animation(Animation::new("walk", [0, 1, 2], 100).expect("an animation"))
+            .expect("an animation");
+
+        // No further than a frame is carried, and nothing changes for asking.
+        for (x, y) in [(256, 0), (0, -256)] {
+            assert!(document.set_moment_offset(0, 0, x, y).is_err());
+        }
+        assert_eq!(document.moment_offset(0, 0), Some((0, 0)));
+        assert!(document.set_moment_offset(0, 9, 1, 0).is_err());
+        assert_eq!(document.moment_offset(0, 9), None);
+
+        // The first frame, 10 x 8, stands at (0, 2) of a 10 x 10 stage, its ink at (2, 4) to (6, 8).
+        // Carried six right it reaches to the twelfth column, and the stage grows to be 16 wide. Every
+        // moment shows on a stage that large, and the others stand where they did, since it grew only on
+        // the right.
+        document.checkpoint();
+        document.set_moment_offset(0, 0, 6, 0).expect("carried");
+        assert_eq!(document.moment_offset(0, 0), Some((6, 0)));
+        for at in 0..3 {
+            let shown = document.stage(0, at, None).expect("a stage");
+            assert_eq!((shown.w, shown.h), (16, 10));
+        }
+        let frame = document.frame_picture(1).expect("a frame");
+        assert_eq!(
+            document.stage(0, 1, None).expect("a stage").pixel(3, 5),
+            frame.pixel(3, 3),
+            "the second frame where it stood"
+        );
+        // The carried moment on show: whole, where it was carried to, and nothing where it would have stood.
+        let shown = document.stage(0, 0, None).expect("a stage");
+        assert_eq!(shown.pixel(9, 5), Some(INK.0));
+        assert_eq!(shown.pixel(3, 5).map(|pixel| pixel[3]), Some(0));
+
+        // The second moment with the first as a skin before it: the first frame shows through where it
+        // was carried to, at the ninth column, which the frame on show leaves empty. Had it not been
+        // carried, its ink would lie under the frame on show's, at the third column.
+        let skin = Skin {
+            before: 1,
+            after: 0,
+            opacity: 50,
+        };
+        let shown = document.stage(0, 1, Some(skin)).expect("a stage");
+        let half = [INK.0[0], INK.0[1], INK.0[2], 128];
+        assert_eq!(shown.pixel(9, 5), Some(half));
+        assert_eq!(shown.pixel(3, 5), frame.pixel(3, 3), "the frame on show covers the skin there");
+
+        // The animation as it is written: every moment a picture as large as the stage.
+        let reel = crate::reel::Reel::of(&document, 0).expect("a reel");
+        assert!(reel.moments.iter().all(|shown| (shown.picture.w, shown.picture.h) == (16, 10)));
+
+        // One step, taken back and brought again.
+        document.checkpoint();
+        assert!(document.undo());
+        assert_eq!(document.moment_offset(0, 0), Some((0, 0)));
+        assert_eq!(document.stage(0, 0, None).expect("a stage").w, 10);
+        assert!(document.redo());
+        assert_eq!(document.moment_offset(0, 0), Some((6, 0)));
+        assert_eq!(document.stage(0, 0, None).expect("a stage").w, 16);
+    }
+
+    #[test]
     fn two_hundred_steps_go_back_and_come_again_in_a_hurry() {
         let mut document = painted(256, 256);
         for step in 0..200u32 {
