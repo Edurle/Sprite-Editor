@@ -525,7 +525,7 @@ pub fn run(
 }
 
 /// Writes `picture` to `path` as a PNG.
-fn write_png(path: &Path, picture: &Picture) -> Result<()> {
+pub(crate) fn write_png(path: &Path, picture: &Picture) -> Result<()> {
     let view = Mat::new_rows_cols_with_bytes::<Vec4b>(picture.h, picture.w, &picture.bgra)
         .context("the picture's pixels do not match its size")?;
     let written = imgcodecs::imwrite(path, &view, &Vector::new())
