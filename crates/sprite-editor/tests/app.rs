@@ -3703,3 +3703,42 @@ fn a_thumbnail_never_stands_for_a_frame_of_another_sheet_at_the_same_place(cx: &
     let _ = std::fs::remove_dir_all(first.parent().unwrap());
     let _ = std::fs::remove_dir_all(second.parent().unwrap());
 }
+
+#[gpui::test]
+fn the_checks_on_a_project_keep_one_open_it_again_and_show_its_animation(cx: &mut TestAppContext) {
+    let (editor, cx) = opened(cx, "checked.png", 8.0);
+    let path = scratch("checked.sprite");
+    // What the self-check does, in its order: keep a project of the sheet, open it again, and show the animation.
+    let kept = cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.project_check(16, &path, cx)));
+    let kept = kept.expect("kept");
+    assert!(path.exists());
+    assert_eq!(kept.counts(), (3, 3, 1));
+    cx.run_until_parked();
+    draw(cx);
+    // While the file is being read, what stands open is the sheet still, and it does not count as settled.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.open_path(path.clone(), cx)));
+    assert!(
+        matches!(standing(&editor, cx).0, Some(Opened::Sheet(_))),
+        "the sheet is what stands open, settled, until the file has been read"
+    );
+    assert!(!editor.read_with(cx, |editor, cx| editor.is_settled(cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert!(editor.read_with(cx, |editor, cx| editor.is_settled(cx)));
+    assert_eq!(standing(&editor, cx).0, Some(Opened::Project(path.clone())));
+    let opened = cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.project_opened(cx)));
+    let opened = opened.expect("opened");
+    assert!(kept.apart(&opened).is_empty(), "{:?}", kept.apart(&opened));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        on_show(&editor, cx),
+        (Some(0), 2, Some(2)),
+        "the animation is on show at the moment that was carried"
+    );
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((18, 12)));
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 2, None));
+    let _ = std::fs::remove_file(&path);
+}

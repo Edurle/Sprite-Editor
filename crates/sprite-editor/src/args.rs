@@ -36,16 +36,26 @@ pub struct Args {
     /// Take the sheet's palette, make a frame of the first slice, keep the palette to `colours` colours and show
     /// the frame in the indexed mode: for the checks on a palette.
     pub palette: bool,
-    /// With `palette`: how many colours to keep, sixteen by default.
+    /// With `palette` or `project`: how many colours to keep, sixteen by default.
     pub colours: Option<u16>,
     /// With `palette`: write the frame as an indexed PNG to this file, read it back, and say whether it shows the
     /// palette's colours alone.
     pub png: Option<PathBuf>,
+    /// Make an animation of the first slices, paint on it, carry a moment, keep the palette to `colours` and
+    /// keep the document as a project, then open that project again and hold it against what was kept: for the
+    /// checks on a project.
+    pub project: bool,
+    /// With `project`: where to keep the project. Beside the picture of the window when there is one, else in
+    /// the temporary folder.
+    pub save: Option<PathBuf>,
+    /// With `project`: pack the frames of the project opened again into this folder, and hold them against the
+    /// document's frames once cut back.
+    pub pack: Option<PathBuf>,
 }
 
 impl Args {
     /// How to call the editor.
-    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH]";
+    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH]";
 
     /// Reads arguments from `words`.
     pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
@@ -84,6 +94,9 @@ impl Args {
                 "--gif" => args.gif = Some(PathBuf::from(value("--gif")?)),
                 "--still" => args.still = true,
                 "--palette" => args.palette = true,
+                "--project" => args.project = true,
+                "--save" => args.save = Some(PathBuf::from(value("--save")?)),
+                "--pack" => args.pack = Some(PathBuf::from(value("--pack")?)),
                 "--colours" => {
                     let colours = value("--colours")?;
                     args.colours = Some(
@@ -101,18 +114,29 @@ impl Args {
         if args.verify && args.shot.is_none() {
             bail!("--verify compares a --shot; give both");
         }
-        if (args.paint || args.palette) && args.scale.is_none() {
-            bail!("--paint and --palette show a frame at a --scale; give both, as in --scale 4");
+        if (args.paint || args.palette || args.project) && args.scale.is_none() {
+            bail!("--paint, --palette and --project show a frame at a --scale; give both, as in --scale 4");
         }
-        // The checks on a frame, on an animation and on a palette each take the canvas.
-        if usize::from(args.paint) + usize::from(args.animate) + usize::from(args.palette) > 1 {
-            bail!("--paint, --animate and --palette each take the canvas; give one of them");
+        // The checks on a frame, on an animation, on a palette and on a project each take the canvas.
+        if usize::from(args.paint)
+            + usize::from(args.animate)
+            + usize::from(args.palette)
+            + usize::from(args.project)
+            > 1
+        {
+            bail!("--paint, --animate, --palette and --project each take the canvas; give one of them");
         }
         if (args.onion || args.gif.is_some()) && !args.animate {
             bail!("--onion and --gif are of an animation; give --animate too");
         }
-        if (args.colours.is_some() || args.png.is_some()) && !args.palette {
-            bail!("--colours and --png are of a palette; give --palette too");
+        if args.png.is_some() && !args.palette {
+            bail!("--png is of a palette; give --palette too");
+        }
+        if args.colours.is_some() && !(args.palette || args.project) {
+            bail!("--colours is of a palette or of a project; give --palette or --project too");
+        }
+        if (args.save.is_some() || args.pack.is_some()) && !args.project {
+            bail!("--save and --pack are of a project; give --project too");
         }
         Ok(args)
     }

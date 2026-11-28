@@ -118,6 +118,35 @@ impl Plan {
         }
     }
 
+    /// How many slices, frames and animations it holds.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (self.slices.len(), self.frames.len(), self.animations.len())
+    }
+
+    /// What stands otherwise in `other` than in this, each part by its name; nothing when the two are alike.
+    /// For a check that has held two plans against each other and found them apart, to say where.
+    pub fn apart(&self, other: &Plan) -> Vec<&'static str> {
+        let mut apart = Vec::new();
+        let mut say = |alike: bool, what: &'static str| {
+            if !alike {
+                apart.push(what);
+            }
+        };
+        say(self.file == other.file && self.stem == other.stem, "the sheet's name");
+        say(self.source == other.source, "the sheet");
+        say(self.background == other.background, "how the sheet is read");
+        say(self.params == other.params, "how the sheet is cut");
+        say(self.slices == other.slices, "the slices");
+        say(self.ignored == other.ignored, "the regions left out");
+        say(self.selection == other.selection, "the selection");
+        say(self.frames == other.frames, "the frames");
+        say(self.animations == other.animations, "the animations");
+        say(self.palette == other.palette, "the palette");
+        say(self.indexed == other.indexed, "the indexed mode");
+        say(self.export == other.export, "how the pictures are written");
+        apart
+    }
+
     /// The entries of the file: the description, the sheet, and each layer of each frame.
     fn entries(&self) -> Result<Vec<Entry>> {
         let frames = self.frames.iter().enumerate().map(|(index, frame)| Layers {
@@ -1048,6 +1077,37 @@ mod tests {
         let error = write(&plan(&document), &path).expect_err("nowhere to write");
         assert!(error.to_string().contains("could not write"), "{error:#}");
         assert!(!path.parent().expect("a folder").exists());
+    }
+
+    #[test]
+    fn two_plans_are_held_against_each_other_part_by_part() {
+        let plan = plan(&everything());
+        assert!(plan.apart(&plan).is_empty(), "a plan is alike to itself");
+        // Another sheet's name, another way of cutting, another frame, no animation and not in the indexed
+        // mode: each said by name. The sheet, how it is read, the slices and the rest are alike, and are not.
+        let mut other = everything();
+        other.params.min_area = 32;
+        other.add_frame(Frame::new(4, 4, "fourth").expect("a frame"));
+        other.animations.clear();
+        other.indexed = false;
+        let apart = plan.apart(&super::Plan::of(
+            &other,
+            SheetName {
+                file: "other.png",
+                stem: "other",
+            },
+            &options(),
+        ));
+        assert_eq!(
+            apart,
+            [
+                "the sheet's name",
+                "how the sheet is cut",
+                "the frames",
+                "the animations",
+                "the indexed mode",
+            ]
+        );
     }
 
     #[test]

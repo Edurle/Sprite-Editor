@@ -110,7 +110,7 @@ pub enum Opened {
 
 impl Opened {
     /// The file.
-    fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         match self {
             Self::Sheet(path) | Self::Project(path) => path,
         }
@@ -202,6 +202,18 @@ pub struct PlayReport {
     /// How far each moment's time on screen was from its own, in milliseconds: the mean, and the most.
     pub mean_off_ms: f64,
     pub most_off_ms: f64,
+}
+
+/// Whether `back` shows what `shown` does, pixel for pixel where they show. What shows nothing in a picture cut
+/// from an atlas, or read from an indexed PNG, keeps no colour: what the frame keeps under it is not the atlas's
+/// to say.
+fn shows_the_same(back: &export::Picture, shown: &export::Picture) -> bool {
+    (back.w, back.h) == (shown.w, shown.h)
+        && back
+            .bgra
+            .chunks_exact(4)
+            .zip(shown.bgra.chunks_exact(4))
+            .all(|(a, b)| a[3] == b[3] && (a[3] == 0 || a == b))
 }
 
 /// `colour` as the colour picker has it.
@@ -849,9 +861,10 @@ impl Editor {
         }
     }
 
-    /// Whether the sheet is on screen whole and its slices are in.
+    /// Whether what was opened last is on screen whole, with its slices in or, for a project, read whole: not
+    /// while another file is being read, though what was open before it still stands settled.
     pub fn is_settled(&self, cx: &App) -> bool {
-        self.sliced && self.canvas.read(cx).is_settled(cx)
+        self.sliced && self.loading.is_none() && self.canvas.read(cx).is_settled(cx)
     }
 
     /// The canvas's size in device pixels.
@@ -1212,6 +1225,92 @@ impl Editor {
         self.show_frame(index, cx);
         self.show_list(List::Palette, cx);
         Ok((found, kept))
+    }
+
+    /// For the checks on a project: makes an animation of the first slices and shows it, paints on the frame of
+    /// its first moment with the tools the canvas calls, carries the third moment from where it stands, keeps
+    /// the palette to `colours` colours and turns the indexed mode on; then keeps the document as a project to
+    /// `path`. What was kept, to hold what is opened against.
+    pub fn project_check(
+        &mut self,
+        colours: u16,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<project::Plan> {
+        self.animate_check(false, cx)?;
+        self.palette_limit = colours;
+        let painted = self.doc.update(cx, |doc, cx| -> anyhow::Result<()> {
+            // A stroke, a filled square, the third moment carried and the indexed mode: a step each, as each is
+            // from the canvas.
+            let index = 0;
+            let (w, h) = (doc.frames[index].w, doc.frames[index].h);
+            doc.checkpoint();
+            doc.line(
+                index,
+                (w / 12, 3),
+                (w - 1 - w / 12, 3),
+                Colour::rgb(0xFF, 0x00, 0x00),
+                None,
+            );
+            doc.checkpoint();
+            doc.rectangle(
+                index,
+                Rect::new(w / 3, h / 3, w / 4, h / 4),
+                Colour::rgb(0x00, 0xE0, 0x50),
+                true,
+                None,
+            );
+            doc.checkpoint();
+            doc.set_moment_offset(0, 2, 8, -4)?;
+            doc.checkpoint();
+            doc.extract_palette(Source::Frames, palette::MOST);
+            doc.checkpoint();
+            doc.extract_palette(Source::Frames, usize::from(colours));
+            doc.checkpoint();
+            doc.set_indexed(true);
+            cx.notify();
+            Ok(())
+        });
+        painted?;
+        let plan = self.kept(cx);
+        let bytes = project::write(&plan, path)?;
+        self.doc.update(cx, |doc, cx| {
+            doc.saved();
+            cx.notify();
+        });
+        log::info!("project: {bytes} bytes kept to {}", path.display());
+        Ok(plan)
+    }
+
+    /// For the checks on a project: what was opened again is shown as its animation, at the moment that was
+    /// carried. What the document holds, to hold against what was kept.
+    pub fn project_opened(&mut self, cx: &mut Context<Self>) -> Option<project::Plan> {
+        self.show_animation(0, cx);
+        self.show_moment(2, cx);
+        Some(self.kept(cx))
+    }
+
+    /// For the checks on packing: packs the frames into `dir` as the button would, reads the atlas and the file
+    /// beside it back, cuts the frames apart, and counts those that show what the document's frames show. How
+    /// many frames there are, how many came back, how large the atlas is, and how full it is.
+    pub fn pack_check(
+        &mut self,
+        dir: &Path,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<(usize, usize, (i32, i32), u32)> {
+        let doc = self.doc.read(cx);
+        let plan = pack::Plan::of(doc, &self.sheet.1, self.atlas_width, self.export_size)?;
+        let (size, full) = (plan.size(), plan.full());
+        let written = pack::write(&plan, dir)?;
+        let atlas = SheetImage::load(&written.png)?;
+        let index = pack::read(&std::fs::read(&written.json)?)?;
+        let frames = doc.frames.len();
+        let alike = pack::cut(&atlas, &index)?
+            .iter()
+            .zip(&doc.frames)
+            .filter(|(back, frame)| shows_the_same(back, &frame.picture()))
+            .count();
+        Ok((frames, alike, size, full))
     }
 
     /// For the checks: writes the frame on show as an indexed PNG of the document's palette to `path`, as the
@@ -3053,21 +3152,7 @@ impl Editor {
         // it is saved at, whatever is done to it while the file is written.
         let (place, plan) = {
             self.doc.update(cx, |doc, _| doc.settle());
-            let doc = self.doc.read(cx);
-            (
-                doc.standing(),
-                project::Plan::of(
-                    doc,
-                    export::SheetName {
-                        file: &self.sheet.0,
-                        stem: &self.sheet.1,
-                    },
-                    &ExportOptions {
-                        size: self.export_size,
-                        template: self.template.read(cx).text().to_string(),
-                    },
-                ),
-            )
+            (self.doc.read(cx).standing(), self.kept(cx))
         };
         let generation = self.generation;
         let written = path.clone();
@@ -3077,6 +3162,22 @@ impl Editor {
             let _ = this.update(cx, |editor, cx| editor.saved(written, place, path, generation, cx));
         }));
         cx.notify();
+    }
+
+    /// What is open as a project file's writer takes it: the document, its sheet's name, and how its pictures
+    /// are written.
+    fn kept(&self, cx: &App) -> project::Plan {
+        project::Plan::of(
+            self.doc.read(cx),
+            export::SheetName {
+                file: &self.sheet.0,
+                stem: &self.sheet.1,
+            },
+            &ExportOptions {
+                size: self.export_size,
+                template: self.template.read(cx).text().to_string(),
+            },
+        )
     }
 
     fn saved(

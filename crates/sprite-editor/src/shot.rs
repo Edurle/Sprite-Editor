@@ -14,7 +14,7 @@ use gpui::{App, Context, Window, WindowHandle};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sprite_core::{Rect, SheetImage, Viewport, export};
 use crate::{
-    app::Editor,
+    app::{Editor, Opened},
     args::Args,
     canvas::{PerfReport, Verify},
 };
@@ -33,6 +33,19 @@ fn beside(shot: &Path, what: &str) -> PathBuf {
         .and_then(|stem| stem.to_str())
         .unwrap_or("shot");
     shot.with_file_name(format!("{stem}-{what}.png"))
+}
+
+/// Where `--project` keeps the project when `--save` names nowhere: beside the picture of the window when there
+/// is one, else in the temporary folder.
+fn kept_at(args: &Args) -> PathBuf {
+    if let Some(path) = &args.save {
+        return path.clone();
+    }
+    let name = format!("sprite-editor-project-{}.sprite", std::process::id());
+    match &args.shot {
+        Some(shot) => shot.with_file_name(name),
+        None => std::env::temp_dir().join(name),
+    }
 }
 
 /// Where `--paint` keeps the frame it paints on: beside the picture of the window, `-frame` after its stem.
@@ -117,6 +130,92 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
                 }
             }
         }
+        // A project of the sheet is kept and opened again, and held against what was kept; what was opened is
+        // then on show, as its animation.
+        if args.project {
+            let colours = args.colours.unwrap_or(16);
+            let path = kept_at(&args);
+            let plan = match window.update(cx, |editor, _, cx| {
+                editor.project_check(colours, &path, cx)
+            }) {
+                Ok(Ok(plan)) => {
+                    if !wait_settled(&window, cx).await {
+                        std::process::exit(1);
+                    }
+                    let (slices, frames, animations) = plan.counts();
+                    println!(
+                        "project: {slices} slices, {frames} frames and {animations} animations, the palette kept to {colours} colours, kept to {}",
+                        path.display()
+                    );
+                    Some(plan)
+                }
+                Ok(Err(error)) => {
+                    eprintln!("project: {error:#}");
+                    code |= 1;
+                    None
+                }
+                Err(error) => {
+                    eprintln!("project: the window is gone: {error}");
+                    code |= 1;
+                    None
+                }
+            };
+            if let Some(plan) = plan {
+                // Opened again the way the toolbar's list or a drop opens one: read on a thread of its own.
+                let gone = window.update(cx, |editor, _, cx| editor.open_path(path.clone(), cx));
+                if let Err(error) = gone {
+                    eprintln!("project: the window is gone: {error}");
+                    code |= 1;
+                } else if !wait_settled(&window, cx).await {
+                    std::process::exit(1);
+                } else {
+                    let opened = window
+                        .update(cx, |editor, _, cx| {
+                            // What is open has to be the file: a document compared with itself would pass.
+                            (editor.opened().map(Opened::path) == Some(path.as_path()))
+                                .then(|| editor.project_opened(cx))
+                                .flatten()
+                        })
+                        .ok()
+                        .flatten();
+                    match opened {
+                        Some(opened) => {
+                            let (slices, frames, animations) = opened.counts();
+                            let apart = plan.apart(&opened);
+                            println!(
+                                "project: opened again from {}: {slices} slices, {frames} frames, {animations} animations; {}",
+                                path.display(),
+                                if apart.is_empty() {
+                                    "every setting and every pixel as they were kept"
+                                } else {
+                                    "these stand otherwise"
+                                }
+                            );
+                            if apart.is_empty() {
+                                println!("project: PASS");
+                            } else {
+                                eprintln!(
+                                    "project: FAIL: {} stand otherwise than they were kept: {}",
+                                    apart.len(),
+                                    apart.join(", ")
+                                );
+                                code |= 1;
+                            }
+                        }
+                        None => {
+                            eprintln!(
+                                "project: FAIL: {} is not what stands open, so there is nothing of it to hold",
+                                path.display()
+                            );
+                            code |= 1;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(dir) = &args.pack {
+            code |= atlas(&window, dir, cx).await;
+        }
         if let Some(path) = &args.gif {
             code |= gif_check(&window, path, cx).await;
         }
@@ -124,9 +223,10 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
             code |= indexed_png(&window, path, cx).await;
         }
         if let Some(path) = &args.shot {
-            // An animation is held against each of its moments in turn, and a palette against the batch
-            // operation previewed and done; anything else, against the one picture.
-            if args.animate && args.verify {
+            // An animation is held against each of its moments in turn, a palette against the batch operation
+            // previewed and done, and a project against each moment of the animation opened again; anything
+            // else, against the one picture.
+            if (args.animate || args.project) && args.verify {
                 code |= moments(&window, path, cx).await;
             } else if args.palette {
                 code |= batch(&window, path, args.verify, cx).await;
@@ -165,6 +265,34 @@ async fn wait_settled(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) ->
         }
         let _ = cx.background_executor().timer(Duration::from_millis(20)).await;
     }
+}
+
+/// Packs the frames of the document on show into `dir` as the window's button would, then reads the atlas and
+/// the file beside it back, cuts the frames apart, and holds each against the document's frame. The status is 0
+/// when there is a frame and every one comes back showing what it shows.
+async fn atlas(window: &WindowHandle<Editor>, dir: &Path, cx: &mut gpui::AsyncApp) -> i32 {
+    // Nothing packed is no pass: the failure is said either way.
+    let packed = window
+        .update(cx, |editor, _, cx| editor.pack_check(dir, cx))
+        .ok()
+        .and_then(|packed| match packed {
+            Ok(packed) => Some(packed),
+            Err(error) => {
+                eprintln!("pack: {error:#}");
+                None
+            }
+        });
+    let Some((frames, alike, (w, h), full)) = packed else {
+        eprintln!("pack: FAIL: the frames were not packed as the document stands");
+        return 1;
+    };
+    let holds = frames > 0 && alike == frames;
+    println!(
+        "pack: {frames} frames in a {w} x {h} atlas, {full}% full, written to {}; {alike} of them cut back showing what they show",
+        dir.display()
+    );
+    println!("pack: {}", if holds { "PASS" } else { "FAIL" });
+    i32::from(!holds)
 }
 
 /// The window's pixels once they have stopped changing: read twice, a moment apart, and read again while
