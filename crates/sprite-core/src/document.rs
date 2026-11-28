@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result, bail};
 use crate::{
     SheetImage,
     background::Background,
+    colour::Colour,
     export,
     rect::Rect,
     slicer::{self, Slice, SliceParams, SliceRun},
@@ -50,6 +51,20 @@ struct Snapshot {
 }
 
 impl Document {
+    /// A document with no sheet and no slices, until a sheet is opened.
+    pub fn empty() -> Self {
+        Self::new(
+            Arc::new(SheetImage::new(0, 0)),
+            Background {
+                sheet: Colour([0; 4]),
+                key: None,
+                tolerance: 0,
+            },
+            SliceParams::default(),
+            SliceRun::default(),
+        )
+    }
+
     /// The document of a sheet that was sliced into `run` by `background` and `params`.
     pub fn new(
         source: Arc<SheetImage>,

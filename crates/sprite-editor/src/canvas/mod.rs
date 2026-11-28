@@ -162,13 +162,13 @@ impl Canvas {
     }
 
     /// Shows `image`, placed by `start` once the canvas has a size.
-    pub fn show(&mut self, image: SheetImage, start: Start, cx: &mut Context<Self>) {
+    pub fn show(&mut self, image: Arc<SheetImage>, start: Start, cx: &mut Context<Self>) {
         self.fitting = start == Start::Fit;
         self.place = Some(start);
         self.hover = None;
         self.settled = false;
         self.arrived = Some(Instant::now());
-        self.image = Some(Arc::new(image));
+        self.image = Some(image);
         cx.notify();
     }
 
@@ -209,6 +209,14 @@ impl Canvas {
     /// The canvas's size, in points.
     pub fn view_points(&self) -> (f32, f32) {
         (self.view.0 / self.scale_factor, self.view.1 / self.scale_factor)
+    }
+
+    /// The canvas's top-left corner in the window, in points.
+    pub fn origin_points(&self) -> Point<Pixels> {
+        point(
+            px(self.origin.0 / self.scale_factor),
+            px(self.origin.1 / self.scale_factor),
+        )
     }
 
     /// Device pixels per point in the window.

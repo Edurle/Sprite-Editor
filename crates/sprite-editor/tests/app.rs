@@ -15,12 +15,13 @@ use gpui::{
     MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, Tiling,
     VisualTestContext,
 };
-use sprite_core::Viewport;
+use sprite_core::{Rect, Viewport};
 use sprite_editor::{
     app::Editor,
     args::Args,
     canvas::Canvas,
     i18n,
+    panels::columns::Side,
 };
 
 /// A path for a scratch file; each call gives a new name.
@@ -43,6 +44,80 @@ fn sheet(name: &str, w: u32, h: u32) -> PathBuf {
     .save(&path)
     .expect("write a PNG");
     path
+}
+
+/// The frames of `framed()`: three beside each other along the top.
+const FRAMES: [Rect; 3] = [
+    Rect::new(3, 3, 10, 8),
+    Rect::new(16, 3, 10, 8),
+    Rect::new(29, 3, 10, 8),
+];
+
+/// A sheet of green paper holding three frames of magenta, a blue blob in each; where it was written.
+fn framed(name: &str) -> PathBuf {
+    let (paper, frame, ink) = (
+        image::Rgba([0x66, 0xFF, 0x66, 255]),
+        image::Rgba([0xFF, 0x00, 0xFF, 255]),
+        image::Rgba([0x20, 0x40, 0x80, 255]),
+    );
+    let png = image::RgbaImage::from_fn(50, 20, |x, y| {
+        let (x, y) = (x as i32, y as i32);
+        let in_frame = FRAMES.iter().find(|frame| frame.contains(x, y));
+        match in_frame {
+            Some(frame)
+                if (frame.x + 2..frame.x + 6).contains(&x)
+                    && (frame.y + 2..frame.y + 6).contains(&y) =>
+            {
+                ink
+            }
+            Some(_) => frame,
+            None => paper,
+        }
+    });
+    // In a folder of its own, so that the sheet's name is the file's whole name.
+    let dir = scratch(&name.replace(".png", ""));
+    std::fs::create_dir_all(&dir).expect("make a folder");
+    let path = dir.join(name);
+    png.save(&path).expect("write a PNG");
+    path
+}
+
+/// An editor with `framed()` open and cut, with the editor and its window.
+fn cut_open<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+) -> (Entity<Editor>, &'a mut VisualTestContext) {
+    let path = framed(name);
+    let (editor, cx) = editor(cx, args(&path, Some(2.0)));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    (editor, cx)
+}
+
+/// The slices of the editor's sheet, as rectangles.
+fn slices(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<Rect> {
+    editor.read_with(cx, |editor, cx| {
+        editor
+            .doc()
+            .read(cx)
+            .slices
+            .iter()
+            .map(|slice| slice.rect)
+            .collect()
+    })
+}
+
+/// The files in `dir`, sorted.
+fn files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("a folder")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 /// Arguments that open `path`, at `scale` when it is given.
@@ -127,6 +202,12 @@ fn drag_cursor(cx: &mut VisualTestContext) -> Option<CursorStyle> {
     cx.update(|_, cx| cx.active_drag_cursor_style())
 }
 
+/// A point `x` points in from the canvas's left edge and `y` points down from its top.
+fn on_canvas(editor: &Entity<Editor>, cx: &mut VisualTestContext, x: f32, y: f32) -> Point<Pixels> {
+    let origin = canvas(editor, cx).read_with(cx, |canvas, _| canvas.origin_points());
+    point(origin.x + px(x), origin.y + px(y))
+}
+
 /// Moves the pointer to `at` and presses `button` there.
 fn press(cx: &mut VisualTestContext, button: MouseButton, at: Point<Pixels>) {
     cx.simulate_mouse_move(at, None, Modifiers::default());
@@ -167,13 +248,13 @@ fn opening_a_path_shows_the_sheet_at_its_actual_size(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_large_sheet_is_fitted_to_the_window(cx: &mut TestAppContext) {
-    let path = sheet("large.png", 6000, 5000);
+    let path = sheet("large.png", 2400, 1600);
     let (editor, cx) = editor(cx, args(&path, None));
     cx.run_until_parked();
     draw(cx);
 
     let (size, percent) = shown(&canvas(&editor, cx), cx);
-    assert_eq!(size, Some((6000, 5000)));
+    assert_eq!(size, Some((2400, 1600)));
     assert!(percent < 100 && percent > 5, "{percent}%");
     let _ = std::fs::remove_file(path);
 }
@@ -232,9 +313,10 @@ fn the_wheel_zooms_about_the_pointer(cx: &mut TestAppContext) {
     draw(cx);
     let canvas = canvas(&editor, cx);
 
-    // A point inside the canvas, well below the toolbar and above the status bar.
+    // A point inside the canvas, well below its top edge.
+    let at = on_canvas(&editor, cx, 100.0, 160.0);
     cx.simulate_event(ScrollEvent {
-        position: point(px(100.0), px(200.0)),
+        position: at,
         delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
         ..Default::default()
     });
@@ -248,12 +330,12 @@ fn the_wheel_zooms_about_the_pointer(cx: &mut TestAppContext) {
 
 /// The points of a drag on the canvas: where the button goes down, the move that is far
 /// enough to begin the drag, the drag's first move, and the one after it, which pans.
-fn drag_points() -> [Point<Pixels>; 4] {
+fn drag_points(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> [Point<Pixels>; 4] {
     [
-        point(px(200.0), px(300.0)),
-        point(px(220.0), px(320.0)),
-        point(px(240.0), px(340.0)),
-        point(px(260.0), px(360.0)),
+        on_canvas(editor, cx, 200.0, 200.0),
+        on_canvas(editor, cx, 220.0, 220.0),
+        on_canvas(editor, cx, 240.0, 240.0),
+        on_canvas(editor, cx, 260.0, 260.0),
     ]
 }
 
@@ -267,17 +349,12 @@ fn moving_over_the_canvas_with_nothing_held_leaves_the_sheet_alone(cx: &mut Test
     let before = view(&canvas, cx);
 
     // The pointer wanders over the sheet, onto the toolbar and back, as it does once a sheet opens.
-    move_along(
-        cx,
-        &[
-            point(px(200.0), px(300.0)),
-            point(px(240.0), px(340.0)),
-            point(px(260.0), px(360.0)),
-            point(px(300.0), px(8.0)),
-            point(px(180.0), px(280.0)),
-        ],
-        None,
-    );
+    let over = on_canvas(&editor, cx, 200.0, 200.0);
+    let along = on_canvas(&editor, cx, 240.0, 240.0);
+    let further = on_canvas(&editor, cx, 260.0, 260.0);
+    let toolbar = point(px(300.0), px(8.0));
+    let back = on_canvas(&editor, cx, 180.0, 180.0);
+    move_along(cx, &[over, along, further, toolbar, back], None);
 
     assert_eq!(
         view(&canvas, cx),
@@ -299,7 +376,7 @@ fn letting_go_outside_the_canvas_ends_the_pan(cx: &mut TestAppContext) {
     cx.run_until_parked();
     draw(cx);
     let canvas = canvas(&editor, cx);
-    let [over, begun, along, further] = drag_points();
+    let [over, begun, along, further] = drag_points(&editor, cx);
 
     // Off the canvas: the toolbar above it, the status bar below it, and beyond the window's top edge.
     let height = f32::from(cx.update(|window, _| window.viewport_size()).height);
@@ -321,11 +398,9 @@ fn letting_go_outside_the_canvas_ends_the_pan(cx: &mut TestAppContext) {
             release(cx, button, release_at);
 
             // Back over the sheet with no button held: it stays where it was left.
-            move_along(
-                cx,
-                &[over, point(px(280.0), px(340.0)), point(px(180.0), px(280.0))],
-                None,
-            );
+            let along = on_canvas(&editor, cx, 280.0, 280.0);
+            let back = on_canvas(&editor, cx, 180.0, 180.0);
+            move_along(cx, &[over, along, back], None);
             assert_eq!(
                 view(&canvas, cx),
                 dragged,
@@ -349,7 +424,7 @@ fn a_left_drag_carries_on_wherever_the_pointer_goes(cx: &mut TestAppContext) {
     draw(cx);
     let canvas = canvas(&editor, cx);
     let by = canvas.read_with(cx, |canvas, _| canvas.scale_factor());
-    let [over, begun, along, further] = drag_points();
+    let [over, begun, along, further] = drag_points(&editor, cx);
     let toolbar = point(px(300.0), px(8.0));
 
     let before = view(&canvas, cx);
@@ -637,4 +712,86 @@ fn a_sheet_on_the_command_line_and_its_scale_are_read() {
         Args::from(["--verify".to_string()]).is_err(),
         "--verify needs --shot"
     );
+}
+
+#[gpui::test]
+fn opening_a_sheet_cuts_it_into_its_frames(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "framed.png");
+
+    assert_eq!(slices(&editor, cx), FRAMES, "cut on opening, in reading order");
+    let (ignored, selected, settled) = editor.read_with(cx, |editor, cx| {
+        let doc = editor.doc().read(cx);
+        (doc.ignored.clone(), doc.selection.clone(), editor.is_settled(cx))
+    });
+    assert!(ignored.is_empty());
+    assert!(selected.is_empty(), "nothing is selected to begin with");
+    assert!(settled, "a screenshot waits for the slices as well as the sheet");
+}
+
+#[gpui::test]
+fn the_columns_fold_away_and_the_canvas_takes_their_room(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "columns.png");
+    let canvas = canvas(&editor, cx);
+    let (with_both, wide) = canvas.read_with(cx, |canvas, _| {
+        (canvas.origin_points(), canvas.view_points())
+    });
+    assert_eq!(f32::from(with_both.x), 280.0, "the tools stand left of the canvas");
+
+    cx.update(|_, cx| {
+        editor.update(cx, |editor, cx| {
+            editor.toggle_column(Side::Left, cx);
+            editor.toggle_column(Side::Right, cx);
+        })
+    });
+    draw(cx);
+    let (bare, roomy) = canvas.read_with(cx, |canvas, _| (canvas.origin_points(), canvas.view_points()));
+    assert_eq!(f32::from(bare.x), 0.0);
+    assert_eq!(f32::from(bare.y), f32::from(with_both.y));
+    assert!(
+        roomy.0 > wide.0 && (roomy.0 - wide.0 - 560.0).abs() < 1.0,
+        "the canvas gains both columns' width: {wide:?} then {roomy:?}"
+    );
+}
+
+#[gpui::test]
+fn exporting_writes_the_frames_and_says_so(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "exported.png");
+    let dir = scratch("frames");
+    std::fs::create_dir_all(&dir).expect("make a folder");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.export_to(dir.clone(), cx)));
+    cx.run_until_parked();
+
+    assert_eq!(
+        files(&dir),
+        ["exported.json", "exported_0001.png", "exported_0002.png", "exported_0003.png"]
+    );
+    let toaster = editor.read_with(cx, |editor, _| editor.toaster().clone());
+    let shown = toaster.read_with(cx, |toaster, _| toaster.shown());
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].1, Some(ely_core::primitives::Severity::Success));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn undo_and_redo_take_the_slices_back_and_forth(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "steps.png");
+    let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+    cx.cx.update(|cx| {
+        doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.select([0]);
+            doc.move_selection(4, 0);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx)[0], FRAMES[0].translated(4, 0));
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), FRAMES, "undone");
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.redo(cx)));
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx)[0], FRAMES[0].translated(4, 0), "brought back");
 }

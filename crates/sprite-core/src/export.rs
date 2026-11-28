@@ -4,6 +4,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -14,7 +15,12 @@ use opencv::{
 use serde::Serialize;
 
 use crate::{
-    SheetImage, background::Background, colour::Matcher, document::Document, rect::Rect, slicer,
+    SheetImage,
+    background::Background,
+    colour::Matcher,
+    document::Document,
+    rect::Rect,
+    slicer::{self, Slice},
 };
 
 /// What files are named when nothing else is asked.
@@ -234,8 +240,8 @@ pub fn check_template(template: &str) -> Result<()> {
 ///
 /// A slice with a name of its own goes by it. Otherwise the template does, with the slice's place in the reading
 /// order, its row and its column, each counted from one.
-pub fn names(doc: &Document, template: &str, stem: &str) -> Result<Vec<String>> {
-    let rects: Vec<Rect> = doc.slices.iter().map(|slice| slice.rect).collect();
+pub fn names(slices: &[Slice], template: &str, stem: &str) -> Result<Vec<String>> {
+    let rects: Vec<Rect> = slices.iter().map(|slice| slice.rect).collect();
     let (mut rows, mut cols) = (vec![0usize; rects.len()], vec![0usize; rects.len()]);
     for (row, members) in slicer::rows(&rects).into_iter().enumerate() {
         for (col, index) in members.into_iter().enumerate() {
@@ -244,7 +250,7 @@ pub fn names(doc: &Document, template: &str, stem: &str) -> Result<Vec<String>> 
         }
     }
     let mut names = Vec::with_capacity(rects.len());
-    for (index, slice) in doc.slices.iter().enumerate() {
+    for (index, slice) in slices.iter().enumerate() {
         let name = match &slice.name {
             Some(name) => name.trim().to_string(),
             None => render(
@@ -304,17 +310,36 @@ struct Entry<'a> {
     content: [i32; 4],
 }
 
-/// Writes every slice of `doc` under `dir` as a PNG, and beside them a file saying where in the sheet each lies.
+/// A document as its writer takes it: a copy of what it needs, so that writing can go to another thread.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    source: Arc<SheetImage>,
+    background: Background,
+    slices: Vec<Slice>,
+}
+
+impl Plan {
+    /// What `doc` holds at this moment.
+    pub fn of(doc: &Document) -> Self {
+        Self {
+            source: doc.source.clone(),
+            background: doc.background,
+            slices: doc.slices.clone(),
+        }
+    }
+}
+
+/// Writes every slice of `plan` under `dir` as a PNG, and beside them a file saying where in the sheet each lies.
 ///
-/// The same document, options and sheet give the same bytes every time, so the command line and the window agree.
-pub fn run(
-    doc: &Document,
+/// The same plan, options and sheet give the same bytes every time, so the command line and the window agree.
+pub fn write(
+    plan: &Plan,
     dir: &Path,
     options: &ExportOptions,
     sheet: SheetName,
 ) -> Result<ExportReport> {
     check_template(&options.template)?;
-    let names = names(doc, &options.template, sheet.stem)?;
+    let names = names(&plan.slices, &options.template, sheet.stem)?;
     let mut seen = HashSet::new();
     for name in &names {
         if !seen.insert(name) {
@@ -325,9 +350,10 @@ pub fn run(
 
     let mut frames = Vec::with_capacity(names.len());
     let mut entries = Vec::with_capacity(names.len());
-    let places = doc.slices.iter().zip(names.iter().map(String::as_str));
-    for (index, (slice, name)) in places.enumerate() {
-        let mut picture = frame(&doc.source, &doc.background, slice.rect, doc.key_box(index));
+    let places = plan.slices.iter().zip(names.iter().map(String::as_str));
+    for (slice, name) in places {
+        let key = key_box(&plan.source, &plan.background, slice.rect);
+        let mut picture = frame(&plan.source, &plan.background, slice.rect, key);
         // Counted from the slice's corner, whatever is cut off the picture.
         let held = picture.content;
         let entry = Entry {
@@ -356,7 +382,7 @@ pub fn run(
 
     let index = Index {
         image: sheet.file,
-        size: [doc.source.w, doc.source.h],
+        size: [plan.source.w, plan.source.h],
         slices: entries,
     };
     let index_path = dir.join(format!("{}.json", sheet.stem));
@@ -369,6 +395,16 @@ pub fn run(
         frames,
         index: index_path,
     })
+}
+
+/// Writes `doc` out, as [`write`] does.
+pub fn run(
+    doc: &Document,
+    dir: &Path,
+    options: &ExportOptions,
+    sheet: SheetName,
+) -> Result<ExportReport> {
+    write(&Plan::of(doc), dir, options, sheet)
 }
 
 /// Writes `picture` to `path` as a PNG.
@@ -530,19 +566,19 @@ mod tests {
         for (template, expected) in cases {
             let expected: Vec<String> = expected.into_iter().map(str::to_string).collect();
             assert_eq!(
-                names(&doc, template, "hero").expect("names"),
+                names(&doc.slices, template, "hero").expect("names"),
                 expected,
                 "{template}"
             );
         }
         assert!(
-            names(&doc, "frame", "hero").is_ok(),
+            names(&doc.slices, "frame", "hero").is_ok(),
             "the same name twice is for writing out to refuse"
         );
 
         doc.rename(1, Some(" victory ".into())).expect("a slice");
         assert_eq!(
-            names(&doc, DEFAULT_TEMPLATE, "hero").expect("names"),
+            names(&doc.slices, DEFAULT_TEMPLATE, "hero").expect("names"),
             ["hero_0001", "victory", "hero_0003"]
         );
     }
@@ -579,7 +615,7 @@ mod tests {
         let mut doc = document();
         for name in ["a/b", ".."] {
             doc.rename(0, Some(name.to_string())).expect("a slice");
-            assert!(names(&doc, DEFAULT_TEMPLATE, "hero").is_err(), "{name:?}");
+            assert!(names(&doc.slices, DEFAULT_TEMPLATE, "hero").is_err(), "{name:?}");
         }
         doc.rename(0, Some("   ".into())).expect("a slice");
         assert_eq!(doc.slices[0].name, None, "a blank name is no name");

@@ -31,24 +31,26 @@ impl Background {
         if w <= 0 || h <= 0 {
             bail!("the sheet is empty");
         }
-        let mut edge: HashMap<u32, u32> = HashMap::new();
-        let mut everywhere: HashMap<u32, u32> = HashMap::new();
-        for y in 0..h {
-            let on_edge_row = y == 0 || y == h - 1;
-            for x in 0..w {
-                let i = ((y * w + x) * 4) as usize;
-                let packed = u32::from_be_bytes([
-                    image.bgra[i],
-                    image.bgra[i + 1],
-                    image.bgra[i + 2],
-                    image.bgra[i + 3],
-                ]);
-                *everywhere.entry(packed).or_default() += 1;
-                if on_edge_row || x == 0 || x == w - 1 {
-                    *edge.entry(packed).or_default() += 1;
-                }
-            }
-        }
+        let mut everywhere = HashMap::new();
+        count(
+            image.bgra.chunks_exact(4).map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]]),
+            &mut everywhere,
+        );
+        // The top and bottom rows whole, and the first and last pixel of every row between.
+        let mut edge = HashMap::new();
+        let on_edge = (0..h).flat_map(|y| {
+            let row = y * w;
+            (0..w)
+                .filter(move |x| y == 0 || y == h - 1 || *x == 0 || *x == w - 1)
+                .map(move |x| row + x)
+        });
+        count(
+            on_edge.map(|at| {
+                let i = at as usize * 4;
+                [image.bgra[i], image.bgra[i + 1], image.bgra[i + 2], image.bgra[i + 3]]
+            }),
+            &mut edge,
+        );
         let (sheet, _) = most(&edge, None).context("a sheet of no pixels has no paper")?;
         let sheet = Colour::unpack(sheet);
         let total = u64::try_from(w)? * u64::try_from(h)?;
@@ -107,6 +109,13 @@ impl Masks {
     /// The key colour mask as rows of bytes, 0 or 255.
     pub fn key_bytes(&self) -> Result<&[u8]> {
         Ok(self.key.data_bytes()?)
+    }
+}
+
+/// Counts the pixels into `counts`, by colour.
+fn count(pixels: impl Iterator<Item = [u8; 4]>, counts: &mut HashMap<u32, u32>) {
+    for pixel in pixels {
+        *counts.entry(u32::from_be_bytes(pixel)).or_default() += 1;
     }
 }
 

@@ -1,7 +1,8 @@
-//! The window's root: the shell around the canvas, and the ways a sheet gets opened.
+//! The window's root: the shell around the canvas, and the ways a sheet gets opened and cut.
 
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
@@ -14,17 +15,34 @@ use ely_core::{
 };
 use gpui::{
     AnyElement, App, Context, Decorations, Entity, ExternalPaths, FocusHandle, IntoElement,
-    ParentElement, PathPromptOptions, Render, SharedString, Subscription, Task, Window, div,
+    ParentElement, PathPromptOptions, Pixels, Render, SharedString, Subscription, Task, Window,
+    div, px,
     prelude::*,
 };
 
-use sprite_core::SheetImage;
+use sprite_core::{
+    DEFAULT_TEMPLATE, Document, ExportOptions, FrameSize, SheetImage, SliceParams,
+    background::Background, export,
+};
 
 use crate::{
     args::Args,
     canvas::{Canvas, Cursor, PerfReport, Start, Verify},
-    i18n, keys::Open, panels, settings::Settings,
+    i18n,
+    keys::{Export, Open},
+    panels::{
+        self,
+        columns::{ColumnDrag, ColumnPress, Side, column},
+        toolbar::Bar,
+    },
+    settings::Settings,
+    slice::sheet_names,
 };
+
+/// How wide a column beside the canvas is when the window opens, and how narrow and how wide it may be dragged.
+const COLUMN: f32 = 280.0;
+const COLUMN_LEAST: f32 = 200.0;
+const COLUMN_MOST: f32 = 520.0;
 
 /// What the status bar shows.
 pub struct Readout {
@@ -36,6 +54,10 @@ pub struct Readout {
     pub cursor: Option<Cursor>,
     /// The zoom, in percent.
     pub percent: i32,
+    /// How many slices the sheet is cut into; `None` with no sheet.
+    pub slices: Option<usize>,
+    /// How many of them are selected.
+    pub selected: usize,
 }
 
 /// The window's root view.
@@ -46,6 +68,8 @@ pub struct Editor {
     toaster: Entity<Toaster>,
     /// The field a path can be typed into, for when the file dialog is no use.
     path_input: Entity<TextInput>,
+    /// The field holding the template the exported files are named by.
+    template: Entity<TextInput>,
     settings: Settings,
     /// The sheet on screen.
     path: Option<PathBuf>,
@@ -58,6 +82,28 @@ pub struct Editor {
     loading: Option<Task<()>>,
     /// Where the settings are written when they change; `None` keeps them in memory.
     settings_path: Option<PathBuf>,
+    /// The open sheet's slices; empty until a sheet is opened.
+    doc: Entity<Document>,
+    /// The sheet being cut on a background thread.
+    cutting: Option<Task<()>>,
+    /// Whether the open sheet's slices are in.
+    sliced: bool,
+    /// How large the exported pictures are.
+    export_size: FrameSize,
+    /// The folder the slices were last exported to; one is chosen when there is none.
+    export_dir: Option<PathBuf>,
+    /// The folder dialog being shown.
+    choosing: Option<Task<()>>,
+    /// The slices being written on a background thread.
+    exporting: Option<Task<()>>,
+    /// Whether the column of tools is open, and how wide.
+    left_open: bool,
+    left_width: Pixels,
+    /// Whether the column of slices is open, and how wide.
+    right_open: bool,
+    right_width: Pixels,
+    /// A press on a column's handle, until the drag it starts is over.
+    column_press: Option<ColumnPress>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -89,8 +135,14 @@ impl Editor {
         window.focus(&root, cx);
         let canvas = cx.new(Canvas::new);
         let toaster = cx.new(|_| Toaster::default());
+        let doc = cx.new(|_| Document::empty());
         let path_input = cx.new(|cx| {
             TextInput::new(window, cx).placeholder_key("welcome.path_placeholder")
+        });
+        let template = cx.new(|cx| {
+            let mut input = TextInput::new(window, cx);
+            input.set_text(DEFAULT_TEMPLATE, cx);
+            input
         });
         let subscriptions = vec![
             // Follow the system's light and dark. A desktop may also hand the title bar over
@@ -106,12 +158,15 @@ impl Editor {
                     this.open_typed(typed, cx);
                 }
             }),
+            // The slices changed, or which of them is selected: every panel shows them.
+            cx.observe(&doc, |_, _, cx| cx.notify()),
         ];
         let mut editor = Self {
             root,
             canvas,
             toaster,
             path_input,
+            template,
             settings,
             path: None,
             opening: None,
@@ -119,6 +174,18 @@ impl Editor {
             generation: 0,
             loading: None,
             settings_path,
+            doc,
+            cutting: None,
+            sliced: false,
+            export_size: FrameSize::Keep,
+            export_dir: None,
+            choosing: None,
+            exporting: None,
+            left_open: true,
+            left_width: px(COLUMN),
+            right_open: true,
+            right_width: px(COLUMN),
+            column_press: None,
             _subscriptions: subscriptions,
         };
         if let Some(path) = &start.path {
@@ -135,6 +202,11 @@ impl Editor {
     /// The toaster that reports failures.
     pub fn toaster(&self) -> &Entity<Toaster> {
         &self.toaster
+    }
+
+    /// The open sheet's slices.
+    pub fn doc(&self) -> &Entity<Document> {
+        &self.doc
     }
 
     /// The settings.
@@ -178,6 +250,7 @@ impl Editor {
 
     pub(crate) fn readout(&self, cx: &App) -> Readout {
         let canvas = self.canvas.read(cx);
+        let doc = self.doc.read(cx);
         Readout {
             file: self
                 .path
@@ -189,11 +262,28 @@ impl Editor {
                 .map(|image| (image.w, image.h)),
             cursor: canvas.hover(),
             percent: canvas.percent(),
+            slices: self.path.as_ref().map(|_| doc.slices.len()),
+            selected: doc.selection.len(),
         }
     }
 
+    /// What the toolbar shows.
+    fn bar(&self, cx: &App) -> Bar {
+        let doc = self.doc.read(cx);
+        Bar {
+            sheet: self.has_image(cx),
+            sliced: self.sliced && !doc.slices.is_empty(),
+            undo: doc.can_undo(),
+            redo: doc.can_redo(),
+            left: self.left_open,
+            right: self.right_open,
+            zoom: self.zoom_percent(cx),
+        }
+    }
+
+    /// Whether the sheet is on screen whole and its slices are in.
     pub fn is_settled(&self, cx: &App) -> bool {
-        self.canvas.read(cx).is_settled(cx)
+        self.sliced && self.canvas.read(cx).is_settled(cx)
     }
 
     /// The canvas's size in device pixels.
@@ -219,6 +309,71 @@ impl Editor {
         self.save_settings();
         window.set_window_title(&i18n::text(cx, "app.title"));
         cx.notify();
+    }
+
+    /// Shows or hides the column on `side`.
+    pub fn toggle_column(&mut self, side: Side, cx: &mut Context<Self>) {
+        match side {
+            Side::Left => self.left_open = !self.left_open,
+            Side::Right => self.right_open = !self.right_open,
+        }
+        cx.notify();
+    }
+
+    /// A press on the handle of the column on `side`.
+    pub(crate) fn press_column(&mut self, side: Side, event: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let width = match side {
+            Side::Left => self.left_width,
+            Side::Right => self.right_width,
+        };
+        self.column_press = Some(ColumnPress {
+            at: event.position.x,
+            width,
+        });
+        cx.notify();
+    }
+
+    /// The handle of the column on `side` being dragged: the column follows the pointer, within its limits.
+    pub(crate) fn drag_column(
+        &mut self,
+        side: Side,
+        event: &gpui::DragMoveEvent<ColumnDrag>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(press) = self.column_press else {
+            return;
+        };
+        let moved = event.event.position.x - press.at;
+        let width = match side {
+            Side::Left => press.width + moved,
+            Side::Right => press.width - moved,
+        }
+        .clamp(px(COLUMN_LEAST), px(COLUMN_MOST));
+        let current = match side {
+            Side::Left => &mut self.left_width,
+            Side::Right => &mut self.right_width,
+        };
+        if width != *current {
+            *current = width;
+            cx.notify();
+        }
+    }
+
+    /// Takes back the last step.
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, cx| {
+            doc.undo();
+            cx.notify();
+        });
+    }
+
+    /// Brings back a step that was taken back.
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, cx| {
+            doc.redo();
+            cx.notify();
+        });
     }
 
     /// Opens the file dialog and opens what it picks.
@@ -324,11 +479,14 @@ impl Editor {
                 self.save_settings();
                 self.path = Some(opening);
                 let start = self.start_scale.map_or(Start::Fit, Start::Scale);
+                let source = Arc::new(sheet);
                 // The zoom keys are the canvas's, so it takes the keyboard.
                 self.canvas.update(cx, |canvas, cx| {
-                    canvas.show(sheet, start, cx);
+                    canvas.show(source.clone(), start, cx);
                     canvas.ask_for_focus();
                 });
+                // The sheet is on screen; its slices follow once a background thread has cut them.
+                self.cut_sheet(source, cx);
                 cx.notify();
             }
             Err(error) => {
@@ -341,10 +499,180 @@ impl Editor {
         }
     }
 
+    /// Cuts `source` on a background thread and shows the slices when they are in.
+    fn cut_sheet(&mut self, source: Arc<SheetImage>, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        self.sliced = false;
+        let cutter = cx.background_spawn(async move {
+            let found = Background::detect(&source)?;
+            Document::sliced(source, found, SliceParams::default())
+        });
+        self.cutting = Some(cx.spawn(async move |this, cx| {
+            let cut = cutter.await;
+            let _ = this.update(cx, |editor, cx| editor.cut(cut, generation, cx));
+        }));
+    }
+
+    fn cut(&mut self, cut: anyhow::Result<Document>, generation: u64, cx: &mut Context<Self>) {
+        self.cutting = None;
+        if generation != self.generation {
+            return;
+        }
+        self.sliced = true;
+        match cut {
+            Ok(document) => {
+                log::info!(
+                    "slice: {} slices, {} regions too small",
+                    document.slices.len(),
+                    document.ignored.len()
+                );
+                self.doc.update(cx, |doc, cx| {
+                    *doc = document;
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                log::error!("slice: {error:#}");
+                self.toast(
+                    i18n::text_with(cx, "error.slice_failed", &[("message", &format!("{error:#}"))]),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Exports the slices to the folder they went to last time, or to one chosen now.
+    pub(crate) fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.export_dir.clone() {
+            Some(dir) => self.export_to(dir, cx),
+            None => self.choose_export_dir(window, cx),
+        }
+    }
+
+    fn export_action(&mut self, _: &Export, window: &mut Window, cx: &mut Context<Self>) {
+        self.export(window, cx);
+    }
+
+    /// Opens the folder dialog, and exports to what it picks.
+    fn choose_export_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(i18n::text(cx, "toolbar.export")),
+        });
+        self.choosing = Some(cx.spawn_in(window, async move |this, cx| {
+            let picked = match prompt.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    log::error!("export: the folder dialog failed: {error:#}");
+                    let _ = this.update(cx, |editor, cx| {
+                        editor.toast(
+                            i18n::text_with(cx, "error.dialog_failed", &[("message", &format!("{error:#}"))]),
+                            cx,
+                        )
+                    });
+                    None
+                }
+                Err(error) => {
+                    log::error!("export: the folder dialog was dropped: {error}");
+                    None
+                }
+            };
+            if let Some(dir) = picked {
+                let _ = cx.update(|window, cx| this.update(cx, |editor, cx| editor.export_picked(dir, window, cx)));
+            }
+        }));
+    }
+
+    fn export_picked(&mut self, dir: PathBuf, _: &mut Window, cx: &mut Context<Self>) {
+        self.export_dir = Some(dir.clone());
+        self.export_to(dir, cx);
+    }
+
+    /// Writes the slices into `dir` on a background thread, and says so when they are written.
+    pub fn export_to(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        if self.doc.read(cx).slices.is_empty() {
+            return;
+        }
+        let (file, stem) = sheet_names(&path);
+        let template = self.template.read(cx).text().to_string();
+        if let Err(error) = export::check_template(&template) {
+            self.toast(
+                i18n::text_with(cx, "error.export_failed", &[("message", &error.to_string())]),
+                cx,
+            );
+            return;
+        }
+        let plan = export::Plan::of(self.doc.read(cx));
+        let options = ExportOptions {
+            size: self.export_size,
+            template,
+        };
+        let writer = cx.background_spawn(async move {
+            export::write(
+                &plan,
+                &dir,
+                &options,
+                export::SheetName {
+                    file: &file,
+                    stem: &stem,
+                },
+            )
+        });
+        self.exporting = Some(cx.spawn(async move |this, cx| {
+            let written = writer.await;
+            let _ = this.update(cx, |editor, cx| editor.exported(written, cx));
+        }));
+    }
+
+    fn exported(&mut self, written: anyhow::Result<export::ExportReport>, cx: &mut Context<Self>) {
+        self.exporting = None;
+        match written {
+            Ok(report) => {
+                let frames = report.frames.iter().flatten().count();
+                let dir = report.dir.display().to_string();
+                log::info!("export: {frames} frames to {dir}");
+                let toast = Toast::new(i18n::text_with(
+                    cx,
+                    "export.done",
+                    &[("n", &frames.to_string()), ("dir", &dir)],
+                ));
+                self.toaster.update(cx, |toaster, cx| {
+                    toaster.push(toast.severity(Severity::Success), cx);
+                });
+            }
+            Err(error) => {
+                log::error!("export: {error:#}");
+                self.toast(
+                    i18n::text_with(cx, "error.export_failed", &[("message", &format!("{error:#}"))]),
+                    cx,
+                );
+            }
+        }
+    }
+
     fn toast(&mut self, message: SharedString, cx: &mut Context<Self>) {
         self.toaster.update(cx, |toaster, cx| {
             toaster.push(Toast::new(message).severity(Severity::Danger), cx);
         });
+    }
+
+    /// The columns between the toolbar and the status bar.
+    fn body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut body = div().flex().h_full().min_w_0();
+        if self.left_open {
+            body = body.child(column(Side::Left, self.left_width, cx).child(panels::sides::left(cx)));
+        }
+        body = body.child(div().flex_1().min_w_0().relative().child(self.canvas.clone()));
+        if self.right_open {
+            body = body.child(column(Side::Right, self.right_width, cx).child(panels::sides::right(cx)));
+        }
+        body.into_any_element()
     }
 }
 
@@ -352,11 +680,12 @@ impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = self.root.clone();
         let toaster = self.toaster.clone();
-        let (has_image, zoom) = (self.has_image(cx), self.zoom_percent(cx));
+        let has_image = self.has_image(cx);
+        let bar = self.bar(cx);
         let readout = self.readout(cx);
         let path_input = self.path_input().clone();
         let body: AnyElement = if has_image {
-            self.canvas.clone().into_any_element()
+            self.body(cx)
         } else {
             panels::welcome::view(&path_input, cx).into_any_element()
         };
@@ -371,6 +700,7 @@ impl Render for Editor {
         div()
             .size_full()
             .on_action(cx.listener(Self::open_action))
+            .on_action(cx.listener(Self::export_action))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.open_picked(paths.paths().to_vec(), window, cx)
             }))
@@ -388,7 +718,7 @@ impl Render for Editor {
                         .font_family(theme.font_family.clone())
                         .text_size(theme.text_size(TextSize::Base))
                         .children(title_bar)
-                        .child(panels::toolbar::view(has_image, zoom, cx))
+                        .child(panels::toolbar::view(&bar, cx))
                         .child(div().flex_1().min_h_0().child(body))
                         .child(panels::status_bar::view(&readout, cx)),
                 ),

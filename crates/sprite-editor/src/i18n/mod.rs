@@ -15,7 +15,15 @@ pub const ZH_CN: &str = "zh-CN";
 pub const EN_US: &str = "en-US";
 
 /// The first parts of the editor's keys; a string literal that starts with one is a key.
-const PREFIXES: [&str; 6] = ["app.", "toolbar.", "status.", "welcome.", "error.", "info."];
+const PREFIXES: [&str; 7] = [
+    "app.",
+    "toolbar.",
+    "status.",
+    "welcome.",
+    "error.",
+    "info.",
+    "panel.",
+];
 
 /// Installs both catalogs and shows `locale`, or the system's language when that is `None` or unknown.
 pub fn install(cx: &mut App, locale: Option<&str>) {
@@ -24,7 +32,11 @@ pub fn install(cx: &mut App, locale: Option<&str>) {
         _ => crate::settings::system_locale(),
     };
     log::info!("i18n: showing {locale}");
-    cx.set_global(I18n::new(locale).catalog(EN_US, en_us::TABLE).catalog(ZH_CN, zh_cn::TABLE));
+    cx.set_global(
+        I18n::new(locale)
+            .catalog(EN_US, en_us::TABLE)
+            .catalog(ZH_CN, zh_cn::TABLE),
+    );
 }
 
 /// The message for `key` in the shown language.

@@ -1,4 +1,4 @@
-//! The bar across the bottom: the sheet, the pixel under the cursor, the zoom.
+//! The bar across the bottom: the sheet, the pixel under the cursor, the zoom, the slices.
 
 use ely_core::{
     primitives::IconName,
@@ -50,11 +50,33 @@ pub fn view(readout: &Readout, cx: &mut Context<Editor>) -> impl IntoElement {
                 .label(format!("{place}  #{red:02X}{green:02X}{blue:02X}")),
         );
     }
-    bar.right(
-        StatusBarItem::new("status-zoom").label(i18n::text_with(
-            cx,
-            "status.zoom",
-            &[("percent", &readout.percent.to_string())],
-        )),
-    )
+    let mut right = vec![StatusBarItem::new("status-zoom").label(i18n::text_with(
+        cx,
+        "status.zoom",
+        &[("percent", &readout.percent.to_string())],
+    ))];
+    if let Some(slices) = readout.slices {
+        right.insert(
+            0,
+            StatusBarItem::new("status-slices").label(i18n::text_with(
+                cx,
+                "status.slices",
+                &[("n", &slices.to_string())],
+            )),
+        );
+        if readout.selected > 0 {
+            right.insert(
+                1,
+                StatusBarItem::new("status-selected").label(i18n::text_with(
+                    cx,
+                    "status.selected",
+                    &[("n", &readout.selected.to_string())],
+                )),
+            );
+        }
+    }
+    for item in right {
+        bar = bar.right(item);
+    }
+    bar
 }
