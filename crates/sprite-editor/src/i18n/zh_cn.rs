@@ -36,4 +36,9 @@ pub const TABLE: &[(&str, &str)] = &[
     ("panel.properties", "属性"),
     ("panel.export", "导出"),
     ("export.done", "已把 {n} 帧导出到 {dir}"),
+    ("menu.split_vertical", "左右切开"),
+    ("menu.split_horizontal", "上下切开"),
+    ("menu.merge", "合并"),
+    ("menu.split_by_sprite", "按精灵拆分"),
+    ("menu.delete", "删除"),
 ];

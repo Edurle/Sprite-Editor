@@ -15,15 +15,19 @@ use ely_core::theme::ActiveTheme;
 use gpui::{
     prelude::*,
     App, Bounds, Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Entity, EntityId,
-    EventEmitter, FocusHandle, Font, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollEvent, ShapedLine, Window, black, canvas, div, font, point, px, size, white,
+    EventEmitter, FocusHandle, Font, FontWeight, Hsla, IntoElement, KeyDownEvent, KeyUpEvent,
+    Modifiers, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, ScrollEvent, ShapedLine, Window, black, canvas, div,
+    font, point, px, size, white,
 };
 use sprite_core::{Document, Rect, SheetImage, Viewport, tiles, viewport};
 
 pub use check::Verify;
 
-use crate::keys::{self, ZoomActual, ZoomFit, ZoomIn, ZoomOut};
+use crate::keys::{
+    self, Delete, Deselect, NextSlice, NudgeDown, NudgeDownFar, NudgeLeft, NudgeLeftFar, NudgeRight,
+    NudgeRightFar, NudgeUp, NudgeUpFar, PrevSlice, Redo, Undo, ZoomActual, ZoomFit, ZoomIn, ZoomOut,
+};
 
 /// Room around a fitted sheet, in device pixels.
 const MARGIN: f32 = 24.0;
@@ -35,6 +39,16 @@ const SCROLL_STEP: f32 = 50.0;
 pub enum CanvasEvent {
     /// The sheet pixel under the cursor changed.
     Hover(Option<Cursor>),
+    /// The eyedropper read a pixel: its colour, and whether it is to be the key colour rather than the paper.
+    Pick {
+        bgra: [u8; 4],
+        key: bool,
+    },
+    /// The pointer asked for the menu of the slice at this sheet pixel, to open at this point of the window.
+    Menu {
+        at: Point<Pixels>,
+        sheet: Cursor,
+    },
 }
 
 /// A sheet pixel and its colour.
@@ -106,14 +120,79 @@ pub struct PerfReport {
     pub view: (f32, f32),
 }
 
-/// What a pan drag carries: the canvas that started it.
+/// What a drag on the canvas carries: the canvas that started it.
 #[derive(Clone)]
-struct Pan {
+struct Drag {
     owner: EntityId,
 }
 
-/// A pan drag draws nothing.
+/// A drag draws nothing.
 struct Ghost;
+
+/// Either kind of key event, for what both say the same way.
+enum KeyPress<'a> {
+    Down(&'a KeyDownEvent),
+    Up(&'a KeyUpEvent),
+}
+
+impl KeyPress<'_> {
+    fn keystroke(&self) -> &gpui::Keystroke {
+        match self {
+            KeyPress::Down(event) => &event.keystroke,
+            KeyPress::Up(event) => &event.keystroke,
+        }
+    }
+}
+
+/// What a press on the canvas set out to do, until its button is let go of.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Press {
+    /// Pan the sheet; `last` is where the pointer was.
+    Pan {
+        last: Point<Pixels>,
+    },
+    /// Move the selected slices. `from` is where the pointer went down, in sheet pixels, and `rects` where the
+    /// slices stood, in the order of the selection. `step` tells whether the step to undo has been begun.
+    Move {
+        from: (f32, f32),
+        rects: Vec<Rect>,
+        step: bool,
+    },
+    /// Resize the slice `index` by its handle `anchor`, which is [`overlay::ANCHORS`]'s number for it; `rect` is
+    /// the slice as it stands.
+    Resize {
+        index: usize,
+        anchor: usize,
+        rect: Rect,
+        step: bool,
+    },
+    /// Draw a slice from this sheet pixel.
+    Draw {
+        from: (i32, i32),
+    },
+    /// Read the colour under the pointer when the button is let go: the key colour when `key`, else the paper.
+    Pick {
+        key: bool,
+    },
+}
+
+/// `rect` with its handle `anchor` dragged to the sheet pixel `to`. An edge dragged past the one across from it
+/// stops a pixel short, so the slice never turns inside out.
+fn resized(rect: Rect, anchor: usize, to: (i32, i32)) -> Rect {
+    let (across, down) = overlay::ANCHORS[anchor];
+    let (mut x0, mut y0, mut x1, mut y1) = (rect.x, rect.y, rect.right(), rect.bottom());
+    if across == 0.0 {
+        x0 = to.0.min(x1 - 1);
+    } else if across == 1.0 {
+        x1 = (to.0 + 1).max(x0 + 1);
+    }
+    if down == 0.0 {
+        y0 = to.1.min(y1 - 1);
+    } else if down == 1.0 {
+        y1 = (to.1 + 1).max(y0 + 1);
+    }
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
 
 impl Render for Ghost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -180,10 +259,14 @@ pub struct Canvas {
     scale_factor: f32,
     store: Entity<cache::TileStore>,
     hover: Option<Cursor>,
-    /// A left-button drag under way, and where its pointer was.
-    drag: Option<Point<Pixels>>,
+    /// A press with the left button under way, and what it set out to do.
+    press: Option<Press>,
     /// A middle-button drag under way, and where its pointer was.
     middle: Option<Point<Pixels>>,
+    /// Where the pointer last was over the canvas, in the window.
+    pointer: Option<Point<Pixels>>,
+    /// Whether the space bar is held, which makes a press with the left button pan.
+    space: bool,
     /// Trackpad scrolling since the last zoom step, in points.
     scroll: f32,
     perf: Option<Perf>,
@@ -227,8 +310,10 @@ impl Canvas {
             scale_factor: 1.0,
             store: cx.new(|_| cache::TileStore::default()),
             hover: None,
-            drag: None,
+            press: None,
             middle: None,
+            pointer: None,
+            space: false,
             scroll: 0.0,
             perf: None,
             perf_report: None,
@@ -252,6 +337,7 @@ impl Canvas {
         self.hover = None;
         self.hover_slice = None;
         self.live = None;
+        self.press = None;
         self.settled = false;
         self.arrived = Some(Instant::now());
         self.image = Some(image);
@@ -345,7 +431,12 @@ impl Canvas {
 
     /// Whether a drag is panning the sheet, which the cursor shows as a closed hand.
     pub fn is_panning(&self) -> bool {
-        self.drag.is_some() || self.middle.is_some()
+        self.middle.is_some() || matches!(self.press, Some(Press::Pan { .. }))
+    }
+
+    /// What the press under way set out to do.
+    pub fn press(&self) -> Option<&Press> {
+        self.press.as_ref()
     }
 
     pub fn viewport(&self) -> Viewport {
@@ -600,6 +691,7 @@ impl Canvas {
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         let at = event.position;
+        self.pointer = Some(at);
         // Only a middle button that went down on the canvas pans: the pointer moving over
         // the canvas with nothing held must not start a drag.
         if let Some(last) = self.middle {
@@ -612,12 +704,20 @@ impl Canvas {
             self.hover = hover;
             cx.emit(CanvasEvent::Hover(hover));
         }
+        let under = hover.and_then(|hover| self.doc.read(cx).slice_at(hover.x, hover.y));
+        if under != self.hover_slice {
+            self.hover_slice = under;
+            cx.notify();
+        }
     }
 
     fn mouse_exit(&mut self, _: &MouseExitEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.pointer = None;
+        self.hover_slice = None;
         if self.hover.take().is_some() {
             cx.emit(CanvasEvent::Hover(None));
         }
+        cx.notify();
     }
 
     fn middle_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -625,32 +725,362 @@ impl Canvas {
         cx.notify();
     }
 
-    /// A button was let go, wherever in the window that was: the drag it was making ends.
-    fn released(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let ended = match event.button {
-            MouseButton::Left => self.drag.take(),
-            MouseButton::Middle => self.middle.take(),
-            _ => None,
+    /// The sheet point under a window point, when it lies on the sheet.
+    fn sheet_point(&self, at: Point<Pixels>) -> Option<(f32, f32)> {
+        let image = self.image.as_ref()?;
+        let (sx, sy) = self.sheet_point_beyond(at)?;
+        (sx >= 0.0 && sy >= 0.0 && sx < image.w as f32 && sy < image.h as f32).then_some((sx, sy))
+    }
+
+    /// The sheet point under a window point, as far off the sheet as the pointer may be.
+    fn sheet_point_beyond(&self, at: Point<Pixels>) -> Option<(f32, f32)> {
+        self.image.as_ref()?;
+        let (cxp, cyp) = self.to_canvas(at);
+        Some(self.viewport.to_sheet(cxp, cyp))
+    }
+
+    /// The sheet pixel under a window point, brought back onto the sheet when the pointer is off it.
+    fn sheet_pixel_near(&self, at: Point<Pixels>) -> Option<(i32, i32)> {
+        let image = self.image.as_ref()?;
+        let (sx, sy) = self.sheet_point_beyond(at)?;
+        let near = |at: f32, most: i32| (at.floor() as i32).clamp(0, most - 1);
+        Some((near(sx, image.w), near(sy, image.h)))
+    }
+
+    /// The sheet pixel under a window point, with its colour.
+    fn cursor_at(&self, at: Point<Pixels>) -> Option<Cursor> {
+        let (cxp, cyp) = self.to_canvas(at);
+        self.sheet_pixel(cxp, cyp)
+    }
+
+    /// The handle of the one selected slice under the window point `at`, if any: its slice and which handle.
+    fn handle_at(&self, at: Point<Pixels>, cx: &App) -> Option<(usize, usize)> {
+        let doc = self.doc.read(cx);
+        let [only] = doc.selection.as_slice() else {
+            return None;
         };
-        if ended.is_some() {
+        let place = overlay::place(doc.slices.get(*only)?.rect, self.viewport);
+        let reach = overlay::HANDLE / 2.0 + 2.0;
+        let (x, y) = self.to_canvas(at);
+        for (anchor, (across, down)) in overlay::ANCHORS.iter().enumerate() {
+            let (hx, hy) = (
+                place.0 + (place.2 - place.0) * across,
+                place.1 + (place.3 - place.1) * down,
+            );
+            if (x - hx).abs() <= reach && (y - hy).abs() <= reach {
+                return Some((*only, anchor));
+            }
+        }
+        None
+    }
+
+    /// The left button went down on the canvas: the tool says what the press set out to do.
+    fn pressed(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        let at = event.position;
+        self.pointer = Some(at);
+        let press = match self.options.tool {
+            // The space bar pans, whatever the tool.
+            _ if self.space => Some(Press::Pan { last: at }),
+            Tool::Eyedropper => Some(Press::Pick { key: false }),
+            Tool::New => self.sheet_pixel_near(at).map(|from| Press::Draw { from }),
+            Tool::Select => self.select_or_move(at, event.modifiers, cx),
+        }
+        .or(Some(Press::Pan { last: at }));
+        self.press = press;
+        cx.notify();
+    }
+
+    /// A press with the select tool: a handle of the selected slice resizes it, a slice is selected to be moved,
+    /// and where there is no slice the press has nothing to do but pan.
+    fn select_or_move(
+        &mut self,
+        at: Point<Pixels>,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) -> Option<Press> {
+        if let Some((index, anchor)) = self.handle_at(at, cx) {
+            let rect = self.doc.read(cx).slices.get(index)?.rect;
+            return Some(Press::Resize {
+                index,
+                anchor,
+                rect,
+                step: false,
+            });
+        }
+        let from = self.sheet_point(at)?;
+        let index = self
+            .doc
+            .read(cx)
+            .slice_at(from.0.floor() as i32, from.1.floor() as i32)?;
+        // Control toggles a slice and Shift adds it; a plain press makes it the whole selection.
+        let was = self.doc.read(cx).is_selected(index);
+        if !was || modifiers.control || modifiers.shift {
+            self.doc.update(cx, |doc, cx| {
+                if modifiers.control || modifiers.shift {
+                    doc.toggle_selected(index);
+                } else {
+                    doc.select([index]);
+                }
+                cx.notify();
+            });
+        }
+        if !self.doc.read(cx).is_selected(index) {
+            // A press that switched a slice off leaves nothing to move.
+            return None;
+        }
+        let doc = self.doc.read(cx);
+        let rects = doc
+            .selection
+            .iter()
+            .filter_map(|&index| doc.slices.get(index))
+            .map(|slice| slice.rect)
+            .collect();
+        Some(Press::Move {
+            from,
+            rects,
+            step: false,
+        })
+    }
+
+    /// The right button went down on the canvas: the eyedropper reads the key colour, anything else asks for a menu.
+    fn right_pressed(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.options.tool == Tool::Eyedropper {
+            self.pick(event.position, true, cx);
+            return;
+        }
+        let Some(sheet) = self.cursor_at(event.position) else {
+            return;
+        };
+        // The menu acts on the slice under the pointer, which joins the selection when it is not in it.
+        let under = self.doc.read(cx).slice_at(sheet.x, sheet.y);
+        if let Some(index) = under
+            && !self.doc.read(cx).is_selected(index)
+        {
+            self.doc.update(cx, |doc, cx| {
+                doc.select([index]);
+                cx.notify();
+            });
+        }
+        cx.emit(CanvasEvent::Menu {
+            at: event.position,
+            sheet,
+        });
+    }
+
+    /// Reads the pixel under `at` and tells the editor: the key colour when `key`, the paper otherwise.
+    fn pick(&mut self, at: Point<Pixels>, key: bool, cx: &mut Context<Self>) {
+        if let Some(cursor) = self.cursor_at(at) {
+            cx.emit(CanvasEvent::Pick {
+                bgra: cursor.bgra,
+                key,
+            });
+        }
+    }
+
+    /// A button was let go, wherever in the window that was: what its press set out to do is finished.
+    fn released(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let middle = event.button == MouseButton::Middle && self.middle.take().is_some();
+        if event.button != MouseButton::Left {
+            if middle {
+                cx.notify();
+            }
+            return;
+        }
+        let Some(press) = self.press.take() else {
+            return;
+        };
+        match press {
+            Press::Draw { .. } => {
+                if let Some(rect) = self.live.take() {
+                    self.doc.update(cx, |doc, cx| {
+                        doc.checkpoint();
+                        if let Err(error) = doc.add(rect) {
+                            log::debug!("canvas: the slice drawn was not kept: {error}");
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+            Press::Pick { key } => self.pick(event.position, key, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// A drag with the left button reaches the canvas from anywhere in the window, so a slice follows the
+    /// pointer over a panel too.
+    fn drag_move(&mut self, event: &DragMoveEvent<Drag>, window: &mut Window, cx: &mut Context<Self>) {
+        if event.drag(cx).owner != cx.entity_id() {
+            return;
+        }
+        let at = event.event.position;
+        self.pointer = Some(at);
+        let Some(press) = self.press.clone() else {
+            return;
+        };
+        let press = match press {
+            Press::Pan { last } => {
+                self.pan_by(at.x - last.x, at.y - last.y, cx);
+                // A drag keeps the cursor its element wore when it began: the open hand, closed for the drag.
+                cx.set_active_drag_cursor_style(CursorStyle::ClosedHand, window);
+                Press::Pan { last: at }
+            }
+            Press::Move {
+                from,
+                rects,
+                step,
+            } => {
+                let Some((sx, sy)) = self.sheet_point_beyond(at) else {
+                    return;
+                };
+                let to = ((sx - from.0).round() as i32, (sy - from.1).round() as i32);
+                self.doc.update(cx, |doc, cx| {
+                    if !step {
+                        doc.checkpoint();
+                    }
+                    doc.place_selection(&rects, to.0, to.1);
+                    cx.notify();
+                });
+                Press::Move {
+                    from,
+                    rects,
+                    step: true,
+                }
+            }
+            Press::Resize {
+                index,
+                anchor,
+                rect,
+                step,
+            } => {
+                let Some(to) = self.sheet_pixel_near(at) else {
+                    return;
+                };
+                let inside = self.image.as_ref().map_or(Rect::default(), |image| image.rect());
+                let now = resized(rect, anchor, to).clip_to(inside);
+                self.doc.update(cx, |doc, cx| {
+                    if !step {
+                        doc.checkpoint();
+                    }
+                    let _ = doc.set_rect(index, now);
+                    cx.notify();
+                });
+                // What the slice is now is what the next move resizes.
+                let rect = self.doc.read(cx).slices.get(index).map_or(rect, |slice| slice.rect);
+                Press::Resize {
+                    index,
+                    anchor,
+                    rect,
+                    step: true,
+                }
+            }
+            press @ Press::Draw { from } => {
+                let Some(to) = self.sheet_pixel_near(at) else {
+                    return;
+                };
+                let inside = self.image.as_ref().map_or(Rect::default(), |image| image.rect());
+                self.live = Some(Rect::from_corners(from.0, from.1, to.0 + 1, to.1 + 1).clip_to(inside));
+                cx.notify();
+                press
+            }
+            press @ Press::Pick { .. } => press,
+        };
+        self.press = Some(press);
+    }
+
+    /// Takes back a step, or brings one back.
+    fn step(&mut self, back: bool, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, cx| {
+            if back {
+                doc.undo();
+            } else {
+                doc.redo();
+            }
+            cx.notify();
+        });
+    }
+
+    fn delete(&mut self, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.delete_selection();
+            cx.notify();
+        });
+    }
+
+    /// Moves the selected slices by (`dx`, `dy`) sheet pixels; `far` makes it ten of them.
+    fn nudge(&mut self, dx: i32, dy: i32, far: bool, cx: &mut Context<Self>) {
+        let times = if far { 10 } else { 1 };
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.move_selection(dx * times, dy * times);
+            cx.notify();
+        });
+    }
+
+    /// Selects the next slice round the list, or the one before. With nothing selected the key goes on to move
+    /// the focus, so that the keyboard is not held by the canvas.
+    fn step_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let stepped = self.doc.update(cx, |doc, cx| {
+            if doc.selection.is_empty() {
+                return false;
+            }
+            doc.step_selection(forward);
+            cx.notify();
+            true
+        });
+        if !stepped {
+            cx.propagate();
+        }
+    }
+
+    fn deselect(&mut self, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, cx| {
+            doc.select(Vec::new());
+            cx.notify();
+        });
+    }
+
+    /// A key went down or came up: the canvas pans while the space bar is held.
+    fn space_key(&mut self, event: &KeyPress, down: bool, cx: &mut Context<Self>) {
+        let held = down && event.keystroke().key == "space";
+        if held != self.space {
+            self.space = held;
             cx.notify();
         }
     }
 
-    /// A drag move reaches the canvas from anywhere in the window, so the sheet follows the
-    /// pointer over the toolbar too.
-    fn drag_move(&mut self, event: &DragMoveEvent<Pan>, window: &mut Window, cx: &mut Context<Self>) {
-        let me = cx.entity_id();
-        if event.drag(cx).owner != me {
-            return;
+    /// The cursor over the canvas: what the pointer would do there.
+    fn cursor_style(&self, cx: &App) -> CursorStyle {
+        if self.space {
+            return CursorStyle::OpenHand;
         }
-        let at = event.event.position;
-        // The drag starts here: nothing moves until the pointer does.
-        if let Some(last) = self.drag.replace(at) {
-            self.pan_by(at.x - last.x, at.y - last.y, cx);
-        } else {
-            // A drag keeps the cursor its element wore when it began, the open hand.
-            cx.set_active_drag_cursor_style(CursorStyle::ClosedHand, window);
+        match self.options.tool {
+            Tool::Eyedropper => CursorStyle::Crosshair,
+            Tool::New => {
+                if self.hover.is_some() {
+                    CursorStyle::Crosshair
+                } else {
+                    CursorStyle::Arrow
+                }
+            }
+            Tool::Select => {
+                if let Some((_, anchor)) = self.pointer.and_then(|at| self.handle_at(at, cx)) {
+                    let (_, down) = overlay::ANCHORS[anchor];
+                    // gpui has no cursor for a diagonal pull.
+                    return if down == 0.5 {
+                        CursorStyle::ResizeLeftRight
+                    } else {
+                        CursorStyle::ResizeUpDown
+                    };
+                }
+                if self.hover_slice.is_some() {
+                    CursorStyle::Arrow
+                } else {
+                    CursorStyle::OpenHand
+                }
+            }
         }
     }
 
@@ -732,6 +1162,7 @@ impl Render for Canvas {
         let store = self.store.clone();
         let focus = self.focus.clone();
         let panning = self.is_panning();
+        let cursor = self.cursor_style(cx);
 
         // The canvas's own handlers only fire while the pointer is over it, but a drag can be
         // let go over the toolbar, the status bar or beyond the window, and would then outlive
@@ -897,15 +1328,37 @@ impl Render for Canvas {
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_exit(cx.listener(Self::mouse_exit))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::middle_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::pressed))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::right_pressed))
             .on_scroll(cx.listener(Self::scroll))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(true, None, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(false, None, cx)))
             .on_action(cx.listener(|this, _: &ZoomActual, _, cx| this.actual_size(cx)))
             .on_action(cx.listener(|this, _: &ZoomFit, _, cx| this.fit(cx)))
-            .on_drag(Pan { owner: cx.entity_id() }, |_, _, _, cx| cx.new(|_| Ghost))
-            .on_drag_move::<Pan>(cx.listener(Self::drag_move))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| this.step(true, cx)))
+            .on_action(cx.listener(|this, _: &Redo, _, cx| this.step(false, cx)))
+            .on_action(cx.listener(|this, _: &Delete, _, cx| this.delete(cx)))
+            .on_action(cx.listener(|this, _: &NudgeUp, _, cx| this.nudge(0, -1, false, cx)))
+            .on_action(cx.listener(|this, _: &NudgeDown, _, cx| this.nudge(0, 1, false, cx)))
+            .on_action(cx.listener(|this, _: &NudgeLeft, _, cx| this.nudge(-1, 0, false, cx)))
+            .on_action(cx.listener(|this, _: &NudgeRight, _, cx| this.nudge(1, 0, false, cx)))
+            .on_action(cx.listener(|this, _: &NudgeUpFar, _, cx| this.nudge(0, -10, false, cx)))
+            .on_action(cx.listener(|this, _: &NudgeDownFar, _, cx| this.nudge(0, 10, false, cx)))
+            .on_action(cx.listener(|this, _: &NudgeLeftFar, _, cx| this.nudge(-10, 0, false, cx)))
+            .on_action(cx.listener(|this, _: &NudgeRightFar, _, cx| this.nudge(10, 0, false, cx)))
+            .on_action(cx.listener(|this, _: &NextSlice, _, cx| this.step_selection(true, cx)))
+            .on_action(cx.listener(|this, _: &PrevSlice, _, cx| this.step_selection(false, cx)))
+            .on_action(cx.listener(|this, _: &Deselect, _, cx| this.deselect(cx)))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.space_key(&KeyPress::Down(event), true, cx)
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                this.space_key(&KeyPress::Up(event), false, cx)
+            }))
+            .on_drag(Drag { owner: cx.entity_id() }, |_, _, _, cx| cx.new(|_| Ghost))
+            .on_drag_move::<Drag>(cx.listener(Self::drag_move))
             .when(panning, |el| el.cursor_grabbing())
-            .when(!panning, |el| el.cursor_grab())
+            .when(!panning, |el| el.cursor(cursor))
             // A canvas with no size of its own lays out at nothing, so it covers its box.
             .child(canvas(prepaint, paint).absolute().top_0().left_0().size_full())
     }

@@ -5,8 +5,9 @@ use gpui::{actions, App, KeyBinding};
 actions!(
     sprite_editor,
     [
-        Open, Export, Undo, Redo, Delete, NudgeUp, NudgeDown, NudgeLeft, NudgeRight, NextSlice,
-        PrevSlice, Deselect, ZoomIn, ZoomOut, ZoomActual, ZoomFit
+        Open, Export, Undo, Redo, Delete, NudgeUp, NudgeDown, NudgeLeft, NudgeRight, NudgeUpFar,
+        NudgeDownFar, NudgeLeftFar, NudgeRightFar, NextSlice, PrevSlice, Deselect, ZoomIn, ZoomOut,
+        ZoomActual, ZoomFit
     ]
 );
 
@@ -38,6 +39,11 @@ pub fn bind_canvas(cx: &mut App) {
         KeyBinding::new("down", NudgeDown, Some(CONTEXT)),
         KeyBinding::new("left", NudgeLeft, Some(CONTEXT)),
         KeyBinding::new("right", NudgeRight, Some(CONTEXT)),
+        // A binding matches one keystroke, so Shift with an arrow is bound apart: a nudge of ten.
+        KeyBinding::new("shift-up", NudgeUpFar, Some(CONTEXT)),
+        KeyBinding::new("shift-down", NudgeDownFar, Some(CONTEXT)),
+        KeyBinding::new("shift-left", NudgeLeftFar, Some(CONTEXT)),
+        KeyBinding::new("shift-right", NudgeRightFar, Some(CONTEXT)),
         KeyBinding::new("tab", NextSlice, Some(CONTEXT)),
         KeyBinding::new("shift-tab", PrevSlice, Some(CONTEXT)),
         KeyBinding::new("escape", Deselect, Some(CONTEXT)),

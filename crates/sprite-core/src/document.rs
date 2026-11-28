@@ -196,15 +196,39 @@ impl Document {
         self.whole()
     }
 
+    /// The sheet, how it is read and what the slicer was last told: what cutting it again needs, all of it able
+    /// to go to another thread.
+    pub fn settings(&self) -> (Arc<SheetImage>, Background, SliceParams) {
+        (self.source.clone(), self.background, self.params)
+    }
+
     /// Cuts the sheet again by what it is read with now, and forgets the selection.
     ///
     /// The step this belongs to is the one that changed the settings, so no step begins here.
     pub fn reslice(&mut self) -> Result<Rect> {
         let run = slicer::run(&self.source, &self.background, &self.params)?;
+        Ok(self.replace(run))
+    }
+
+    /// Makes `run` the slices, cutting the sheet again as a background thread cut it, and forgets the selection.
+    ///
+    /// As with [`Self::reslice`], the step this belongs to is the one that changed the settings.
+    pub fn replace(&mut self, run: SliceRun) -> Rect {
         self.slices = run.slices;
         self.ignored = run.ignored;
         self.selection.clear();
-        Ok(self.whole())
+        self.whole()
+    }
+
+    /// The slice holding the sheet pixel (`x`, `y`), if any: of those holding it, the smallest, since a slice inside
+    /// another is the one meant.
+    pub fn slice_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.slices
+            .iter()
+            .enumerate()
+            .filter(|(_, slice)| slice.rect.contains(x, y))
+            .min_by_key(|(_, slice)| (slice.rect.area(), std::cmp::Reverse(slice.rect.x + slice.rect.y)))
+            .map(|(index, _)| index)
     }
 
     // Selection.
@@ -271,6 +295,29 @@ impl Document {
         let mut dirty = Rect::default();
         for index in self.selection.clone() {
             dirty = dirty.union(self.move_slice(index, dx, dy));
+        }
+        self.dirty = dirty;
+        dirty
+    }
+
+    /// Moves the selected slices so that each stands (`dx`, `dy`) from where it stood in `rects`, which are their
+    /// rectangles in the order of the selection, as far as the sheet lets them go.
+    ///
+    /// A drag gives where the pointer is each time, not how far it went, so a slice held at the sheet's edge does
+    /// not lag behind the pointer when it comes back.
+    pub fn place_selection(&mut self, rects: &[Rect], dx: i32, dy: i32) -> Rect {
+        let mut dirty = Rect::default();
+        let inside = self.source.rect();
+        for (index, from) in self.selection.iter().zip(rects) {
+            let Some(slice) = self.slices.get_mut(*index) else {
+                continue;
+            };
+            dirty = dirty.union(slice.rect);
+            slice.rect = from.translated(dx, dy).moved_inside(inside);
+            dirty = dirty.union(slice.rect);
+            if let Some(frame) = self.frames.borrow_mut().get_mut(*index) {
+                *frame = None;
+            }
         }
         self.dirty = dirty;
         dirty

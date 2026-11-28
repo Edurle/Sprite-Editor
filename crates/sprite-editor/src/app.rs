@@ -9,25 +9,26 @@ use std::{
 use ely_core::{
     feedback::{Toast, ToastViewport, Toaster},
     forms::{InputEvent, TextInput},
+    menus::{ContextMenu, Menu, MenuItem},
     primitives::{FocusScope, Severity},
     shell::{ResizeBorder, TitleBar},
     theme::{ActiveTheme, TextSize, Theme},
 };
 use gpui::{
     AnyElement, App, Context, Decorations, Entity, ExternalPaths, FocusHandle, IntoElement,
-    ParentElement, PathPromptOptions, Pixels, Render, SharedString, Subscription, Task, Window,
-    div, px,
+    ParentElement, PathPromptOptions, Pixels, Point, Render, SharedString, Subscription, Task,
+    Window, div, px,
     prelude::*,
 };
 
 use sprite_core::{
-    DEFAULT_TEMPLATE, Document, ExportOptions, FrameSize, SheetImage, SliceParams,
-    background::Background, export,
+    DEFAULT_TEMPLATE, Document, ExportOptions, FrameSize, SheetImage, SliceParams, SliceRun,
+    background::Background, colour::Colour, export, slicer,
 };
 
 use crate::{
     args::Args,
-    canvas::{Canvas, Cursor, Options, PerfReport, Start, Tool, Verify},
+    canvas::{Canvas, CanvasEvent, Cursor, Options, PerfReport, Start, Tool, Verify},
     i18n,
     keys::{Export, Open},
     panels::{
@@ -112,6 +113,11 @@ pub struct Editor {
     show_ignored: bool,
     /// What the pointer does on the canvas.
     tool: Tool,
+    /// The slice the pointer asked a menu for, and the request to open it: a number new each time, and where.
+    menu_at: Option<Cursor>,
+    menu: Option<(u64, Point<Pixels>)>,
+    /// Counts the requests to cut the sheet again, so a slow one cannot overwrite a later one.
+    cut_serial: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -159,7 +165,16 @@ impl Editor {
                 Theme::set_mode(window.appearance().into(), cx);
                 cx.notify();
             }),
-            cx.subscribe(&canvas, |_, _, _: &crate::canvas::CanvasEvent, cx| cx.notify()),
+            cx.subscribe(&canvas, |this, _, event: &CanvasEvent, cx| match event {
+                CanvasEvent::Hover(_) => cx.notify(),
+                CanvasEvent::Pick { bgra, key } => this.picked(Colour(*bgra), *key, cx),
+                CanvasEvent::Menu { at, sheet } => {
+                    this.menu_at = Some(*sheet);
+                    let number = this.menu.map_or(0, |(number, _)| number) + 1;
+                    this.menu = Some((number, *at));
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&path_input, |this, _, event: &InputEvent, cx| {
                 if *event == InputEvent::Submit {
                     let typed = this.path_input.read(cx).text().to_string();
@@ -198,6 +213,9 @@ impl Editor {
             preview: false,
             show_ignored: false,
             tool: Tool::Select,
+            menu_at: None,
+            menu: None,
+            cut_serial: 0,
             _subscriptions: subscriptions,
         };
         if let Some(path) = &start.path {
@@ -219,6 +237,11 @@ impl Editor {
     /// The open sheet's slices.
     pub fn doc(&self) -> &Entity<Document> {
         &self.doc
+    }
+
+    /// Whether the pointer has asked for a slice's menu since the editor was made.
+    pub fn menu_asked(&self) -> bool {
+        self.menu.is_some()
     }
 
     /// The settings.
@@ -388,6 +411,181 @@ impl Editor {
     pub fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
         self.tool = tool;
         cx.notify();
+    }
+
+    /// The eyedropper read a colour: the paper or the key colour is read by it from now on, and the sheet is
+    /// cut again.
+    fn picked(&mut self, colour: Colour, key: bool, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, cx| {
+            // One step with the slices it leads to, which arrive later.
+            doc.checkpoint();
+            let read = doc.background;
+            let read = if key {
+                Background {
+                    key: Some(colour),
+                    ..read
+                }
+            } else {
+                Background {
+                    sheet: colour,
+                    ..read
+                }
+            };
+            doc.set_background(read);
+            cx.notify();
+        });
+        self.cut_again(cx);
+    }
+
+    /// Cuts the sheet again by what it is read with now, on a background thread.
+    fn cut_again(&mut self, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        self.cut_serial += 1;
+        let serial = self.cut_serial;
+        self.sliced = false;
+        let (source, background, params) = self.doc.read(cx).settings();
+        let cutter = cx.background_spawn(async move {
+            slicer::run(&source, &background, &params)
+        });
+        self.cutting = Some(cx.spawn(async move |this, cx| {
+            let cut = cutter.await;
+            let _ = this.update(cx, |editor, cx| editor.cut_again_done(cut, generation, serial, cx));
+        }));
+    }
+
+    fn cut_again_done(
+        &mut self,
+        cut: anyhow::Result<SliceRun>,
+        generation: u64,
+        serial: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.cutting = None;
+        if generation != self.generation || serial != self.cut_serial {
+            return;
+        }
+        self.sliced = true;
+        match cut {
+            Ok(run) => self.doc.update(cx, |doc, cx| {
+                // No step begins here: these slices belong to the step that changed the settings.
+                doc.replace(run);
+                cx.notify();
+            }),
+            Err(error) => {
+                log::error!("slice: {error:#}");
+                self.toast(
+                    i18n::text_with(cx, "error.slice_failed", &[("message", &format!("{error:#}"))]),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// The menu of the slice the pointer asked it for.
+    fn slice_menu(&self, cx: &mut Context<Self>) -> Menu {
+        let editor = cx.weak_entity();
+        let doc = self.doc.read(cx);
+        let selected = doc.selection.len();
+        let under = self.menu_at.and_then(|at| doc.slice_at(at.x, at.y));
+        let run = |what: fn(&mut Editor, &mut Context<Editor>)| {
+            let editor = editor.clone();
+            move |_: &mut Window, cx: &mut App| {
+                let _ = editor.update(cx, what);
+            }
+        };
+        Menu::new()
+            .item(
+                MenuItem::new(i18n::text(cx, "menu.split_vertical"))
+                    .disabled(under.is_none())
+                    .on_click(run(Editor::split_down)),
+            )
+            .item(
+                MenuItem::new(i18n::text(cx, "menu.split_horizontal"))
+                    .disabled(under.is_none())
+                    .on_click(run(Editor::split_across)),
+            )
+            .separator()
+            .item(
+                MenuItem::new(i18n::text(cx, "menu.merge"))
+                    .disabled(selected < 2)
+                    .on_click(run(Editor::merge_selection)),
+            )
+            .item(
+                MenuItem::new(i18n::text(cx, "menu.split_by_sprite"))
+                    .disabled(selected != 1)
+                    .on_click(run(Editor::split_by_sprite)),
+            )
+            .separator()
+            .item(
+                MenuItem::new(i18n::text(cx, "menu.delete"))
+                    .disabled(selected == 0)
+                    .on_click(run(Editor::delete_selected)),
+            )
+    }
+
+    /// Cuts the slice under the pointer in two down from its top, at the pointer.
+    pub fn split_down(&mut self, cx: &mut Context<Self>) {
+        self.split_where(true, cx);
+    }
+
+    /// Cuts the slice under the pointer in two across, at the pointer.
+    pub fn split_across(&mut self, cx: &mut Context<Self>) {
+        self.split_where(false, cx);
+    }
+
+    fn split_where(&mut self, vertical: bool, cx: &mut Context<Self>) {
+        let Some(at) = self.menu_at else {
+            return;
+        };
+        let Some(index) = self.doc.read(cx).slice_at(at.x, at.y) else {
+            return;
+        };
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            let line = if vertical { at.x } else { at.y };
+            let cut = doc.split(index, vertical, line);
+            if let Err(error) = cut {
+                log::debug!("split: {error}");
+            }
+            cx.notify();
+        });
+    }
+
+    /// Takes the selected slices away.
+    pub fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.delete_selection();
+            cx.notify();
+        });
+    }
+
+    /// Makes the selected slices one, around them all.
+    pub fn merge_selection(&mut self, cx: &mut Context<Self>) {
+        let indices = self.doc.read(cx).selection.clone();
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            if let Err(error) = doc.merge(&indices) {
+                log::debug!("merge: {error}");
+            }
+            cx.notify();
+        });
+    }
+
+    /// Splits the selected slice where its sprites part.
+    pub fn split_by_sprite(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.doc.read(cx).selection.first().copied() else {
+            return;
+        };
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            match doc.split_by_sprite(index) {
+                Ok(true) => {}
+                Ok(false) => log::debug!("split by sprite: one sprite in the slice"),
+                Err(error) => log::debug!("split by sprite: {error}"),
+            }
+            cx.notify();
+        });
     }
 
     /// Takes back the last step.
@@ -714,7 +912,12 @@ impl Editor {
         if self.left_open {
             body = body.child(column(Side::Left, self.left_width, cx).child(panels::sides::left(cx)));
         }
-        body = body.child(div().flex_1().min_w_0().relative().child(self.canvas.clone()));
+        // The menu's host is a plain box: it has to be told to fill the room, or the canvas in it is nothing wide.
+        let menu = ContextMenu::new("canvas-menu", self.slice_menu(cx))
+            .manual(self.menu)
+            .size_full()
+            .child(self.canvas.clone());
+        body = body.child(div().flex_1().min_w_0().relative().child(menu));
         if self.right_open {
             body = body.child(column(Side::Right, self.right_width, cx).child(panels::sides::right(cx)));
         }

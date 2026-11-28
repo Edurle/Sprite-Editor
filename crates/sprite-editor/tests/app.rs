@@ -46,6 +46,9 @@ fn sheet(name: &str, w: u32, h: u32) -> PathBuf {
     path
 }
 
+/// The paper of `framed()`.
+const PAPER: sprite_core::Colour = sprite_core::Colour::rgb(0x66, 0xFF, 0x66);
+
 /// The frames of `framed()`: three beside each other along the top.
 const FRAMES: [Rect; 3] = [
     Rect::new(3, 3, 10, 8),
@@ -328,14 +331,16 @@ fn the_wheel_zooms_about_the_pointer(cx: &mut TestAppContext) {
     let _ = std::fs::remove_file(path);
 }
 
-/// The points of a drag on the canvas: where the button goes down, the move that is far
-/// enough to begin the drag, the drag's first move, and the one after it, which pans.
+/// The points of a pan on the canvas, starting off the sheet: where the button goes down, the move that is far
+/// enough to begin the drag, the drag's first move, and the one after it.
+///
+/// On the sheet itself a press with the select tool takes hold of a slice, and moves it.
 fn drag_points(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> [Point<Pixels>; 4] {
     [
-        on_canvas(editor, cx, 200.0, 200.0),
-        on_canvas(editor, cx, 220.0, 220.0),
-        on_canvas(editor, cx, 240.0, 240.0),
-        on_canvas(editor, cx, 260.0, 260.0),
+        on_canvas(editor, cx, 30.0, 12.0),
+        on_canvas(editor, cx, 50.0, 32.0),
+        on_canvas(editor, cx, 70.0, 52.0),
+        on_canvas(editor, cx, 90.0, 72.0),
     ]
 }
 
@@ -354,6 +359,7 @@ fn moving_over_the_canvas_with_nothing_held_leaves_the_sheet_alone(cx: &mut Test
     let further = on_canvas(&editor, cx, 260.0, 260.0);
     let toolbar = point(px(300.0), px(8.0));
     let back = on_canvas(&editor, cx, 180.0, 180.0);
+    // No button is held, so wherever the pointer goes nothing is taken hold of.
     move_along(cx, &[over, along, further, toolbar, back], None);
 
     assert_eq!(
@@ -398,8 +404,8 @@ fn letting_go_outside_the_canvas_ends_the_pan(cx: &mut TestAppContext) {
             release(cx, button, release_at);
 
             // Back over the sheet with no button held: it stays where it was left.
-            let along = on_canvas(&editor, cx, 280.0, 280.0);
-            let back = on_canvas(&editor, cx, 180.0, 180.0);
+            let along = on_canvas(&editor, cx, 110.0, 92.0);
+            let back = on_canvas(&editor, cx, 20.0, 10.0);
             move_along(cx, &[over, along, back], None);
             assert_eq!(
                 view(&canvas, cx),
@@ -437,14 +443,14 @@ fn a_left_drag_carries_on_wherever_the_pointer_goes(cx: &mut TestAppContext) {
     );
 
     // Onto the toolbar, still held: the sheet keeps up with the pointer, by the whole way
-    // since the drag's first move.
+    // since the button went down.
     move_along(cx, &[toolbar], Some(MouseButton::Left));
     assert_eq!(
         view(&canvas, cx),
         before
             .panned(
-                (f32::from(toolbar.x) - f32::from(along.x)) * by,
-                (f32::from(toolbar.y) - f32::from(along.y)) * by,
+                (f32::from(toolbar.x) - f32::from(over.x)) * by,
+                (f32::from(toolbar.y) - f32::from(over.y)) * by,
             )
             .snapped()
     );
@@ -821,3 +827,314 @@ fn the_canvas_shows_the_frames_as_export_writes_them_when_asked(cx: &mut TestApp
     draw(cx);
     assert!(!options(cx).preview);
 }
+
+/// The window point over the sheet point (`sx`, `sy`), measured in sheet pixels from the sheet's corner.
+fn over_sheet(editor: &Entity<Editor>, cx: &mut VisualTestContext, sx: f32, sy: f32) -> Point<Pixels> {
+    let (origin, viewport, by) = canvas(editor, cx).read_with(cx, |canvas, _| {
+        (canvas.origin_points(), canvas.viewport(), canvas.scale_factor())
+    });
+    let (x, y) = viewport.to_canvas(sx, sy);
+    point(origin.x + px(x / by), origin.y + px(y / by))
+}
+
+/// How far the pointer goes in the window, in points, to cross one sheet pixel.
+fn sheet_step(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> f32 {
+    canvas(editor, cx).read_with(cx, |canvas, _| {
+        canvas.viewport().scale / canvas.scale_factor()
+    })
+}
+
+/// Clicks at the sheet point (`sx`, `sy`) with `modifiers` held, and lets the editor settle.
+fn click_sheet(editor: &Entity<Editor>, cx: &mut VisualTestContext, sx: f32, sy: f32, modifiers: Modifiers) {
+    let at = over_sheet(editor, cx, sx, sy);
+    cx.simulate_click(at, modifiers);
+    cx.run_until_parked();
+}
+
+/// The selected slices.
+fn selection(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<usize> {
+    editor.read_with(cx, |editor, cx| editor.doc().read(cx).selection.clone())
+}
+
+/// How the editor reads the sheet.
+fn read_by(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> sprite_core::Background {
+    editor.read_with(cx, |editor, cx| editor.doc().read(cx).background)
+}
+
+/// Drags with the left button from `from` to `to`.
+///
+/// The pointer first goes well past `to`, since a drag begins only once it has moved some way from where the
+/// button went down; where it ends is what counts.
+fn drag(cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
+    let past = point(to.x + px(24.0), to.y + px(24.0));
+    press(cx, MouseButton::Left, from);
+    move_along(cx, &[past, to], Some(MouseButton::Left));
+    release(cx, MouseButton::Left, to);
+}
+
+/// Device pixels in a point of the window.
+fn device_per_point(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> f32 {
+    canvas(editor, cx).read_with(cx, |canvas, _| canvas.scale_factor())
+}
+
+#[gpui::test]
+fn a_press_on_a_slice_selects_it_and_a_drag_moves_it(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "moved.png");
+    let step = sheet_step(&editor, cx);
+    let over = over_sheet(&editor, cx, 8.5, 7.5);
+    let to = point(over.x + px(3.0 * step), over.y + px(2.0 * step));
+
+    press(cx, MouseButton::Left, over);
+    cx.run_until_parked();
+    assert_eq!(selection(&editor, cx), [0], "the press selects the slice under it");
+    assert_eq!(slices(&editor, cx), FRAMES, "and moves nothing yet");
+
+    // The pointer goes past where it ends, and back: the slice stands where that leaves it.
+    let past = point(to.x + px(24.0), to.y + px(24.0));
+    move_along(cx, &[past, to], Some(MouseButton::Left));
+    assert_eq!(
+        slices(&editor, cx)[0],
+        FRAMES[0].translated(3, 2),
+        "the slice follows the pointer"
+    );
+    release(cx, MouseButton::Left, to);
+    assert_eq!(selection(&editor, cx), [0]);
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), FRAMES, "the drag is one step");
+}
+
+#[gpui::test]
+fn a_click_on_a_slice_selects_it_and_moves_nothing(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "clicked.png");
+    let over = over_sheet(&editor, cx, 20.5, 5.5);
+    cx.simulate_click(over, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(selection(&editor, cx), [1]);
+    assert_eq!(slices(&editor, cx), FRAMES);
+    let (undo, _) = editor.read_with(cx, |editor, cx| {
+        let doc = editor.doc().read(cx);
+        (doc.can_undo(), ())
+    });
+    assert!(!undo, "a click that moved nothing is no step");
+}
+
+#[gpui::test]
+fn a_press_on_the_paper_pans_and_the_middle_button_pans_anywhere(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "paper.png");
+    let step = sheet_step(&editor, cx);
+    let canvas = canvas(&editor, cx);
+    let before = view(&canvas, cx);
+
+    // Paper between the frames and the sheet's edge.
+    let by = device_per_point(&editor, cx);
+    let over = over_sheet(&editor, cx, 20.5, 15.5);
+    let to = point(over.x + px(4.0 * step), over.y - px(2.0 * step));
+    drag(cx, over, to);
+    assert_eq!(view(&canvas, cx), before.panned(4.0 * step * by, -2.0 * step * by).snapped());
+    assert!(selection(&editor, cx).is_empty(), "no slice is under the paper");
+    assert_eq!(slices(&editor, cx), FRAMES);
+
+    // The middle button pans from a slice too.
+    let on_slice = over_sheet(&editor, cx, 8.5, 7.5);
+    let to = point(on_slice.x + px(6.0 * step), on_slice.y);
+    let before = view(&canvas, cx);
+    press(cx, MouseButton::Middle, on_slice);
+    move_along(cx, &[to], Some(MouseButton::Middle));
+    release(cx, MouseButton::Middle, to);
+    assert_eq!(view(&canvas, cx), before.panned(6.0 * step * by, 0.0).snapped());
+    assert_eq!(slices(&editor, cx), FRAMES, "the slice stays where it is");
+}
+
+#[gpui::test]
+fn a_handle_resizes_the_selected_slice(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "resized.png");
+    let frame = FRAMES[1];
+    click_sheet(&editor, cx, 20.5, 5.5, Modifiers::default());
+    assert_eq!(selection(&editor, cx), [1]);
+
+    // The handle at the slice's bottom-right corner, pulled down and right to the sheet pixel inside it.
+    let corner = over_sheet(&editor, cx, frame.right() as f32, frame.bottom() as f32);
+    let to = over_sheet(&editor, cx, frame.right() as f32 + 2.5, frame.bottom() as f32 + 3.5);
+    drag(cx, corner, to);
+    assert_eq!(slices(&editor, cx)[1], Rect::new(frame.x, frame.y, frame.w + 3, frame.h + 4));
+
+    // The handle in the middle of its top edge, pulled up: the width stays.
+    let top = over_sheet(&editor, cx, frame.x as f32 + 5.0, frame.y as f32);
+    let to = point(top.x, top.y - px(2.0 * sheet_step(&editor, cx)));
+    let was = slices(&editor, cx)[1];
+    drag(cx, top, to);
+    assert_eq!(slices(&editor, cx)[1], Rect::new(was.x, was.y - 2, was.w, was.h + 2));
+
+    // A press in the middle of the slice, out of reach of every handle, moves it whole.
+    let inside = over_sheet(&editor, cx, frame.right() as f32 - 6.5, frame.bottom() as f32 + 2.5);
+    let to = point(inside.x + px(sheet_step(&editor, cx)), inside.y);
+    let was = slices(&editor, cx)[1];
+    drag(cx, inside, to);
+    assert_eq!(slices(&editor, cx)[1], was.translated(1, 0));
+}
+
+#[gpui::test]
+fn control_and_shift_add_slices_to_the_selection_and_they_move_together(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "added.png");
+    let step = sheet_step(&editor, cx);
+    click_sheet(&editor, cx, 8.5, 7.5, Modifiers::default());
+    click_sheet(&editor, cx, 33.5, 7.5, Modifiers { shift: true, ..Modifiers::default() });
+    assert_eq!(selection(&editor, cx), [0, 2], "Shift adds");
+
+    let over = over_sheet(&editor, cx, 8.5, 7.5);
+    let to = point(over.x, over.y + px(2.0 * step));
+    drag(cx, over, to);
+    assert_eq!(slices(&editor, cx), [FRAMES[0].translated(0, 2), FRAMES[1], FRAMES[2].translated(0, 2)]);
+
+    click_sheet(&editor, cx, 8.5, 9.5, Modifiers { control: true, ..Modifiers::default() });
+    assert_eq!(selection(&editor, cx), [2], "Control switches a slice off");
+}
+
+#[gpui::test]
+fn the_new_slice_tool_draws_a_slice(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "drawn.png");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_tool(sprite_editor::canvas::Tool::New, cx)));
+    draw(cx);
+
+    let from = over_sheet(&editor, cx, 20.5, 13.5);
+    let to = over_sheet(&editor, cx, 30.5, 18.5);
+    drag(cx, from, to);
+    cx.run_until_parked();
+
+    assert_eq!(slices(&editor, cx), [FRAMES[0], FRAMES[1], FRAMES[2], Rect::new(20, 13, 11, 6)]);
+    assert_eq!(selection(&editor, cx), [3], "the slice drawn is selected");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), FRAMES);
+
+    // A click that does not drag draws nothing.
+    cx.simulate_click(from, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), FRAMES);
+}
+
+#[gpui::test]
+fn the_eyedropper_reads_the_paper_and_the_key_colour(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "picked.png");
+    let ink = sprite_core::Colour::rgb(0x20, 0x40, 0x80);
+    let key = sprite_core::Colour::rgb(0xFF, 0x00, 0xFF);
+    assert_eq!((read_by(&editor, cx).sheet, read_by(&editor, cx).key), (PAPER, Some(key)));
+
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| editor.set_tool(sprite_editor::canvas::Tool::Eyedropper, cx))
+    });
+    draw(cx);
+    // The blob of ink in the first frame is at (5, 5); the frame's corner is key colour.
+    let ink_at = over_sheet(&editor, cx, 5.5, 5.5);
+    let key_at = over_sheet(&editor, cx, 3.5, 3.5);
+    cx.simulate_mouse_move(ink_at, None, Modifiers::default());
+    cx.simulate_mouse_down(ink_at, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(ink_at, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(read_by(&editor, cx).key, Some(ink), "the right button reads the key colour");
+    assert!(editor.read_with(cx, |editor, cx| editor.is_settled(cx)), "the sheet was cut again");
+
+    cx.simulate_click(key_at, Modifiers::default());
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(read_by(&editor, cx).sheet, key, "the left button reads the paper");
+    assert!(editor.read_with(cx, |editor, cx| editor.is_settled(cx)));
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.run_until_parked();
+    assert_eq!(read_by(&editor, cx).sheet, PAPER);
+    assert_eq!(read_by(&editor, cx).key, Some(ink));
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.run_until_parked();
+    assert_eq!((read_by(&editor, cx).sheet, read_by(&editor, cx).key), (PAPER, Some(key)));
+    assert_eq!(slices(&editor, cx), FRAMES, "and the slices the first reading led to");
+}
+
+#[gpui::test]
+fn the_keys_nudge_delete_and_step_through_the_slices(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "keys.png");
+    click_sheet(&editor, cx, 8.5, 7.5, Modifiers::default());
+    assert_eq!(selection(&editor, cx), [0], "the canvas has the keyboard");
+
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx)[0], FRAMES[0].translated(1, 0));
+    cx.simulate_keystrokes("shift-down");
+    cx.run_until_parked();
+    // Ten, less the three the sheet's bottom edge is short of.
+    assert_eq!(slices(&editor, cx)[0], FRAMES[0].translated(1, 9), "Shift makes it ten");
+
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(selection(&editor, cx), [1], "Tab goes on to the next slice");
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    assert_eq!(selection(&editor, cx), [0]);
+
+    let nudged = vec![FRAMES[0].translated(1, 9), FRAMES[1], FRAMES[2]];
+    cx.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), [FRAMES[1], FRAMES[2]]);
+    cx.simulate_keystrokes("secondary-z");
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), nudged, "and Ctrl+Z brings it back");
+    cx.simulate_keystrokes("secondary-shift-z");
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), [FRAMES[1], FRAMES[2]], "Ctrl+Shift+Z takes the step again");
+
+    cx.simulate_keystrokes("secondary-z");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(selection(&editor, cx).is_empty(), "Escape unselects");
+}
+
+#[gpui::test]
+fn the_menu_splits_merges_and_deletes(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "menu.png");
+    // A right press on the first frame asks for its menu at that sheet pixel.
+    let at = over_sheet(&editor, cx, 7.5, 7.5);
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(selection(&editor, cx), [0], "the slice under the pointer is the one selected");
+    assert!(menu_asked(&editor, cx));
+    // The menu holds the keyboard until it is closed.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.split_down(cx)));
+    cx.run_until_parked();
+    let halves = [Rect::new(3, 3, 4, 8), Rect::new(7, 3, 6, 8)];
+    assert_eq!(&slices(&editor, cx)[..2], &halves, "cut at the pointer, top from bottom");
+    assert_eq!(selection(&editor, cx), [0, 1]);
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.merge_selection(cx)));
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), FRAMES, "merged back into one");
+
+    // Control adds a second slice to the selection, and the two become one around them both.
+    click_sheet(&editor, cx, 33.5, 7.5, Modifiers { control: true, ..Modifiers::default() });
+    assert_eq!(selection(&editor, cx), [0, 2]);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.merge_selection(cx)));
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), [Rect::new(3, 3, 36, 8), FRAMES[1]]);
+
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.delete_selected(cx)));
+    cx.run_until_parked();
+    assert_eq!(slices(&editor, cx), [FRAMES[1]]);
+    assert!(selection(&editor, cx).is_empty());
+}
+
+/// Whether the pointer asked the editor for a menu.
+fn menu_asked(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> bool {
+    editor.read_with(cx, |editor, _| editor.menu_asked())
+}
+
+

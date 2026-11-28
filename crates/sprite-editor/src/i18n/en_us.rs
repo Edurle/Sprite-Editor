@@ -42,4 +42,9 @@ pub const TABLE: &[(&str, &str)] = &[
     ("panel.properties", "PROPERTIES"),
     ("panel.export", "EXPORT"),
     ("export.done", "Exported {n} frames to {dir}"),
+    ("menu.split_vertical", "Split left from right"),
+    ("menu.split_horizontal", "Split top from bottom"),
+    ("menu.merge", "Merge"),
+    ("menu.split_by_sprite", "Split by sprite"),
+    ("menu.delete", "Delete"),
 ];
