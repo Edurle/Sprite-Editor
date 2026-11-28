@@ -23,7 +23,7 @@ use sprite_core::{
     project,
 };
 use sprite_editor::{
-    app::{Editor, List, Opened, Operation, PlayReport, ReelForm, Scope},
+    app::{Editor, Going, List, Opened, Operation, PlayReport, ReelForm, Scope},
     args::Args,
     canvas::{Canvas, Tool},
     i18n,
@@ -261,6 +261,42 @@ fn move_along(
 fn release(cx: &mut VisualTestContext, button: MouseButton, at: Point<Pixels>) {
     cx.simulate_mouse_up(at, button, Modifiers::default());
     cx.run_until_parked();
+}
+
+/// Presses the button `which` of the question asked before the window closes or another file opens: `cancel`,
+/// `discard` or `save`. The question has to be laid out first, to be found.
+fn answer(cx: &mut VisualTestContext, which: &str) {
+    let button = match which {
+        "cancel" => "leave-cancel",
+        "discard" => "leave-discard",
+        "save" => "leave-save",
+        _ => panic!("no answer {which}"),
+    };
+    draw(cx);
+    let at = cx
+        .debug_bounds(button)
+        .unwrap_or_else(|| panic!("the question's {which} is not in the window"));
+    cx.simulate_click(at.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// Whether the question of saving first is up, and what waits on its answer.
+fn asking(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Option<Going> {
+    editor.read_with(cx, |editor, _| editor.asking().cloned())
+}
+
+/// Takes a slice of the sheet away, a step that is not saved.
+fn change_a_slice(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
+    cx.cx.update(|cx| {
+        let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+        doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.select([0]);
+            doc.checkpoint();
+            doc.delete_selection();
+            cx.notify();
+        })
+    });
 }
 
 #[gpui::test]
@@ -1990,7 +2026,8 @@ fn a_frame_is_saved_as_it_shows_and_opens_again_the_same(cx: &mut TestAppContext
     assert_eq!(files(&dir), ["roundtrip_0001.png"]);
     let saved = std::fs::read(dir.join("roundtrip_0001.png")).expect("the PNG");
 
-    // Opened again, as the sheet this time, and made a frame of whole: the same pixels.
+    // Opened again, as the sheet this time, and made a frame of whole: the same pixels. The frame painted on
+    // is not saved, so whether to keep the project of it is asked first: not.
     cx.cx.update(|cx| {
         editor.update(cx, |editor, cx| {
             let typed = dir.join("roundtrip_0001.png").display().to_string();
@@ -1998,6 +2035,8 @@ fn a_frame_is_saved_as_it_shows_and_opens_again_the_same(cx: &mut TestAppContext
         })
     });
     cx.run_until_parked();
+    assert!(matches!(asking(&editor, cx), Some(Going::Open(_))), "asked before it goes");
+    answer(cx, "discard");
     cx.run_until_parked();
     draw(cx);
     cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame_of_sheet(cx)));
@@ -2172,6 +2211,10 @@ fn a_sheet_opened_while_a_frame_is_on_show_leaves_no_frame_on_show(cx: &mut Test
             editor.open_typed(typed, cx)
         })
     });
+    cx.run_until_parked();
+    // The frame is not saved, so it is asked about; answered that it need not be.
+    assert!(matches!(asking(&editor, cx), Some(Going::Open(_))));
+    answer(cx, "discard");
     cx.run_until_parked();
     // The old sheet's frames went with the old sheet, and none is on show.
     assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), None);
@@ -3832,4 +3875,232 @@ fn a_project_opens_again_at_the_frame_the_animation_and_the_tab_it_was_kept_show
     assert_eq!(editor.read_with(cx, |editor, _| editor.listing()), List::Slices);
     assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)), "the sheet");
     let _ = std::fs::remove_file(&path);
+}
+
+#[gpui::test]
+fn a_window_with_something_not_saved_is_asked_before_it_closes_and_each_answer_does_what_it_says(
+    cx: &mut TestAppContext,
+) {
+    let (editor, cx) = kept_open(cx, "closing.png");
+    let keep = scratch("closing.sprite");
+    // Kept once, so that saving again goes where it was kept.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_to(keep.clone(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert!(!standing(&editor, cx).2);
+    // Nothing stands otherwise than saved: the window closes, and nothing is asked.
+    assert!(cx.simulate_close(), "nothing to ask about");
+
+    // Something is changed. The window stays for an answer, and the question is up with its three answers.
+    tell(&editor, cx, |editor, cx| editor.duplicate_moment(cx));
+    assert!(standing(&editor, cx).2);
+    assert!(!cx.simulate_close(), "the window stays for the answer");
+    assert_eq!(asking(&editor, cx), Some(Going::Close));
+    draw(cx);
+    for which in ["leave-cancel", "leave-discard", "leave-save"] {
+        assert!(cx.debug_bounds(which).is_some(), "{which} is in the window");
+    }
+    assert_eq!(cx.windows().len(), 1);
+
+    // Cancel: the question goes, and nothing else happens. Escape is cancel.
+    answer(cx, "cancel");
+    assert_eq!(asking(&editor, cx), None);
+    assert_eq!((standing(&editor, cx).2, cx.windows().len()), (true, 1));
+    assert!(!cx.simulate_close());
+    draw(cx);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(asking(&editor, cx), None, "Escape is cancel");
+
+    // Asked once more, and closed on its close button again meanwhile: the first question stands, and the
+    // window stays.
+    assert!(!cx.simulate_close());
+    assert!(!cx.simulate_close(), "one question at a time");
+    assert_eq!(asking(&editor, cx), Some(Going::Close));
+
+    // "Don't save": the window closes, and the file is as it was kept.
+    let was = std::fs::read(&keep).expect("the file");
+    answer(cx, "discard");
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty(), "closed, nothing saved");
+    assert_eq!(std::fs::read(&keep).expect("the file"), was);
+
+    // Another window on the same project, changed: "Save" keeps it where it is, with the change, and then
+    // the window closes.
+    let (editor, cx) = crate::editor(cx, args(&keep, Some(8.0)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(standing(&editor, cx).0, Some(Opened::Project(keep.clone())));
+    tell(&editor, cx, |editor, cx| editor.duplicate_moment(cx));
+    assert!(!cx.simulate_close());
+    answer(cx, "save");
+    // The test platform runs the writing through as soon as it is asked for: closed once written.
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty(), "closed once written");
+    let now = std::fs::read(&keep).expect("the file");
+    assert_ne!(now, was, "written again");
+    assert_eq!(
+        project::read(&now).expect("a project").document.animations[0].moments.len(),
+        5,
+        "the change is in the file"
+    );
+    let _ = std::fs::remove_file(keep);
+}
+
+#[gpui::test]
+fn a_sheet_never_kept_is_asked_where_to_save_before_the_window_closes_and_stays_if_nowhere_is_chosen(
+    cx: &mut TestAppContext,
+) {
+    let (editor, cx) = cut_open(cx, "unkept.png");
+    let keep = scratch("unkept.sprite");
+    change_a_slice(&editor, cx);
+    assert!(standing(&editor, cx).2);
+
+    // "Save" of a sheet that never was kept asks where. The window is there still, and nothing is written.
+    assert!(!cx.simulate_close());
+    answer(cx, "save");
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_new_path(), "asked where to keep it");
+    assert_eq!(cx.windows().len(), 1);
+    assert!(!keep.exists());
+    assert_eq!(asking(&editor, cx), None, "the question itself is gone");
+
+    // Nowhere chosen: nothing is kept, the window stays, and nothing waits on a keeping any more. Asked again
+    // afterwards, "Don't save" is an answer as any other.
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "the window stays");
+    assert!(standing(&editor, cx).2, "nothing saved");
+    assert!(editor.read_with(cx, |editor, _| editor.leaving().is_none()));
+    assert!(!cx.simulate_close());
+    answer(cx, "cancel");
+    assert_eq!(asking(&editor, cx), None);
+
+    // Asked once more, and answered where: kept there, and the window closes.
+    assert!(!cx.simulate_close());
+    answer(cx, "save");
+    cx.run_until_parked();
+    let chosen = keep.clone();
+    cx.simulate_new_path_selection(move |_| Some(chosen.clone()));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty(), "closed once written");
+    assert!(project::is_project(&std::fs::read(&keep).expect("the file")), "kept where chosen");
+    let _ = std::fs::remove_file(keep);
+}
+
+#[gpui::test]
+fn another_file_is_asked_about_before_it_replaces_something_not_saved(cx: &mut TestAppContext) {
+    let (editor, cx) = kept_open(cx, "replaced.png");
+    let keep = scratch("replaced.sprite");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_to(keep.clone(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    let other = framed("other.png");
+    let was = std::fs::read(&keep).expect("the file");
+
+    // Nothing is changed: the other file opens over the project, and nothing is asked.
+    drop_file(&other, cx);
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(asking(&editor, cx), None);
+    assert_eq!(standing(&editor, cx).0, Some(Opened::Sheet(other.clone())));
+
+    // The project again, changed, and the other file dropped once more: asked, and the other file stays out.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.open_path(keep.clone(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    tell(&editor, cx, |editor, cx| editor.duplicate_moment(cx));
+    let stage = shown_pixels(&editor, cx);
+    drop_file(&other, cx);
+    assert_eq!(asking(&editor, cx), Some(Going::Open(other.clone())));
+    assert_eq!(standing(&editor, cx).0, Some(Opened::Project(keep.clone())));
+    assert_eq!(shown_pixels(&editor, cx), stage, "the project is still on the canvas");
+    // A second file dropped while the question is up changes nothing: one question at a time.
+    let third = framed("third.png");
+    drop_file(&third, cx);
+    assert_eq!(asking(&editor, cx), Some(Going::Open(other.clone())));
+
+    // Cancel: the project stays, changed as it was.
+    answer(cx, "cancel");
+    assert_eq!(asking(&editor, cx), None);
+    assert_eq!(standing(&editor, cx).0, Some(Opened::Project(keep.clone())));
+    assert!(standing(&editor, cx).2);
+
+    // Asked again, and "Save": the project is kept with the change, and then the other file opens.
+    drop_file(&other, cx);
+    answer(cx, "save");
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(standing(&editor, cx).0, Some(Opened::Sheet(other.clone())));
+    assert_eq!(frames(&editor, cx), 0, "the project's frames went with the project");
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)));
+    let now = std::fs::read(&keep).expect("the file");
+    assert_ne!(now, was, "kept with the change before the other file opened");
+    assert_eq!(
+        project::read(&now).expect("a project").document.animations[0].moments.len(),
+        5
+    );
+    assert_eq!(asking(&editor, cx), None);
+
+    // The sheet, changed, and the project dropped on it: asked, and answered "Don't save": it opens, and
+    // nothing was kept of the sheet.
+    change_a_slice(&editor, cx);
+    assert!(standing(&editor, cx).2);
+    drop_file(&keep, cx);
+    assert_eq!(asking(&editor, cx), Some(Going::Open(keep.clone())));
+    answer(cx, "discard");
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(standing(&editor, cx).0, Some(Opened::Project(keep.clone())));
+    assert!(!standing(&editor, cx).2, "the project as it was kept, and nothing unsaved in it");
+    assert_eq!(asking(&editor, cx), None);
+    let _ = std::fs::remove_file(keep);
+    let _ = std::fs::remove_dir_all(other.parent().unwrap());
+    let _ = std::fs::remove_dir_all(third.parent().unwrap());
+}
+
+#[gpui::test]
+fn while_something_is_being_written_the_question_saves_nothing_and_stays(cx: &mut TestAppContext) {
+    let (editor, cx) = kept_open(cx, "writing.png");
+    let keep = scratch("writing.sprite");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_to(keep.clone(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    tell(&editor, cx, |editor, cx| editor.duplicate_moment(cx));
+    assert!(!cx.simulate_close());
+    // A keeping of the project is under way when "Save" is answered: nothing more is written, nothing waits
+    // on a keeping, the question stays, and the window stays.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_to(keep.clone(), cx)));
+    let going = asking(&editor, cx);
+    cx.update(|window, cx| editor.update(cx, |editor, cx| editor.answered(going, true, window, cx)));
+    assert_eq!(asking(&editor, cx), Some(Going::Close), "the question stays");
+    assert!(editor.read_with(cx, |editor, _| editor.leaving().is_none()));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "the window stays");
+    assert!(!standing(&editor, cx).2, "what was under way was written");
+    let _ = std::fs::remove_file(keep);
+}
+
+#[gpui::test]
+fn the_close_button_of_a_title_bar_the_app_draws_asks_as_the_system_s_close_does(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "drawn.png");
+    change_a_slice(&editor, cx);
+    bare_window(true, cx);
+    let controls = cx.debug_bounds("titlebar-controls").expect("the editor's window buttons");
+    cx.simulate_click(
+        point(controls.right() - px(8.0), controls.center().y),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert_eq!(asking(&editor, cx), Some(Going::Close), "the drawn close button asks too");
+    assert_eq!(cx.windows().len(), 1);
+    answer(cx, "discard");
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty(), "closed once answered");
 }

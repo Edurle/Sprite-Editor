@@ -9,18 +9,20 @@ use std::{
 };
 
 use ely_core::{
+    buttons::{Button, ButtonVariant},
     feedback::{Toast, ToastViewport, Toaster},
     forms::{InputEvent, TextInput},
     menus::{ContextMenu, Menu, MenuItem},
+    overlays::Dialog,
     primitives::{FocusScope, Severity},
-    shell::{ResizeBorder, TitleBar},
+    shell::{ResizeBorder, TitleBar, guard_close},
     theme::{ActiveTheme, TextSize, Theme},
 };
 use anyhow::Context as _;
 use gpui::{
-    AnyElement, App, Context, Decorations, Entity, ExternalPaths, FocusHandle, Hsla, IntoElement,
-    ParentElement, PathPromptOptions, Pixels, Point, Render, SharedString, Subscription, Task,
-    Window, div, px,
+    AnyElement, AnyWindowHandle, App, Context, Decorations, Entity, ExternalPaths, FocusHandle, Hsla,
+    IntoElement, InteractiveElement, ParentElement, PathPromptOptions, Pixels, Point, Render,
+    SharedString, Subscription, Task, Window, div, px,
     prelude::*,
 };
 
@@ -145,6 +147,13 @@ pub(crate) enum Loaded {
     Sheet(Arc<SheetImage>),
     /// A project file: its sheet and the document made of it.
     Project(Box<project::Opened>),
+}
+
+/// What waits on whether what is open is saved first: the window closing, or another file opening.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Going {
+    Close,
+    Open(PathBuf),
 }
 
 /// A project file that could not be read, so that its failure is said as one of a project and not of a picture.
@@ -413,6 +422,14 @@ pub struct Editor {
     picking: Option<Picking>,
     /// The tool that was in hand before the eyedropper was taken up to read one colour.
     before_picking: Option<Tool>,
+    /// Whether to save first is being asked: the window is to close or another file to open, and something in
+    /// what is open is not saved.
+    asking: Option<Going>,
+    /// Answered that it is to be saved first: the window closes or the other file opens once it is written,
+    /// and stays if it is not.
+    leaving: Option<Going>,
+    /// The window the editor is the root of, to close it when it may.
+    window: AnyWindowHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -442,6 +459,15 @@ impl Editor {
     ) -> Self {
         let root = cx.focus_handle();
         window.focus(&root, cx);
+        // The system's close and the close button of a title bar the app draws both ask first whether the window
+        // may go.
+        let guard = cx.weak_entity();
+        guard_close(window, cx, move |window, cx| {
+            guard
+                .update(cx, |editor, cx| editor.may_close(window, cx))
+                .unwrap_or(true)
+        });
+        let handle = window.window_handle();
         let doc = cx.new(|_| Document::empty());
         let canvas = cx.new(|cx| Canvas::new(doc.clone(), cx));
         let toaster = cx.new(|_| Toaster::default());
@@ -605,6 +631,9 @@ impl Editor {
             preview_task: None,
             picking: None,
             before_picking: None,
+            asking: None,
+            leaving: None,
+            window: handle,
             _subscriptions: subscriptions,
         };
         editor.recent = editor.settings.recent.clone();
@@ -1293,6 +1322,9 @@ impl Editor {
         // The third moment on show with the skin on: what is opened again has to come back to it by itself.
         self.show_moment(2, cx);
         self.set_skin(true, cx);
+        // As the toolbar's saving does: the step under way ends where the copy is taken, and the document stands
+        // saved there, so that opening the file again is not a leaving of anything unsaved.
+        self.doc.update(cx, |doc, _| doc.settle());
         let plan = self.kept(cx);
         let bytes = project::write(&plan, path)?;
         self.doc.update(cx, |doc, cx| {
@@ -3030,8 +3062,17 @@ impl Editor {
         self.open_path(path, cx);
     }
 
-    /// Reads `path` on a background thread and shows it: a sheet, or a project file with its sheet in it.
+    /// Reads `path` on a background thread and shows it: a sheet, or a project file with its sheet in it. What
+    /// is open goes, and is asked about first while anything in it is not saved.
     pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.ask_before(Going::Open(path.clone()), cx) {
+            return;
+        }
+        self.open_to(path, cx);
+    }
+
+    /// Reads `path` on a background thread and shows it, whatever stands open going unsaved.
+    fn open_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
         let started = Instant::now();
@@ -3159,6 +3200,160 @@ impl Editor {
         self.show_again(view, cx);
     }
 
+    /// Whether the window may close now. It may, unless anything in what is open stands otherwise than saved:
+    /// then whether to save it first is asked, and the window stays for the answer.
+    pub(crate) fn may_close(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        !self.ask_before(Going::Close, cx)
+    }
+
+    /// Asks whether what is open is to be saved before `going`, when anything in it stands otherwise than
+    /// saved; whether it asked. While a question is up, or its answer is being written, nothing more is asked:
+    /// what is open stays as it is until that is done with.
+    fn ask_before(&mut self, going: Going, cx: &mut Context<Self>) -> bool {
+        if self.asking.is_some() || self.leaving.is_some() {
+            return true;
+        }
+        if !self.doc.read(cx).unsaved() {
+            return false;
+        }
+        log::info!("leaving: asked whether to save before {going:?}");
+        self.asking = Some(going);
+        cx.notify();
+        true
+    }
+
+    /// Whether to save first is being asked, and what waits on the answer.
+    pub fn asking(&self) -> Option<&Going> {
+        self.asking.as_ref()
+    }
+
+    /// What waits on what is being written, having been answered that it is to be saved first.
+    pub fn leaving(&self) -> Option<&Going> {
+        self.leaving.as_ref()
+    }
+
+    /// The question is put away without an answer: nothing goes anywhere.
+    fn unasked(&mut self, cx: &mut Context<Self>) {
+        self.asking = None;
+        cx.notify();
+    }
+
+    /// The question `going`, answered. A dialog's button closes the dialog before it runs, and closing the
+    /// dialog is putting the question away, so what was asked is handed over rather than read back.
+    ///
+    /// Answered that nothing is to be saved (`save_first` false), the window closes or the other file opens,
+    /// what is not saved going as it is. Answered that it is to be saved first, a project is kept where it is;
+    /// a sheet that never was kept is asked where, and the window stays if that is cancelled. Once written,
+    /// the window closes or the other file opens; if nothing is written, it stays.
+    pub fn answered(
+        &mut self,
+        going: Option<Going>,
+        save_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.asking = None;
+        let Some(going) = going else {
+            return;
+        };
+        if !save_first {
+            log::info!("leaving: not saved, {going:?}");
+            self.go(going, cx);
+            return;
+        }
+        if self.exporting.is_some() {
+            // Nothing can be written now; the question stays until something can.
+            log::info!("leaving: something is being written, and the question stays");
+            self.asking = Some(going);
+            cx.notify();
+            return;
+        }
+        self.leaving = Some(going);
+        match self.opened.clone() {
+            Some(Opened::Project(path)) => self.save_to(path, cx),
+            _ => self.save_as(window, cx),
+        }
+    }
+
+    /// Does what waited on the answer: closes the window, or opens the other file.
+    fn go(&mut self, going: Going, cx: &mut Context<Self>) {
+        match going {
+            Going::Close => {
+                // Once this update is over: the window is not closed from within its own root's update.
+                let window = self.window;
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                });
+            }
+            Going::Open(path) => self.open_to(path, cx),
+        }
+    }
+
+    /// The question, drawn over the window: what is to happen, what is not saved, and the three answers.
+    fn asked(&self, going: &Going, cx: &mut Context<Self>) -> AnyElement {
+        let name: SharedString = self
+            .opened
+            .as_ref()
+            .and_then(|opened| opened.path().file_name())
+            .map_or_else(|| self.sheet.1.clone(), |name| name.to_string_lossy().into_owned())
+            .into();
+        let title = i18n::text(
+            cx,
+            match going {
+                Going::Close => "leave.title_close",
+                Going::Open(_) => "leave.title_open",
+            },
+        );
+        let detail = i18n::text_with(cx, "leave.detail", &[("name", &name)]);
+        let (cancel, discard, keep) = (
+            i18n::text(cx, "leave.cancel"),
+            i18n::text(cx, "leave.discard"),
+            i18n::text(cx, "leave.save"),
+        );
+        let writing = self.exporting.is_some();
+        let (put_away, let_go, keeper) = (cx.weak_entity(), cx.weak_entity(), cx.weak_entity());
+        Dialog::new("leave", title, move |_, cx| {
+            let _ = put_away.update(cx, |editor, cx| editor.unasked(cx));
+        })
+        .detail(detail)
+        .action(move |close| {
+            let shut = close.clone();
+            answer(
+                "leave-cancel",
+                Button::new("leave-cancel-button", cancel)
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(move |_, window, cx| shut(window, cx)),
+            )
+        })
+        .action(move |close| {
+            let (shut, let_go) = (close.clone(), let_go);
+            answer(
+                "leave-discard",
+                Button::new("leave-discard-button", discard).on_click(move |_, window, cx| {
+                    let going = asked_of(&let_go, cx);
+                    shut(window, cx);
+                    let _ = let_go.update(cx, |editor, cx| editor.answered(going, false, window, cx));
+                }),
+            )
+        })
+        .action(move |close| {
+            let (shut, keeper) = (close.clone(), keeper);
+            // Nothing can be written while something else is being written.
+            answer(
+                "leave-save",
+                Button::new("leave-save-button", keep)
+                    .primary()
+                    .disabled(writing)
+                    .on_click(move |_, window, cx| {
+                        let going = asked_of(&keeper, cx);
+                        shut(window, cx);
+                        let _ = keeper.update(cx, |editor, cx| editor.answered(going, true, window, cx));
+                    }),
+            )
+        })
+        .into_any_element()
+    }
+
     /// Saves what is open as a project: where it was saved last time, or to a place chosen now when it never was.
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.opened.clone() {
@@ -3205,9 +3400,14 @@ impl Editor {
                     None
                 }
             };
-            if let Some(path) = picked {
-                let _ = this.update(cx, |editor, cx| editor.save_to(path, cx));
-            }
+            let _ = this.update(cx, |editor, cx| {
+                if let Some(path) = picked {
+                    editor.save_to(path, cx);
+                } else {
+                    // Nowhere was chosen: nothing is kept, and whatever waited on the keeping waits no longer.
+                    editor.leaving = None;
+                }
+            });
         }));
     }
 
@@ -3282,9 +3482,20 @@ impl Editor {
                         cx,
                     );
                 });
+                // The window was to close or another file to open once this was written. Something changed in
+                // the document while it was being written, though, and that is not in the file: it is asked of
+                // again rather than gone.
+                if let Some(going) = self.leaving.take() {
+                    if self.doc.read(cx).unsaved() {
+                        self.asking = Some(going);
+                    } else {
+                        self.go(going, cx);
+                    }
+                }
             }
             Err(error) => {
                 log::error!("project: {error:#}");
+                self.leaving = None;
                 self.toast(
                     i18n::text_with(cx, "error.project_failed", &[("message", &format!("{error:#}"))]),
                     cx,
@@ -3958,6 +4169,7 @@ impl Render for Editor {
         let title_bar = matches!(window.window_decorations(), Decorations::Client { .. }).then(|| {
             TitleBar::new("title-bar").title(i18n::text(cx, "app.title"))
         });
+        let asking = self.asking.clone();
 
         div()
             .size_full()
@@ -3988,7 +4200,24 @@ impl Render for Editor {
                 ),
             )
             .child(ToastViewport::new("toasts", &toaster))
+            .children(asking.as_ref().map(|going| self.asked(going, cx)))
     }
+}
+
+/// What the editor is asking, read before a dialog's button closes the dialog, and so puts the question away.
+fn asked_of(editor: &gpui::WeakEntity<Editor>, cx: &mut App) -> Option<Going> {
+    editor
+        .update(cx, |editor, _| editor.asking().cloned())
+        .ok()
+        .flatten()
+}
+
+/// One of the question's answers, by its name for the checks, which find it in the window.
+fn answer(name: &'static str, button: Button) -> AnyElement {
+    div()
+        .debug_selector(|| name.into())
+        .child(button)
+        .into_any_element()
 }
 
 #[cfg(test)]

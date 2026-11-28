@@ -15,7 +15,7 @@ pub const ZH_CN: &str = "zh-CN";
 pub const EN_US: &str = "en-US";
 
 /// The first parts of the editor's keys; a string literal that starts with one is a key.
-const PREFIXES: [&str; 23] = [
+const PREFIXES: [&str; 24] = [
     "app.",
     "toolbar.",
     "status.",
@@ -39,6 +39,7 @@ const PREFIXES: [&str; 23] = [
     "batch.",
     "project.",
     "pack.",
+    "leave.",
 ];
 
 /// Installs both catalogs and shows `locale`, or the system's language when that is `None` or unknown.

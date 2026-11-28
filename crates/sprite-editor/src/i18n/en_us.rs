@@ -256,4 +256,10 @@ pub const TABLE: &[(&str, &str)] = &[
         "Offset Y: how far the frame is carried down from where it would stand. Ctrl with an arrow carries it a pixel, with Shift ten.",
     ),
     ("welcome.recent", "Opened recently"),
+    ("leave.title_close", "Save before closing?"),
+    ("leave.title_open", "Save before opening another file?"),
+    ("leave.detail", "{name} has changes that are not saved."),
+    ("leave.cancel", "Cancel"),
+    ("leave.discard", "Don't save"),
+    ("leave.save", "Save"),
 ];

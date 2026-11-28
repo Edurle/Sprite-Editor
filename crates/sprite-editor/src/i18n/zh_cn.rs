@@ -223,4 +223,10 @@ pub const TABLE: &[(&str, &str)] = &[
         "偏移 Y：这一帧从默认位置向下挪了多少。Ctrl 加方向键挪 1 像素，再加 Shift 挪 10 像素。",
     ),
     ("welcome.recent", "最近打开"),
+    ("leave.title_close", "关闭前要不要保存？"),
+    ("leave.title_open", "打开另一个文件前要不要保存？"),
+    ("leave.detail", "{name} 有未保存的改动。"),
+    ("leave.cancel", "取消"),
+    ("leave.discard", "不保存"),
+    ("leave.save", "保存"),
 ];
