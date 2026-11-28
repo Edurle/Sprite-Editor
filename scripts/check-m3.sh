@@ -64,7 +64,7 @@ else
         --perf "$seconds" || status=1
 
     echo "== the same with the onion skin, two moments each way at half"
-    timeout "$timeout" "${through_xwayland[@]}" "$blue" --scale 4 --animate --onion \
+    timeout "$timeout" "${through_xwayland[@]}" "$binary" "$blue" --scale 4 --animate --onion \
         --shot "$out/m3-onion.png" || status=1
 fi
 

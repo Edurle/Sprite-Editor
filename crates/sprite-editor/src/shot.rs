@@ -560,6 +560,7 @@ async fn frame_times(
 /// Plays the animation on show for `seconds` and reports how it went: the frame times, and how far each
 /// moment's time on screen was from its own. The status is 0 when it played as it is timed, and did not stall.
 async fn playing(window: &WindowHandle<Editor>, seconds: f32, cx: &mut gpui::AsyncApp) -> i32 {
+    let started = Instant::now();
     let view = match window.update(cx, |editor, _, cx| {
         editor.play(cx);
         editor.start_timing(seconds, cx);
@@ -574,6 +575,7 @@ async fn playing(window: &WindowHandle<Editor>, seconds: f32, cx: &mut gpui::Asy
     let Some(report) = timed(window, cx).await else {
         return 1;
     };
+    let elapsed = started.elapsed().as_secs_f64();
     // Stopped where it stands, the play says how each moment kept its time.
     let play = window
         .update(cx, |editor, _, cx| {
@@ -596,12 +598,14 @@ async fn playing(window: &WindowHandle<Editor>, seconds: f32, cx: &mut gpui::Asy
     );
     say_frames(&report, view);
     // Held to three things. The canvas's own work in a frame is not a tenth of a second: that would be the
-    // editor's doing, and fails. The moments came for as long as it played, the one cut short at the end
-    // aside. And each kept its time, unless frames were stalled, which is the window's being covered and
-    // not the editor's: a frame the compositor holds up holds the moment with it. That is warned of, as the
-    // pan's frame times are, and the run passes.
+    // editor's doing. The moments took the time that passed: counted from the moment before, they fall due
+    // whether the task woke late or not, so a stretch where nothing moved is made up at once, and the
+    // moments on screen add up to the time the animation played, the one cut short at the end aside. And
+    // each kept its time, unless frames were stalled, which is the window's being covered and not the
+    // editor's: a frame the compositor holds up holds the moment with it. That is warned of, as the pan's
+    // frame times are, and the run passes.
     let a_moment = play.seconds * 1000.0 / play.moments as f64;
-    let long_enough = (play.seconds - f64::from(seconds)).abs() <= a_moment / 1000.0 + 0.2;
+    let took_the_time = (play.seconds - elapsed).abs() <= a_moment / 1000.0 + elapsed * 0.1;
     let slow = report.work_max_ms >= 100.0;
     let kept_time = play.most_off_ms <= 50.0;
     if slow {
@@ -609,8 +613,11 @@ async fn playing(window: &WindowHandle<Editor>, seconds: f32, cx: &mut gpui::Asy
             "play: FAIL: the canvas took {:.1} ms over one frame",
             report.work_max_ms
         );
-    } else if !long_enough {
-        println!("play: FAIL: the moments did not come for as long as it played");
+    } else if !took_the_time {
+        println!(
+            "play: FAIL: the moments on screen add up to {:.2} s where {:.2} s passed",
+            play.seconds, elapsed
+        );
     } else if !kept_time && report.stalled == 0 {
         println!("play: FAIL: a moment kept its time by more than fifty milliseconds");
     } else {
@@ -624,7 +631,7 @@ async fn playing(window: &WindowHandle<Editor>, seconds: f32, cx: &mut gpui::Asy
             println!("play: PASS");
         }
     }
-    i32::from(slow || !long_enough || (!kept_time && report.stalled == 0))
+    i32::from(slow || !took_the_time || (!kept_time && report.stalled == 0))
 }
 
 /// The X11 window behind a gpui window.
