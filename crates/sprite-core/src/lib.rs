@@ -8,6 +8,7 @@ pub mod background;
 pub mod colour;
 pub mod image;
 pub mod rect;
+pub mod slicer;
 pub mod tiles;
 pub mod viewport;
 
@@ -15,7 +16,11 @@ pub use background::Background;
 pub use colour::Colour;
 pub use image::SheetImage;
 pub use rect::Rect;
+pub use slicer::{Slice, SliceMode, SliceParams, SliceRun};
 pub use viewport::Viewport;
+
+#[cfg(test)]
+mod samples;
 
 #[cfg(test)]
 pub(crate) mod testkit {
