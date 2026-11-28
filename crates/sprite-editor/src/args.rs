@@ -23,12 +23,21 @@ pub struct Args {
     /// Make a frame of the first slice, paint on it with every tool and show it: for the screenshot check, which
     /// then holds the window against the frame as it was saved.
     pub paint: bool,
+    /// Make an animation of the first thirteen slices, a hundred milliseconds a moment, and show it: for the
+    /// checks on an animation.
+    pub animate: bool,
+    /// With `animate`: show the onion skin, and stand on the third moment.
+    pub onion: bool,
+    /// With `animate`: write the animation as a GIF to this file, read it back, and say whether it keeps the
+    /// animation's moments and their times.
+    pub gif: Option<PathBuf>,
+    /// With `perf`: measure the frame times without panning anything, as while an animation plays.
+    pub still: bool,
 }
 
 impl Args {
     /// How to call the editor.
-    pub const USAGE: &str =
-        "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint]] [--perf SECONDS] [--size WxH]";
+    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH]";
 
     /// Reads arguments from `words`.
     pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
@@ -62,6 +71,10 @@ impl Args {
                 }
                 "--size" => args.size = Some(parse_size(&value("--size")?)?),
                 "--paint" => args.paint = true,
+                "--animate" => args.animate = true,
+                "--onion" => args.onion = true,
+                "--gif" => args.gif = Some(PathBuf::from(value("--gif")?)),
+                "--still" => args.still = true,
                 option if option.starts_with('-') => bail!("unknown option {option}"),
                 sheet => args.path = Some(PathBuf::from(sheet)),
             }
@@ -71,6 +84,13 @@ impl Args {
         }
         if args.paint && args.scale.is_none() {
             bail!("--paint shows the frame at a --scale; give both, as in --scale 4");
+        }
+        // The checks on a frame and on an animation each take the canvas.
+        if args.paint && args.animate {
+            bail!("--paint and --animate each take the canvas; give one of them");
+        }
+        if (args.onion || args.gif.is_some()) && !args.animate {
+            bail!("--onion and --gif are of an animation; give --animate too");
         }
         Ok(args)
     }
@@ -184,6 +204,13 @@ mod tests {
         assert!(args.verify);
         assert!(args.paint);
         assert_eq!(args.size, Some((3840.0, 2160.0)));
+
+        let args = Args::from(words("a.png --animate --onion --gif walk.gif --perf 5 --still --shot out.png --verify"))
+            .expect("valid");
+        assert!(args.animate && args.onion && args.still && args.verify);
+        assert_eq!(args.gif.as_deref(), Some(Path::new("walk.gif")));
+        assert_eq!(args.perf, Some(5.0));
+        assert_eq!(args.shot.as_deref(), Some(Path::new("out.png")));
     }
 
     #[test]
@@ -202,6 +229,10 @@ mod tests {
             "--perf",
             "--paint",
             "a.png --paint",
+            "--gif",
+            "a.png --animate --paint",
+            "a.png --onion",
+            "a.png --gif walk.gif",
         ] {
             let error = Args::from(words(text)).expect_err(text);
             assert!(!error.to_string().is_empty(), "{text}");

@@ -11,7 +11,7 @@ use ely_core::{
 };
 use gpui::{AnyElement, Context, Entity, IntoElement, ParentElement, SharedString, Styled, div};
 
-use super::{clicked, to_editor};
+use super::{clicked, clicked_in, to_editor};
 use crate::{app::Editor, i18n};
 
 /// What the panel shows.
@@ -26,6 +26,8 @@ pub struct Shown<'a> {
     pub ms: u32,
     pub repeat: bool,
     pub playing: bool,
+    /// Whether the animation can be written just now: nothing is being written.
+    pub can_save: bool,
 }
 
 /// The animation panel, showing `shown`.
@@ -100,23 +102,28 @@ pub fn view(shown: &Shown, cx: &mut Context<Editor>) -> impl IntoElement {
                 )),
         )
         .child(
-            Switch::new("animation-repeat", shown.repeat)
-                .label(i18n::text(cx, "anim.repeat"))
-                .on_change(to_editor(cx, Editor::set_repeating)),
-        )
-        .child(
             h_stack()
                 .justify_between()
-                .child(Caption::new(i18n::text_with(
-                    cx,
-                    "anim.position",
-                    &[("at", &(at + 1).to_string()), ("n", &count.to_string())],
-                )))
-                .child(Caption::new(i18n::text_with(
-                    cx,
-                    "anim.length",
-                    &[("ms", &shown.total_ms.to_string())],
-                ))),
+                .items_center()
+                .child(
+                    h_stack()
+                        .gap_3()
+                        .child(Caption::new(i18n::text_with(
+                            cx,
+                            "anim.position",
+                            &[("at", &(at + 1).to_string()), ("n", &count.to_string())],
+                        )))
+                        .child(Caption::new(i18n::text_with(
+                            cx,
+                            "anim.length",
+                            &[("ms", &shown.total_ms.to_string())],
+                        ))),
+                )
+                .child(
+                    Switch::new("animation-repeat", shown.repeat)
+                        .label(i18n::text(cx, "anim.repeat"))
+                        .on_change(to_editor(cx, Editor::set_repeating)),
+                ),
         )
         .child(field(
             "animation-ms",
@@ -152,6 +159,19 @@ pub fn view(shown: &Shown, cx: &mut Context<Editor>) -> impl IntoElement {
                 .size(ControlSize::Sm)
                 .disabled(count < 2)
                 .on_click(clicked(cx, Editor::remove_moment)),
+        ))
+        // The animation as it stands, written to the folder the slices go to: as a GIF, or as a strip.
+        .child(pair(
+            Button::new("animation-gif", i18n::text(cx, "anim.gif"))
+                .icon(IconName::Video)
+                .size(ControlSize::Sm)
+                .disabled(!shown.can_save)
+                .on_click(clicked_in(cx, Editor::save_gif)),
+            Button::new("animation-strip", i18n::text(cx, "anim.strip"))
+                .icon(IconName::Rows2)
+                .size(ControlSize::Sm)
+                .disabled(!shown.can_save)
+                .on_click(clicked_in(cx, Editor::save_strip)),
         ));
     Panel::new(i18n::text(cx, "anim.panel"))
         .flex_none()

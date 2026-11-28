@@ -8,8 +8,8 @@ use ely_core::{
     theme::ControlSize,
 };
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, IntoElement, ParentElement, SharedString, Styled,
-    Window, div,
+    AnyElement, App, ClickEvent, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Window,
+    div,
 };
 use sprite_core::Document;
 
@@ -38,11 +38,10 @@ fn scrolling(which: u64, title: SharedString, body: impl IntoElement) -> AnyElem
         .into_any_element()
 }
 
-/// The column left of the canvas: the tools, the brush and the onion skin on a frame, and the background the
-/// sheet is read by.
+/// The column left of the canvas: the tools, the brush on a frame, and the background the sheet is read by.
 pub fn left(
     frame: bool,
-    skin: Option<&onion::Shown>,
+    animated: bool,
     tool: Tool,
     brush: &brush::Brush,
     read: &background::Read,
@@ -51,13 +50,10 @@ pub fn left(
     let mut column = v_stack().size_full().gap_3().p_3().child(
         Panel::new(i18n::text(cx, "panel.tools"))
             .flex_none()
-            .child(tools::view(frame, skin.is_some(), tool, cx)),
+            .child(tools::view(frame, animated, tool, cx)),
     );
     if frame {
         column = column.child(brush::view(brush, cx));
-    }
-    if let Some(skin) = skin {
-        column = column.child(onion::view(skin, cx));
     }
     column.child(scrolling(
         0,
@@ -79,14 +75,19 @@ pub struct Right<'a> {
     pub doc: &'a Entity<Document>,
     /// The frame on show, when one is and no animation is.
     pub frame: Option<usize>,
-    /// The animation on show, when one is, as its panel shows it.
+    /// The animation on show, when one is, as its panel shows it, and the onion skin with it.
     pub animation: Option<animation::Shown<'a>>,
+    pub skin: Option<onion::Shown>,
     pub export: &'a export_panel::Shown,
     pub template: &'a Entity<TextInput>,
 }
 
-/// The column right of the canvas: the slices, the frames or the animations, the properties of the slice
-/// selected, of the frame on show or of the animation on show, and the export.
+/// The column right of the canvas: the slices, the frames or the animations, and under them the properties of
+/// the slice selected or of the frame on show, and the export.
+///
+/// With an animation on show, there is the animation's panel and the onion skin's, and no export: the folder
+/// and the slices' writing out are the sheet's, and the animation has its own writing in its panel. That
+/// leaves the timeline the room the export would have had.
 pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
     let (counts, selected, frame_shown) = {
         let doc = given.doc.read(cx);
@@ -102,8 +103,21 @@ pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
         )
     };
     let under: AnyElement = match (&given.animation, frame_shown) {
-        // An animation on show: its name, the way through it, and what can be done to its moment.
-        (Some(shown), _) => animation::view(shown, cx).into_any_element(),
+        // An animation on show: its name, the way through it, what can be done to its moment, and how it is
+        // written; and under it the onion skin, which is of an animation.
+        (Some(shown), _) => {
+            // Each boxed as it is made: a view borrows the context until it is an element of its own.
+            let over = animation::view(shown, cx).into_any_element();
+            let skin = given
+                .skin
+                .as_ref()
+                .map(|skin| onion::view(skin, cx).into_any_element());
+            v_stack()
+                .gap_3()
+                .child(over)
+                .children(skin)
+                .into_any_element()
+        }
         // A frame on show: its name, its size, and what can be done to it whole.
         (None, Some(size)) => frame::view(
             given.frame_name,
@@ -116,7 +130,7 @@ pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
         .into_any_element(),
         (None, None) => properties::view(given.name, given.doc, cx).into_any_element(),
     };
-    v_stack()
+    let mut column = v_stack()
         .size_full()
         .gap_3()
         .p_3()
@@ -131,8 +145,11 @@ pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
             given.timeline,
             cx,
         ))
-        .child(under)
-        .child(export_panel::view(given.export, given.template, cx))
+        .child(under);
+    if given.animation.is_none() {
+        column = column.child(export_panel::view(given.export, given.template, cx));
+    }
+    column
 }
 
 /// The titled panel holding the slices, the frames or the animations, with a way to change between them.

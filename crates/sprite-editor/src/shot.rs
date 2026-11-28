@@ -12,11 +12,28 @@ use std::path::PathBuf;
 
 use gpui::{App, Window, WindowHandle};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use sprite_core::SheetImage;
-use crate::{app::Editor, args::Args, canvas::Verify};
+use sprite_core::{Rect, SheetImage, Viewport};
+use crate::{
+    app::Editor,
+    args::Args,
+    canvas::{PerfReport, Verify},
+};
 
 /// How long to wait for the sheet to come on screen.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Why a window can be long about coming on screen, when it is nothing the editor did.
+const COVERED: &str = "Another window may be covering this one: the compositor sends a covered window a \
+                       frame a second, and a hidden one none. Keep it in front and run again.";
+
+/// The picture of a moment that did not pass: beside the picture of the window, `-moment-N` after its stem.
+fn beside(shot: &Path, what: &str) -> PathBuf {
+    let stem = shot
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("shot");
+    shot.with_file_name(format!("{stem}-{what}.png"))
+}
 
 /// Where `--paint` keeps the frame it paints on: beside the picture of the window, `-frame` after its stem.
 fn painted(shot: &Path) -> PathBuf {
@@ -58,11 +75,45 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
                 }
             }
         }
+        // An animation of the first slices takes the sheet's place too: one or the other, never both.
+        if args.animate {
+            match window.update(cx, |editor, _, cx| editor.animate_check(args.onion, cx)) {
+                Ok(Ok(_)) => {
+                    if !wait_settled(&window, cx).await {
+                        std::process::exit(1);
+                    }
+                    println!(
+                        "animate: an animation of the first slices on show{}",
+                        if args.onion { ", with the onion skin" } else { "" }
+                    );
+                }
+                Ok(Err(error)) => {
+                    eprintln!("animate: {error:#}");
+                    code |= 1;
+                }
+                Err(error) => {
+                    eprintln!("animate: the window is gone: {error}");
+                    code |= 1;
+                }
+            }
+        }
+        if let Some(path) = &args.gif {
+            code |= gif_check(&window, path, cx).await;
+        }
         if let Some(path) = &args.shot {
-            code |= screenshot(&window, path, args.verify, painted.as_deref(), cx).await;
+            // An animation is held against each of its moments in turn; anything else, against the one picture.
+            if args.animate && args.verify {
+                code |= moments(&window, path, cx).await;
+            } else {
+                code |= screenshot(&window, path, args.verify, painted.as_deref(), cx).await;
+            }
         }
         if let Some(seconds) = args.perf {
-            code |= frame_times(&window, seconds, cx).await;
+            if args.animate {
+                code |= playing(&window, seconds, cx).await;
+            } else {
+                code |= frame_times(&window, seconds, args.still, cx).await;
+            }
         }
         let _ = cx.update(|cx| cx.quit());
         if code != 0 {
@@ -90,6 +141,121 @@ async fn wait_settled(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) ->
     }
 }
 
+/// The window's pixels once they have stopped changing: read twice, a moment apart, and read again while
+/// the two differ. A window caught as it is redrawn could show one frame above and another below, which a
+/// picture of it would keep flat and wrong. `None` when they do not settle in time.
+async fn still_capture(
+    window: &WindowHandle<Editor>,
+    cx: &mut gpui::AsyncApp,
+) -> Option<(i32, i32, Vec<u8>)> {
+    let deadline = Instant::now() + PATIENCE;
+    let (width, height, last) = capture(window, cx).await?;
+    let mut last = last;
+    loop {
+        let _ = cx.background_executor().timer(Duration::from_millis(120)).await;
+        let (w, h, next) = read_window(window, cx).await?;
+        if (w, h) == (width, height) && next == last {
+            return Some((width, height, next));
+        }
+        if Instant::now() >= deadline {
+            eprintln!("shot: the window did not stand still in time. {COVERED}");
+            return None;
+        }
+        last = next;
+    }
+}
+
+/// Waits until the canvas has taken the animation on show as the document has it and painted `until`
+/// frames; `false` when that takes too long.
+async fn wait_shown(
+    window: &WindowHandle<Editor>,
+    until: u64,
+    cx: &mut gpui::AsyncApp,
+) -> bool {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let shown = window
+            .read_with(cx, |editor, cx| editor.paints(cx) >= until && editor.shows_stage(cx))
+            .unwrap_or(false);
+        if shown {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let _ = cx.background_executor().timer(Duration::from_millis(20)).await;
+    }
+}
+
+/// The window's pixels once the frame just drawn has reached the screen; see [`read_window`].
+async fn capture(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) -> Option<(i32, i32, Vec<u8>)> {
+    let _ = cx
+        .background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    read_window(window, cx).await
+}
+
+/// The window's pixels, read back through XWayland, with its size. `None` when they cannot be read.
+async fn read_window(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) -> Option<(i32, i32, Vec<u8>)> {
+    let number = match window.update(cx, |_, window, _| number(window)) {
+        Ok(Ok(number)) => number,
+        Ok(Err(error)) => {
+            eprintln!("shot: {error}");
+            return None;
+        }
+        Err(error) => {
+            eprintln!("shot: the window is gone: {error}");
+            return None;
+        }
+    };
+    match snapshot(number) {
+        Ok(shot) => Some(shot),
+        Err(error) => {
+            eprintln!("shot: {error}");
+            None
+        }
+    }
+}
+
+/// Where the capture differs from the picture, as the check maps one to the other: how many opaque pixels of
+/// the picture are shown wrong, and the box they lie in, counted from the picture's corner.
+fn differences(
+    picture: &SheetImage,
+    rgba: &[u8],
+    width: i32,
+    height: i32,
+    viewport: Viewport,
+    view: (f32, f32),
+    origin: (f32, f32),
+) -> Option<Rect> {
+    let mut wrong: Option<Rect> = None;
+    for y in 0..height {
+        for x in 0..width {
+            let (cx, cy) = (x as f32 - origin.0, y as f32 - origin.1);
+            if cx < 0.0 || cy < 0.0 || cx >= view.0 || cy >= view.1 {
+                continue;
+            }
+            let (sx, sy) = viewport.to_sheet(cx + 0.5, cy + 0.5);
+            let Some(bgra) = picture.pixel(sx as i32, sy as i32).filter(|bgra| bgra[3] == 255) else {
+                continue;
+            };
+            let at = ((y * width + x) * 4) as usize;
+            if [rgba[at], rgba[at + 1], rgba[at + 2]] != [bgra[2], bgra[1], bgra[0]] {
+                let at = Rect::new(sx as i32, sy as i32, 1, 1);
+                wrong = Some(wrong.map_or(at, |wrong| wrong.union(at)));
+            }
+        }
+    }
+    wrong
+}
+
+/// The capture as the check reads it: red, green, blue and opaque for each pixel. The window came back
+/// blue, green, red.
+fn colours(bgrx: &[u8]) -> Vec<u8> {
+    bgrx.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect()
+}
+
 /// Reads the window into `path`, and compares it with the sheet, or with the frame saved to `painted`, when
 /// asked. The status is 0 when all is well.
 async fn screenshot(
@@ -99,28 +265,8 @@ async fn screenshot(
     painted: Option<&Path>,
     cx: &mut gpui::AsyncApp,
 ) -> i32 {
-    // Let the frame that drew the last tiles reach the screen.
-    let _ = cx
-        .background_executor()
-        .timer(Duration::from_millis(300))
-        .await;
-    let number = match window.update(cx, |_, window, _| number(window)) {
-        Ok(Ok(number)) => number,
-        Ok(Err(error)) => {
-            eprintln!("shot: {error}");
-            return 1;
-        }
-        Err(error) => {
-            eprintln!("shot: the window is gone: {error}");
-            return 1;
-        }
-    };
-    let (width, height, bgrx) = match snapshot(number) {
-        Ok(shot) => shot,
-        Err(error) => {
-            eprintln!("shot: {error}");
-            return 1;
-        }
+    let Some((width, height, bgrx)) = capture(window, cx).await else {
+        return 1;
     };
     if let Err(error) = write_png(path, width, height, &bgrx) {
         eprintln!("shot: {error}");
@@ -130,11 +276,7 @@ async fn screenshot(
     if !verify {
         return 0;
     }
-    // The check reads red, green, blue; the window came back blue, green, red.
-    let rgba: Vec<u8> = bgrx
-        .chunks_exact(4)
-        .flat_map(|p| [p[2], p[1], p[0], 255])
-        .collect();
+    let rgba = colours(&bgrx);
     let compared = match painted {
         Some(painted) => match SheetImage::load(painted) {
             // Only the opaque pixels can be held against the window: the canvas shows through the rest.
@@ -183,10 +325,221 @@ async fn screenshot(
     i32::from(!(flat && close && entire))
 }
 
-/// Pans the sheet for `seconds` and prints how long each frame took. The status is 0 when the pan ran.
-async fn frame_times(window: &WindowHandle<Editor>, seconds: f32, cx: &mut gpui::AsyncApp) -> i32 {
+/// Holds the window against each moment of the animation on show in turn: the canvas must show what the
+/// document says the moment shows, pixel for pixel where it is opaque, and the whole of it on screen. The
+/// picture of the window is kept as the first moment stands. The status is 0 when every moment passes.
+async fn moments(window: &WindowHandle<Editor>, path: &Path, cx: &mut gpui::AsyncApp) -> i32 {
+    let count = window
+        .read_with(cx, |editor, cx| editor.moment_count(cx))
+        .unwrap_or(0);
+    if count == 0 {
+        eprintln!("verify: there is no animation on show to hold the window against");
+        return 1;
+    }
+    let (mut pixels, mut blocks, mut mixed, mut largest, mut entire) = (0u32, 0u32, 0u32, 0u8, true);
+    for at in 0..count {
+        let painted = window.update(cx, |editor, _, cx| {
+            editor.show_moment(at, cx);
+            editor.paints(cx)
+        });
+        let painted = match painted {
+            Ok(painted) => painted,
+            Err(error) => {
+                eprintln!("verify: the window is gone: {error}");
+                return 1;
+            }
+        };
+        // Not a count of milliseconds but of frames: a window the compositor takes slowly shows a frame
+        // a second, and the pixels read back would be of the moment before. Two frames painted after the
+        // canvas took the moment, and it has been presented.
+        if !wait_shown(&window, painted + 2, cx).await {
+            eprintln!("verify: moment {at} did not come on screen in time. {COVERED}");
+            return 1;
+        }
+        if !wait_settled(window, cx).await {
+            return 1;
+        }
+        let Some((width, height, bgrx)) = still_capture(window, cx).await else {
+            return 1;
+        };
+        if at == 0 && let Err(error) = write_png(path, width, height, &bgrx) {
+            eprintln!("shot: {error}");
+            return 1;
+        }
+        let compared = window
+            .update(cx, |editor, _, cx| {
+                let Some(stage) = editor.shown_stage(cx) else {
+                    return None;
+                };
+                // Only the opaque pixels can be held against the window, as ever with a frame.
+                let opaque = stage
+                    .bgra
+                    .chunks_exact(4)
+                    .filter(|pixel| pixel[3] == 255)
+                    .count() as u32;
+                editor
+                    .verify_against(&stage, &colours(&bgrx), width, height, cx)
+                    .map(|verify| (verify, opaque))
+            })
+            .ok()
+            .flatten();
+        let Some((verify, opaque)) = compared else {
+            eprintln!("verify: moment {at}: nothing to compare with");
+            return 1;
+        };
+        println!(
+            "verify: moment {at}: {} captured pixels on {} of {opaque} opaque pixels; {} not flat; largest channel difference {}",
+            verify.pixels, verify.blocks, verify.mixed_blocks, verify.max_diff
+        );
+        // A moment that does not pass has its picture kept beside the first one's, to see what was on
+        // screen, and the box of the picture's pixels that differ is said.
+        if verify.mixed_blocks > 0 || verify.max_diff > 1 || verify.blocks != opaque {
+            let kept = beside(path, &format!("moment-{at}"));
+            let _ = write_png(&kept, width, height, &bgrx);
+            println!("verify: moment {at} kept in {}", kept.display());
+            let placed = window
+                .update(cx, |editor, _, cx| Some((editor.shown_stage(cx)?, editor.placement(cx)?)))
+                .ok()
+                .flatten();
+            if let Some((stage, (viewport, view, origin, _))) = placed {
+                let rgba = colours(&bgrx);
+                if let Some(wrong) = differences(&stage, &rgba, width, height, viewport, view, origin) {
+                    println!("verify: moment {at}: the picture's pixels differ within {wrong:?}");
+                }
+            }
+        }
+        pixels += verify.pixels;
+        blocks += verify.blocks;
+        mixed += verify.mixed_blocks;
+        largest = largest.max(verify.max_diff);
+        entire &= verify.blocks == opaque;
+    }
+    // Back to the first moment, where the animation was left.
+    if window.update(cx, |editor, _, cx| editor.show_moment(0, cx)).is_ok() {
+        let _ = wait_settled(window, cx).await;
+    }
+    // As with one picture: no pixel blended, no channel off by more than one, and every opaque pixel seen.
+    let flat = mixed == 0 && pixels > 0;
+    let close = largest <= 1;
+    println!(
+        "verify: {pixels} captured pixels on {blocks} opaque stage pixels over {count} moments; \
+         {mixed} not flat; largest channel difference {largest}"
+    );
+    println!(
+        "verify: {}",
+        if flat && close && entire { "PASS" } else { "FAIL" }
+    );
+    i32::from(!(flat && close && entire))
+}
+
+/// Writes the animation on show as a GIF to `path`, reads it back, and says whether it keeps the animation: a
+/// frame for each moment, each for its time, on the animation's stage. The status is 0 when it does.
+async fn gif_check(window: &WindowHandle<Editor>, path: &Path, cx: &mut gpui::AsyncApp) -> i32 {
+    let timed = window
+        .update(cx, |editor, _, cx| {
+            editor.write_gif_to(path.to_path_buf(), cx);
+            editor.animation_times(cx)
+        })
+        .ok()
+        .flatten();
+    let Some((stage, repeat, ms)) = timed else {
+        eprintln!("gif: there is no animation on show to write");
+        return 1;
+    };
+    // The writing goes on in the background.
+    let deadline = Instant::now() + PATIENCE;
+    while window
+        .read_with(cx, |editor, _| editor.writing())
+        .unwrap_or(false)
+    {
+        if Instant::now() >= deadline {
+            eprintln!("gif: the file was not written in time");
+            return 1;
+        }
+        let _ = cx.background_executor().timer(Duration::from_millis(20)).await;
+    }
+    let back = match sprite_core::reel::read(path) {
+        Ok(back) => back,
+        Err(error) => {
+            eprintln!("gif: {error:#}");
+            return 1;
+        }
+    };
+    let kept = (back.size.0, back.size.1) == (stage.w, stage.h) && back.repeat == repeat && back.ms == ms;
+    println!(
+        "gif: {} frames of {} x {}, {} ms in all, {}; the animation: {} moments of {} x {}, {} ms in all, {}",
+        back.ms.len(),
+        back.size.0,
+        back.size.1,
+        back.ms.iter().sum::<u32>(),
+        if back.repeat { "repeating" } else { "once" },
+        ms.len(),
+        stage.w,
+        stage.h,
+        ms.iter().sum::<u32>(),
+        if repeat { "repeating" } else { "once" },
+    );
+    println!("gif: {}", if kept { "PASS" } else { "FAIL" });
+    i32::from(!kept)
+}
+
+/// Waits for the canvas's timing to run out, and gives its report of the frame times.
+async fn timed(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) -> Option<PerfReport> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let report = window
+            .read_with(cx, |editor, cx| editor.perf_report(cx))
+            .unwrap_or(None);
+        if report.is_some() {
+            return report;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("perf: the run did not finish in time");
+            return None;
+        }
+        let _ = cx.background_executor().timer(Duration::from_millis(100)).await;
+    }
+}
+
+/// Says how the frame times went, and warns when a frame took a tenth of a second.
+fn say_frames(report: &PerfReport, view: (f32, f32)) {
+    println!(
+        "perf: {} frames in {:.2} s ({:.1} fps); frame time mean {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+        report.frames,
+        report.seconds,
+        report.fps(),
+        report.mean_ms,
+        report.p95_ms,
+        report.max_ms,
+    );
+    println!(
+        "perf: canvas work per frame mean {:.2} ms, p95 {:.2} ms, max {:.2} ms; \
+         canvas {} x {} device pixels",
+        report.work_mean_ms, report.work_p95_ms, report.work_max_ms, view.0, view.1
+    );
+    if report.stalled > 0 {
+        println!(
+            "perf: WARNING: {} frames took over 100 ms. Another window may have covered this one, \
+             which the compositor sends a frame a second; keep it unobstructed and run again.",
+            report.stalled
+        );
+    }
+}
+
+/// Pans the sheet for `seconds`, or leaves it be with `still`, and prints how long each frame took. The status
+/// is 0 when the run finished.
+async fn frame_times(
+    window: &WindowHandle<Editor>,
+    seconds: f32,
+    still: bool,
+    cx: &mut gpui::AsyncApp,
+) -> i32 {
     let view = match window.update(cx, |editor, _, cx| {
-        editor.start_perf(seconds, cx);
+        if still {
+            editor.start_timing(seconds, cx);
+        } else {
+            editor.start_perf(seconds, cx);
+        }
         editor.canvas_size(cx)
     }) {
         Ok(view) => view,
@@ -195,41 +548,71 @@ async fn frame_times(window: &WindowHandle<Editor>, seconds: f32, cx: &mut gpui:
             return 1;
         }
     };
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        let report = window
-            .read_with(cx, |editor, cx| editor.perf_report(cx))
-            .unwrap_or(None);
-        if let Some(report) = report {
-            println!(
-                "perf: {} frames in {:.2} s ({:.1} fps); frame time mean {:.2} ms, p95 {:.2} ms, max {:.2} ms",
-                report.frames,
-                report.seconds,
-                report.fps(),
-                report.mean_ms,
-                report.p95_ms,
-                report.max_ms,
-            );
-            println!(
-                "perf: canvas work per frame mean {:.2} ms, p95 {:.2} ms, max {:.2} ms; \
-                 canvas {} x {} device pixels",
-                report.work_mean_ms, report.work_p95_ms, report.work_max_ms, view.0, view.1
-            );
-            if report.stalled > 0 {
-                println!(
-                    "perf: WARNING: {} frames took over 100 ms. Another window may have covered this one, \
-                     which the compositor sends a frame a second; keep it unobstructed and run again.",
-                    report.stalled
-                );
-            }
-            return 0;
-        }
-        if Instant::now() >= deadline {
-            eprintln!("perf: the pan did not finish in time");
+    let Some(report) = timed(window, cx).await else {
+        return 1;
+    };
+    say_frames(&report, view);
+    0
+}
+
+/// Plays the animation on show for `seconds` and reports how it went: the frame times, and how far each
+/// moment's time on screen was from its own. The status is 0 when it played as it is timed, and did not stall.
+async fn playing(window: &WindowHandle<Editor>, seconds: f32, cx: &mut gpui::AsyncApp) -> i32 {
+    let view = match window.update(cx, |editor, _, cx| {
+        editor.play(cx);
+        editor.start_timing(seconds, cx);
+        editor.canvas_size(cx)
+    }) {
+        Ok(view) => view,
+        Err(error) => {
+            eprintln!("play: the window is gone: {error}");
             return 1;
         }
-        let _ = cx.background_executor().timer(Duration::from_millis(100)).await;
+    };
+    let Some(report) = timed(window, cx).await else {
+        return 1;
+    };
+    // Stopped where it stands, the play says how each moment kept its time.
+    let play = window
+        .update(cx, |editor, _, cx| {
+            editor.pause(cx);
+            editor.play_report()
+        })
+        .ok()
+        .flatten();
+    let Some(play) = play else {
+        eprintln!("play: no moment's time ran out");
+        return 1;
+    };
+    println!(
+        "play: {} moments in {:.2} s, {:.1} a second; each stayed on screen within {:.2} ms of its time on average and {:.2} ms at most",
+        play.moments,
+        play.seconds,
+        f64::from(play.moments as u32) / play.seconds.max(1e-9),
+        play.mean_off_ms,
+        play.most_off_ms
+    );
+    say_frames(&report, view);
+    // Held to: the moments came for as long as it played, the one cut short at the end aside, and none
+    // kept its time by more than fifty milliseconds.
+    let a_moment = play.seconds * 1000.0 / play.moments as f64;
+    let long_enough = (play.seconds - f64::from(seconds)).abs() <= a_moment / 1000.0 + 0.2;
+    let kept = play.most_off_ms <= 50.0 && long_enough && report.stalled == 0;
+    if !kept {
+        println!(
+            "play: FAIL: {}",
+            if report.stalled > 0 {
+                "a frame took a tenth of a second or more"
+            } else if !long_enough {
+                "the moments did not come for as long as it played"
+            } else {
+                "a moment kept its time by more than fifty milliseconds"
+            }
+        );
+    } else {
+        println!("play: PASS");
     }
+    i32::from(!kept)
 }
 
 /// The X11 window behind a gpui window.

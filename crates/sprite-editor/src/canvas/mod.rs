@@ -424,6 +424,8 @@ struct Perf {
     base: Viewport,
     /// How far up and down the sheet travels, in device pixels.
     swing: f32,
+    /// Whether it stays put, as while an animation plays, and only the times are taken.
+    still: bool,
     last: Option<Instant>,
     gaps: Vec<Duration>,
     /// The canvas's own work in each frame.
@@ -530,6 +532,8 @@ pub struct Canvas {
     frame_at: Rect,
     /// Whether the document said something changed since the image was last made to show.
     noted: bool,
+    /// How many frames the canvas has painted, for a check to wait for one to reach the screen.
+    paints: u64,
 }
 
 impl EventEmitter<CanvasEvent> for Canvas {}
@@ -575,6 +579,7 @@ impl Canvas {
             stage: None,
             frame_at: Rect::default(),
             noted: false,
+            paints: 0,
         }
     }
 
@@ -996,17 +1001,36 @@ impl Canvas {
             .as_ref()
             .map_or(0.0, |image| image.h as f32 * self.viewport.scale);
         let swing = ((sheet_h - self.view.1) / 2.0).abs().max(120.0);
+        log::info!("perf: panning {swing} device pixels for {seconds} s");
+        self.start_timing(seconds, swing, false, cx);
+    }
+
+    /// Measures the time between frames for `seconds` while the canvas stays where it is: as while an
+    /// animation plays on it.
+    pub fn start_still(&mut self, seconds: f32, cx: &mut Context<Self>) {
+        log::info!("perf: standing still for {seconds} s");
+        self.start_timing(seconds, 0.0, true, cx);
+    }
+
+    fn start_timing(&mut self, seconds: f32, swing: f32, still: bool, cx: &mut Context<Self>) {
         self.perf = Some(Perf {
             start: Instant::now(),
             until: Instant::now() + Duration::from_secs_f32(seconds.max(0.0)),
             base: self.viewport,
             swing,
+            still,
             last: None,
             gaps: Vec::new(),
             work: Vec::new(),
         });
-        log::info!("perf: panning {swing} device pixels for {seconds} s");
         cx.notify();
+    }
+
+    /// How many frames the canvas has painted. The renderer lets a frame be presented before it starts
+    /// the next, so once two have been painted since something changed on the canvas, it is on screen
+    /// however slowly the compositor takes the window.
+    pub fn paints(&self) -> u64 {
+        self.paints
     }
 
     /// The frame times of the last automatic pan, once it has run.
@@ -1178,10 +1202,12 @@ impl Canvas {
             }
             perf.gaps.push(gap);
         }
-        // Up and back down every four seconds.
-        let t = now.duration_since(perf.start).as_secs_f32();
-        self.viewport.y =
-            (perf.base.y + perf.swing * (t * std::f32::consts::FRAC_PI_2).sin()).round();
+        // Up and back down every four seconds, unless only the times are taken.
+        if !perf.still {
+            let t = now.duration_since(perf.start).as_secs_f32();
+            self.viewport.y =
+                (perf.base.y + perf.swing * (t * std::f32::consts::FRAC_PI_2).sin()).round();
+        }
         if now >= perf.until {
             let perf = self.perf.take().expect("a pan is under way");
             self.viewport = perf.base;
@@ -1240,6 +1266,28 @@ impl Canvas {
         if under != self.hover_slice {
             self.hover_slice = under;
             cx.notify();
+        }
+    }
+
+    /// Reads what lies under the pointer where it last was, as after the sheet moved under it or another
+    /// frame came on show, and tells if it is another thing.
+    fn hover_again(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.pointer else {
+            return;
+        };
+        let (across, down) = self.to_canvas(at);
+        let hover = self.pixel_under(across, down, cx);
+        let under = if self.shown.is_some() {
+            None
+        } else {
+            hover.and_then(|hover| self.doc.read(cx).slice_at(hover.x, hover.y))
+        };
+        if hover != self.hover {
+            self.hover = hover;
+            cx.emit(CanvasEvent::Hover(hover));
+        }
+        if under != self.hover_slice {
+            self.hover_slice = under;
         }
     }
 
@@ -2046,6 +2094,10 @@ impl Render for Canvas {
                 // again whole makes every tile stale.
                 let whole = canvas.settle_frame(stale, cx);
                 canvas.view_resized(view, scale_factor, cx);
+                // Another image, or the same one drawn again whole: what lies under the pointer is read again.
+                if whole {
+                    canvas.hover_again(cx);
+                }
                 let stale = if whole {
                     canvas.image.as_ref().map_or(stale, |image| image.rect())
                 } else {
@@ -2186,6 +2238,7 @@ impl Render for Canvas {
             }
             painted.update(cx, |canvas, cx| {
                 canvas.worked(begun.elapsed());
+                canvas.paints += 1;
                 canvas.painted(cx)
             });
             if painted.read(cx).wants_frame(cx) {
