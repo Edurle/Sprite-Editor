@@ -11,6 +11,7 @@ pub mod document;
 pub mod export;
 pub mod frame;
 pub mod image;
+pub mod palette;
 pub mod paint;
 pub mod reel;
 pub mod rect;
@@ -25,6 +26,7 @@ pub use document::Document;
 pub use export::{DEFAULT_TEMPLATE, ExportOptions, FrameSize};
 pub use frame::Frame;
 pub use image::SheetImage;
+pub use palette::Palette;
 pub use rect::Rect;
 pub use reel::Reel;
 pub use slicer::{Slice, SliceMode, SliceParams, SliceRun};
@@ -61,6 +63,53 @@ pub(crate) mod testkit {
             for x in rect.x..rect.right() {
                 let i = (row + x as usize) * 4;
                 image.bgra[i..i + 4].copy_from_slice(&colour.0);
+            }
+        }
+    }
+
+    /// A `w x h` field of pixels, all `colour` to begin with, for the tests to draw on.
+    pub struct Bitmap {
+        w: i32,
+        h: i32,
+        bgra: Vec<u8>,
+    }
+
+    impl Bitmap {
+        pub fn new(w: i32, h: i32, colour: [u8; 4]) -> Self {
+            Self {
+                w,
+                h,
+                bgra: colour.iter().copied().cycle().take((w * h * 4) as usize).collect(),
+            }
+        }
+
+        /// The pixel at (`x`, `y`); `None` outside.
+        pub fn pixel(&self, x: i32, y: i32) -> Option<[u8; 4]> {
+            if !Rect::new(0, 0, self.w, self.h).contains(x, y) {
+                return None;
+            }
+            let at = ((y * self.w + x) * 4) as usize;
+            Some([self.bgra[at], self.bgra[at + 1], self.bgra[at + 2], self.bgra[at + 3]])
+        }
+
+        /// How many pixels are `colour`.
+        pub fn count(&self, colour: [u8; 4]) -> usize {
+            self.bgra.chunks_exact(4).filter(|pixel| *pixel == colour).count()
+        }
+    }
+
+    impl crate::paint::Surface for Bitmap {
+        fn size(&self) -> (i32, i32) {
+            (self.w, self.h)
+        }
+
+        fn get(&self, x: i32, y: i32) -> Option<[u8; 4]> {
+            self.pixel(x, y)
+        }
+
+        fn set(&mut self, x: i32, y: i32, bgra: [u8; 4]) {
+            if let Some(at) = self.pixel(x, y).map(|_| ((y * self.w + x) * 4) as usize) {
+                self.bgra[at..at + 4].copy_from_slice(&bgra);
             }
         }
     }
