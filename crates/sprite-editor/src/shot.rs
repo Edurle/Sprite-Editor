@@ -165,20 +165,27 @@ async fn still_capture(
     }
 }
 
-/// Waits until the canvas has taken the animation on show as the document has it and painted `until`
-/// frames; `false` when that takes too long.
-async fn wait_shown(
-    window: &WindowHandle<Editor>,
-    until: u64,
-    cx: &mut gpui::AsyncApp,
-) -> bool {
+/// Waits until the canvas has taken the animation on show as the document has it, and two frames more have
+/// been painted after the one that drew it. The frames are asked for: a window with nothing left to change
+/// draws none of itself, and the renderer is let present a frame before it starts the next, so two after it
+/// say it has reached the screen, however slowly the compositor takes the window. `false` in time for none.
+async fn wait_shown(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) -> bool {
     let deadline = Instant::now() + PATIENCE;
+    let mut settled = None;
     loop {
         let shown = window
-            .read_with(cx, |editor, cx| editor.paints(cx) >= until && editor.shows_stage(cx))
-            .unwrap_or(false);
-        if shown {
-            return true;
+            .update(cx, |editor, _, cx| {
+                // Ask for the next frame, whether to draw the moment or to follow it: the canvas is told
+                // to draw again, as anything on screen is.
+                editor.canvas().update(cx, |_, cx| cx.notify());
+                editor.shows_stage(cx).then_some(editor.paints(cx))
+            })
+            .ok()
+            .flatten();
+        match (shown, settled) {
+            (Some(painted), None) => settled = Some(painted + 2),
+            (Some(painted), Some(until)) if painted >= until => return true,
+            _ => {}
         }
         if Instant::now() >= deadline {
             return false;
@@ -338,21 +345,16 @@ async fn moments(window: &WindowHandle<Editor>, path: &Path, cx: &mut gpui::Asyn
     }
     let (mut pixels, mut blocks, mut mixed, mut largest, mut entire) = (0u32, 0u32, 0u32, 0u8, true);
     for at in 0..count {
-        let painted = window.update(cx, |editor, _, cx| {
-            editor.show_moment(at, cx);
-            editor.paints(cx)
-        });
-        let painted = match painted {
-            Ok(painted) => painted,
-            Err(error) => {
-                eprintln!("verify: the window is gone: {error}");
-                return 1;
-            }
-        };
+        if window
+            .update(cx, |editor, _, cx| editor.show_moment(at, cx))
+            .is_err()
+        {
+            eprintln!("verify: the window is gone");
+            return 1;
+        }
         // Not a count of milliseconds but of frames: a window the compositor takes slowly shows a frame
-        // a second, and the pixels read back would be of the moment before. Two frames painted after the
-        // canvas took the moment, and it has been presented.
-        if !wait_shown(&window, painted + 2, cx).await {
+        // a second, and the pixels read back would be of the moment before.
+        if !wait_shown(&window, cx).await {
             eprintln!("verify: moment {at} did not come on screen in time. {COVERED}");
             return 1;
         }
