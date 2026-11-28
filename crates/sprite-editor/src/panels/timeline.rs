@@ -1,17 +1,38 @@
 //! The timeline of the animation on show: a row for each of its moments, with what it shows and for how long,
-//! and the one on show marked.
+//! and the one on show marked. A click on one shows it; a drag of one onto another moves it there.
 
 use std::sync::Arc;
 
-use ely_core::lists::ListItem;
+use ely_core::{
+    lists::ListItem,
+    primitives::{Icon, IconName},
+    theme::{ActiveTheme, IconSize},
+};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, IntoElement, ListAlignment, ListState,
-    ParentElement, Render, RenderImage, SharedString, Styled, WeakEntity, Window, div, list, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EntityId, InteractiveElement, IntoElement,
+    ListAlignment, ListState, ParentElement, Render, RenderImage, SharedString, StatefulInteractiveElement,
+    Styled, WeakEntity, Window, div, list, px,
 };
 use sprite_core::Document;
 
 use super::thumbs::{self, Thumbs};
 use crate::app::Editor;
+
+/// What a drag of a row carries: the timeline it began in, and the moment the row shows.
+#[derive(Clone)]
+struct Dragged {
+    owner: EntityId,
+    moment: usize,
+}
+
+/// A drag of a row draws nothing: the row stays where it is until it is let go.
+struct Ghost;
+
+impl Render for Ghost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
 
 /// The moments of the animation on show in a list, in the order they show. A click on one shows it.
 pub struct Timeline {
@@ -118,13 +139,47 @@ impl Timeline {
             cx,
         );
         let editor = self.editor.clone();
-        ListItem::new(("moment-row", index), frame.0)
+        let dropping = self.editor.clone();
+        let (owner, accent) = (cx.entity_id(), cx.theme().colors.accent);
+        let row = ListItem::new(("moment-row", index), frame.0)
             .selected(self.shown.is_some_and(|(_, moment)| moment == Some(index)))
             .leading(thumb)
+            // A grip: the row can be taken hold of and carried onto another.
+            .trailing(
+                Icon::new(IconName::GripVertical)
+                    .size(IconSize::Sm)
+                    .color(cx.theme().colors.fg_subtle),
+            )
             .detail(SharedString::from(format!("{} ms", frame.1)))
             .on_click(move |_: &ClickEvent, _, cx| {
                 let _ = editor.update(cx, |editor, cx| editor.show_moment(index, cx));
+            });
+        // The whole row can be dragged. Let go over another row of this timeline, the moment is moved there;
+        // over the row it came from, nothing. A drag of anything else over the row does nothing.
+        div()
+            .id(("moment-drag", index))
+            .debug_selector(move || format!("moment-{index}"))
+            .on_drag(
+                Dragged { owner, moment: index },
+                |_, _, _, cx| cx.new(|_| Ghost),
+            )
+            .drag_over::<Dragged>(move |style, dragged: &Dragged, _, _| {
+                if dragged.owner == owner && dragged.moment != index {
+                    style.border_t_1().border_color(accent)
+                } else {
+                    style
+                }
             })
+            .on_drop(cx.listener(
+                move |_, dragged: &Dragged, _, cx| {
+                    if dragged.owner == owner && dragged.moment != index {
+                        let _ = dropping.update(cx, |editor, cx| {
+                            editor.drop_moment(dragged.moment, index, cx)
+                        });
+                    }
+                },
+            ))
+            .child(row)
             .into_any_element()
     }
 }

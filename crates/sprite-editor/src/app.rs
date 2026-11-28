@@ -1,7 +1,8 @@
 //! The window's root: the shell around the canvas, and the ways a sheet gets opened and cut, a frame made of it
-//! and shown, and frames and slices written out.
+//! and shown, frames and slices written out, and all of it kept in a project file and read back from one.
 
 use std::{
+    io::Read as _,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -26,12 +27,14 @@ use gpui::{
 use sprite_core::{
     DEFAULT_TEMPLATE, Document, ExportOptions, FrameSize, Rect, SheetImage, Skin, SliceMode, SliceParams,
     SliceRun, Viewport,
-    animation::{Animation, DEFAULT_MS, LEAST_MS, MOST_MS},
+    animation::{Animation, DEFAULT_MS, FARTHEST, LEAST_MS, MOST_MS, Moment},
     background::Background,
     batch,
     colour::Colour,
     export::{self, FramePlan, FramesReport},
+    pack,
     palette::{self, Palette, Source},
+    project,
     reel::{self, Reel},
     slicer,
 };
@@ -40,7 +43,7 @@ use crate::{
     args::Args,
     canvas::{Canvas, CanvasEvent, Cursor, Options, PerfReport, Stage, Start, Tool, Verify},
     i18n,
-    keys::{Export, Open},
+    keys::{Export, Open, Save, SaveAs},
     panels::{
         self,
         animation_list::AnimationList,
@@ -96,6 +99,65 @@ enum Picking {
     ReplaceFrom,
 }
 
+/// What is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Opened {
+    /// A sheet read from its own file.
+    Sheet(PathBuf),
+    /// A project file: the sheet and everything made of it.
+    Project(PathBuf),
+}
+
+impl Opened {
+    /// The file.
+    fn path(&self) -> &Path {
+        match self {
+            Self::Sheet(path) | Self::Project(path) => path,
+        }
+    }
+}
+
+/// What a file held, read on a background thread.
+pub(crate) enum Loaded {
+    /// A sheet, as an image file holds it.
+    Sheet(Arc<SheetImage>),
+    /// A project file: its sheet and the document made of it.
+    Project(Box<project::Opened>),
+}
+
+/// A project file that could not be read, so that its failure is said as one of a project and not of a picture.
+struct NotProject(anyhow::Error);
+
+impl std::fmt::Debug for NotProject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the project could not be read: {:?}", self.0)
+    }
+}
+
+impl std::fmt::Display for NotProject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the project could not be read: {:#}", self.0)
+    }
+}
+
+impl std::error::Error for NotProject {}
+
+/// What the file at `path` holds: a project, told by its first bytes, or a picture.
+pub(crate) fn load(path: &Path) -> anyhow::Result<Loaded> {
+    let mut head = [0u8; 64];
+    let read = std::fs::File::open(path)
+        .with_context(|| format!("could not open {}", path.display()))?
+        .read(&mut head)?;
+    if project::is_project(&head[..read]) {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        return Ok(Loaded::Project(Box::new(
+            project::read(&bytes).map_err(|error| anyhow::Error::new(NotProject(error)))?,
+        )));
+    }
+    Ok(Loaded::Sheet(Arc::new(SheetImage::load(path)?)))
+}
+
 /// The frame on show as the batch operation would leave it, which the canvas shows in the frame's place.
 #[derive(Clone, Debug)]
 pub struct Preview {
@@ -115,7 +177,12 @@ enum Writing {
     Frames(FramePlan),
     Frame(FramePlan),
     Reel(Reel, ReelForm),
+    /// The frames packed into an atlas.
+    Atlas(pack::Plan),
 }
+
+/// How wide an atlas is packed unless the panel says otherwise.
+const ATLAS_WIDTH: i32 = pack::WIDTH;
 
 /// The form an animation is written in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +242,8 @@ pub struct Readout {
     pub moment: Option<(usize, usize)>,
     /// While the document is indexed, how many colours its palette holds.
     pub indexed: Option<usize>,
+    /// Whether anything stands otherwise than when the document was last saved.
+    pub unsaved: bool,
 }
 
 /// The window's root view.
@@ -203,8 +272,13 @@ pub struct Editor {
     /// Which of the two lists that column shows.
     listing: List,
     settings: Settings,
-    /// The sheet on screen.
-    path: Option<PathBuf>,
+    /// What is open: the sheet on screen by its file, or the project holding it.
+    opened: Option<Opened>,
+    /// The sheet's file name, and the same without its extension, as what is open records them: what the
+    /// exported files and an atlas are named by.
+    sheet: (String, String),
+    /// The files opened last, the most recent first, as the toolbar and the welcome page list them.
+    recent: Vec<PathBuf>,
     /// The sheet being read.
     opening: Option<PathBuf>,
     /// The scale the first sheet is shown at, when the command line asks for one.
@@ -275,6 +349,8 @@ pub struct Editor {
     /// Whether the template in its field can name files, and why not when it cannot.
     template_ok: bool,
     template_problem: Option<SharedString>,
+    /// How wide an atlas is packed.
+    atlas_width: i32,
     /// How many colours the palette is kept to when one is extracted.
     palette_limit: u16,
     /// The palette being looked for on a background thread.
@@ -389,6 +465,7 @@ impl Editor {
                 CanvasEvent::StepFrame(forward) => this.step_frame(*forward, cx),
                 CanvasEvent::TogglePlay => this.toggle_play(cx),
                 CanvasEvent::LeaveBatch => this.cancel_preview(cx),
+                CanvasEvent::Carry(dx, dy) => this.nudge_moment(*dx, *dy, cx),
             }),
             cx.subscribe(&path_input, |this, _, event: &InputEvent, cx| {
                 if *event == InputEvent::Submit {
@@ -438,7 +515,9 @@ impl Editor {
             timeline,
             listing: List::Slices,
             settings,
-            path: None,
+            opened: None,
+            sheet: (String::new(), String::new()),
+            recent: Vec::new(),
             opening: None,
             start_scale: start.scale,
             generation: 0,
@@ -481,6 +560,7 @@ impl Editor {
             cut_serial: 0,
             template_ok: true,
             template_problem: None,
+            atlas_width: ATLAS_WIDTH,
             palette_limit: palette::MOST as u16,
             extracting: None,
             operation: Operation::Replace,
@@ -497,6 +577,7 @@ impl Editor {
             before_picking: None,
             _subscriptions: subscriptions,
         };
+        editor.recent = editor.settings.recent.clone();
         if let Some(path) = &start.path {
             editor.open_path(path.clone(), cx);
         }
@@ -633,6 +714,29 @@ impl Editor {
         self.listing
     }
 
+    /// What is open: the sheet by its file, or the project holding it; `None` until one is.
+    pub fn opened(&self) -> Option<&Opened> {
+        self.opened.as_ref()
+    }
+
+    /// The sheet's file name, and the same without its extension, as what is open records them.
+    pub fn sheet(&self) -> &(String, String) {
+        &self.sheet
+    }
+
+    /// The files opened last, the most recent first.
+    pub fn recent(&self) -> &[PathBuf] {
+        &self.recent
+    }
+
+    /// Forgets the files opened last.
+    pub fn forget_recent(&mut self, cx: &mut Context<Self>) {
+        self.settings.recent.clear();
+        self.recent.clear();
+        self.save_settings();
+        cx.notify();
+    }
+
     /// Whether something is being written, which keeps anything else from being.
     pub fn writing(&self) -> bool {
         self.exporting.is_some()
@@ -687,7 +791,7 @@ impl Editor {
         &self.path_input
     }
 
-    pub(crate) fn readout(&self, cx: &App) -> Readout {
+    pub fn readout(&self, cx: &App) -> Readout {
         let canvas = self.canvas.read(cx);
         let doc = self.doc.read(cx);
         // With a frame on show the status bar names it and its size rather than the sheet's.
@@ -700,9 +804,9 @@ impl Editor {
                 .clone()
                 .map(|(name, _)| name.into())
                 .or_else(|| {
-                    self.path
+                    self.opened
                         .as_ref()
-                        .and_then(|path| path.file_name())
+                        .and_then(|opened| opened.path().file_name())
                         .map(|name| name.to_string_lossy().into_owned().into())
                 }),
             size: frame
@@ -715,7 +819,7 @@ impl Editor {
                 (self.moment.min(count.saturating_sub(1)), count)
             }),
             slices: self
-                .path
+                .opened
                 .as_ref()
                 .filter(|_| self.frame.is_none())
                 .map(|_| doc.slices.len()),
@@ -723,6 +827,7 @@ impl Editor {
             indexed: doc
                 .indexed
                 .then(|| doc.palette.as_ref().map_or(0, |palette| palette.len())),
+            unsaved: doc.unsaved(),
         }
     }
 
@@ -734,6 +839,10 @@ impl Editor {
             sliced: self.sliced && !doc.slices.is_empty(),
             undo: doc.can_undo(),
             redo: doc.can_redo(),
+            project: matches!(self.opened, Some(Opened::Project(_))),
+            unsaved: doc.unsaved(),
+            // Each recent file by its name, with its folder behind it to tell two of one name apart.
+            recent: self.recent.clone(),
             left: self.left_open,
             right: self.right_open,
             zoom: self.zoom_percent(cx),
@@ -922,10 +1031,7 @@ impl Editor {
     /// How a frame made now is named: by the template as it stands while it can name files, and by the sheet's
     /// own name.
     fn naming(&self, cx: &App) -> (String, String) {
-        let stem = self
-            .path
-            .as_deref()
-            .map_or("sheet".to_string(), |path| sheet_names(path).1);
+        let stem = self.sheet.1.clone();
         let template = self.template.read(cx).text().to_string();
         let template = if self.template_ok {
             template
@@ -970,10 +1076,7 @@ impl Editor {
 
     /// Makes a frame of the whole sheet as it is, named after the sheet, and shows it. One step.
     pub fn make_frame_of_sheet(&mut self, cx: &mut Context<Self>) {
-        let stem = self
-            .path
-            .as_deref()
-            .map_or("sheet".to_string(), |path| sheet_names(path).1);
+        let stem = self.sheet.1.clone();
         let made: anyhow::Result<usize> = self.doc.update(cx, |doc, cx| {
             doc.checkpoint();
             let frame = doc.frame_from_sheet(stem)?;
@@ -996,10 +1099,7 @@ impl Editor {
     /// An animation's name that none of the document's has: the sheet's own name, with a number after it as far
     /// as it takes.
     fn free_animation_name(&self, cx: &App) -> String {
-        let stem = self
-            .path
-            .as_deref()
-            .map_or("sheet".to_string(), |path| sheet_names(path).1);
+        let stem = self.sheet.1.clone();
         let taken: Vec<&str> = self
             .doc
             .read(cx)
@@ -1550,6 +1650,109 @@ impl Editor {
                 log::debug!("moment removed: {error}");
             }
         });
+    }
+
+    /// How far the frame of the moment on show is carried from where it would stand with no offset of its own.
+    pub fn offset(&self, cx: &App) -> (i32, i32) {
+        self.animation
+            .and_then(|animation| self.doc.read(cx).moment_offset(animation, self.moment))
+            .unwrap_or((0, 0))
+    }
+
+    /// Carries the frame of the moment on show to `x` from where it would stand. One step, and none when that is
+    /// where it stands.
+    pub fn set_offset_x(&mut self, value: f64, cx: &mut Context<Self>) {
+        let x = value.round().clamp(-f64::from(FARTHEST), f64::from(FARTHEST)) as i32;
+        self.place_moment(Some(x), None, cx);
+    }
+
+    /// Carries the frame of the moment on show to `y` from where it would stand. One step, and none when that is
+    /// where it stands.
+    pub fn set_offset_y(&mut self, value: f64, cx: &mut Context<Self>) {
+        let y = value.round().clamp(-f64::from(FARTHEST), f64::from(FARTHEST)) as i32;
+        self.place_moment(None, Some(y), cx);
+    }
+
+    /// Carries the frame of the moment on show `dx` right and `dy` down from where it stands, as far as a frame
+    /// is carried. One step, and none when that is as far as it goes already.
+    pub fn nudge_moment(&mut self, dx: i32, dy: i32, cx: &mut Context<Self>) {
+        let (x, y) = self.offset(cx);
+        self.place_moment(Some(x.saturating_add(dx)), Some(y.saturating_add(dy)), cx);
+    }
+
+    /// Carries the frame of the moment on show to (`x`, `y`), either being where it stands when `None`; at most
+    /// [`FARTHEST`] each way.
+    fn place_moment(&mut self, x: Option<i32>, y: Option<i32>, cx: &mut Context<Self>) {
+        let (was, now) = (self.offset(cx), (x, y));
+        let (x, y) = (
+            now.0.unwrap_or(was.0).clamp(-FARTHEST, FARTHEST),
+            now.1.unwrap_or(was.1).clamp(-FARTHEST, FARTHEST),
+        );
+        if (x, y) == was {
+            return;
+        }
+        self.change_moment(cx, |doc, animation, at| {
+            if let Err(error) = doc.set_moment_offset(animation, at, x, y) {
+                log::debug!("moment carried: {error}");
+            }
+        });
+    }
+
+    /// Puts a moment showing the frame at `frame` after the moment on show, for as long as that one shows, and
+    /// shows the new moment. One step.
+    pub fn add_frame_to_animation(&mut self, frame: usize, cx: &mut Context<Self>) {
+        let Some(animation) = self.animation else {
+            return;
+        };
+        let at = self.moment;
+        let added = self.doc.update(cx, |doc, cx| {
+            let Some(ms) = doc
+                .animations
+                .get(animation)
+                .and_then(|animation| animation.moments.get(at))
+                .map(|moment| moment.ms)
+            else {
+                return false;
+            };
+            doc.checkpoint();
+            let added = doc
+                .insert_moment(animation, at + 1, Moment { frame, ms, offset: (0, 0) })
+                .is_ok();
+            if added {
+                cx.notify();
+            }
+            added
+        });
+        if added {
+            self.show_moment(at + 1, cx);
+        }
+    }
+
+    /// Takes the moment at `from` out of the animation and puts it back in the place of the one at `to`, which
+    /// moves aside with those between. One step, and the moment on show goes with the one that moved.
+    pub fn drop_moment(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let Some(animation) = self.animation else {
+            return;
+        };
+        let shown = self.moment;
+        let moved = self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            let moved = doc.move_moment(animation, from, to).is_ok();
+            if moved {
+                cx.notify();
+            }
+            moved
+        });
+        if moved {
+            // Where the moment on show stands now that one was taken out before or after it and put back.
+            self.moment = match shown {
+                at if at == from => to,
+                at if from < to && at > from && at <= to => at - 1,
+                at if from > to && at >= to && at < from => at + 1,
+                at => at,
+            };
+            cx.notify();
+        }
     }
 
     /// Whether, the last moment shown, the animation on show starts again. One step when that changes.
@@ -2380,6 +2583,8 @@ impl Editor {
                 && self.exporting.is_none()
                 && self.template_ok
                 && !self.doc.read(cx).slices.is_empty(),
+            atlas: self.atlas_width,
+            pack: !self.doc.read(cx).frames.is_empty() && self.exporting.is_none(),
         }
     }
 
@@ -2660,23 +2865,23 @@ impl Editor {
         self.open_path(path, cx);
     }
 
-    /// Reads `path` on a background thread and shows it.
-    fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// Reads `path` on a background thread and shows it: a sheet, or a project file with its sheet in it.
+    pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
         let started = Instant::now();
         log::info!("open: reading {}", path.display());
         self.opening = Some(path.clone());
-        let loader = cx.background_spawn(async move { SheetImage::load(&path) });
+        let loader = cx.background_spawn(async move { load(&path) });
         self.loading = Some(cx.spawn(async move |this, cx| {
-            let sheet = loader.await;
-            let _ = this.update(cx, |editor, cx| editor.shown(sheet, generation, started, cx));
+            let loaded = loader.await;
+            let _ = this.update(cx, |editor, cx| editor.shown(loaded, generation, started, cx));
         }));
     }
 
     fn shown(
         &mut self,
-        sheet: anyhow::Result<SheetImage>,
+        loaded: anyhow::Result<Loaded>,
         generation: u64,
         started: Instant,
         cx: &mut Context<Self>,
@@ -2686,33 +2891,338 @@ impl Editor {
         }
         self.loading = None;
         let opening = self.opening.take().unwrap_or_default();
-        match sheet {
-            Ok(sheet) => {
+        match loaded {
+            Ok(loaded) => {
                 log::info!(
-                    "open: {} decoded in {} ms",
+                    "open: {} read in {} ms",
                     opening.display(),
                     started.elapsed().as_millis()
                 );
                 self.settings.last_dir = opening.parent().map(Path::to_path_buf);
+                self.settings.remember(&opening);
+                self.recent = self.settings.recent.clone();
                 self.save_settings();
-                self.path = Some(opening);
-                let start = self.start_scale.map_or(Start::Fit, Start::Scale);
-                let source = Arc::new(sheet);
                 // A frame of the sheet that was on show goes with the sheet.
                 self.leave_frame();
-                // The zoom keys are the canvas's, so it takes the keyboard.
-                self.canvas.update(cx, |canvas, cx| {
-                    canvas.show(source.clone(), start, cx);
-                    canvas.ask_for_focus();
-                });
-                // The sheet is on screen; its slices follow once a background thread has cut them.
-                self.cut_sheet(source, cx);
-                cx.notify();
+                let start = self.start_scale.map_or(Start::Fit, Start::Scale);
+                match loaded {
+                    Loaded::Sheet(source) => {
+                        self.sheet = sheet_names(&opening);
+                        self.opened = Some(Opened::Sheet(opening));
+                        // The zoom keys are the canvas's, so it takes the keyboard.
+                        self.canvas.update(cx, |canvas, cx| {
+                            canvas.show(source.clone(), start, cx);
+                            canvas.ask_for_focus();
+                        });
+                        // The sheet is on screen; its slices follow once a background thread has cut them.
+                        self.cut_sheet(source, cx);
+                    }
+                    Loaded::Project(opened) => self.project_shown(*opened, opening, start, cx),
+                }
             }
             Err(error) => {
                 log::error!("open: {}: {error:#}", opening.display());
+                let gone = error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                let said = if gone {
+                    // As the welcome page's field says of a path that is no file.
+                    i18n::text_with(
+                        cx,
+                        "error.not_found",
+                        &[("path", &opening.display().to_string())],
+                    )
+                } else if error.is::<NotProject>() {
+                    i18n::text_with(
+                        cx,
+                        "error.project_open_failed",
+                        &[("message", &format!("{error:#}"))],
+                    )
+                } else {
+                    i18n::text_with(
+                        cx,
+                        "error.open_failed",
+                        &[("message", &format!("{error:#}"))],
+                    )
+                };
+                self.toast(said, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// A project was read: its document is the open one and its sheet is on screen, with nothing left to cut.
+    fn project_shown(
+        &mut self,
+        opened: project::Opened,
+        path: PathBuf,
+        start: Start,
+        cx: &mut Context<Self>,
+    ) {
+        let project::Opened {
+            sheet,
+            source,
+            document,
+            export,
+        } = opened;
+        log::info!(
+            "project: {} slices, {} frames, {} animations",
+            document.slices.len(),
+            document.frames.len(),
+            document.animations.len()
+        );
+        self.opened = Some(Opened::Project(path));
+        self.sheet = sheet;
+        self.export_size = export.size;
+        self.template
+            .update(cx, |input, cx| input.set_text(export.template, cx));
+        self.template_changed(cx);
+        self.doc.update(cx, |doc, cx| {
+            *doc = document;
+            cx.notify();
+        });
+        self.sliced = true;
+        // A cut still on its way belongs to the sheet that stood open.
+        self.cut_serial += 1;
+        self.cutting = None;
+        self.canvas.update(cx, |canvas, cx| {
+            canvas.show(source, start, cx);
+            canvas.ask_for_focus();
+        });
+    }
+
+    /// Saves what is open as a project: where it was saved last time, or to a place chosen now when it never was.
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.opened.clone() {
+            Some(Opened::Project(path)) => self.save_to(path, cx),
+            _ => self.save_as(window, cx),
+        }
+    }
+
+    /// Asks where to keep the project, and writes it there.
+    pub fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.opened.is_none() || self.exporting.is_some() {
+            return;
+        }
+        let folder = self
+            .opened
+            .as_ref()
+            .and_then(|opened| opened.path().parent().map(Path::to_path_buf))
+            .or_else(|| self.settings.last_dir.clone())
+            .unwrap_or_else(std::env::temp_dir);
+        let suggested = format!("{}.{}", self.sheet.1, project::EXTENSION);
+        let prompt = cx.prompt_for_new_path(&folder, Some(&suggested));
+        self.choosing = Some(cx.spawn_in(window, async move |this, cx| {
+            let picked = match prompt.await {
+                Ok(Ok(Some(mut path))) => {
+                    // A name with no extension gets the project's own.
+                    if path.extension().is_none() {
+                        path.set_extension(project::EXTENSION);
+                    }
+                    Some(path)
+                }
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    log::error!("save: the file dialog failed: {error:#}");
+                    let _ = this.update(cx, |editor, cx| {
+                        editor.toast(
+                            i18n::text_with(cx, "error.dialog_failed", &[("message", &format!("{error:#}"))]),
+                            cx,
+                        )
+                    });
+                    None
+                }
+                Err(error) => {
+                    log::error!("save: the file dialog was dropped: {error}");
+                    None
+                }
+            };
+            if let Some(path) = picked {
+                let _ = this.update(cx, |editor, cx| editor.save_to(path, cx));
+            }
+        }));
+    }
+
+    /// Writes what is open as a project to `path` without asking, on a background thread. When it is written
+    /// the document stands as saved, and the project is the one open.
+    pub fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.opened.is_none() || self.exporting.is_some() {
+            return;
+        }
+        // Where the document stands in its steps as the copy is taken, the step under way ended: that is the place
+        // it is saved at, whatever is done to it while the file is written.
+        let (place, plan) = {
+            self.doc.update(cx, |doc, _| doc.settle());
+            let doc = self.doc.read(cx);
+            (
+                doc.standing(),
+                project::Plan::of(
+                    doc,
+                    export::SheetName {
+                        file: &self.sheet.0,
+                        stem: &self.sheet.1,
+                    },
+                    &ExportOptions {
+                        size: self.export_size,
+                        template: self.template.read(cx).text().to_string(),
+                    },
+                ),
+            )
+        };
+        let generation = self.generation;
+        let written = path.clone();
+        let writer = cx.background_spawn(async move { project::write(&plan, &written) });
+        self.exporting = Some(cx.spawn(async move |this, cx| {
+            let written = writer.await;
+            let _ = this.update(cx, |editor, cx| editor.saved(written, place, path, generation, cx));
+        }));
+        cx.notify();
+    }
+
+    fn saved(
+        &mut self,
+        written: anyhow::Result<usize>,
+        place: u64,
+        path: PathBuf,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.exporting = None;
+        match written {
+            Ok(bytes) => {
+                log::info!("project: {bytes} bytes written to {}", path.display());
+                // Another file came while this one was being written: it is saved all the same, and is not the
+                // one open.
+                self.settings.remember(&path);
+                self.recent = self.settings.recent.clone();
+                self.save_settings();
+                if generation == self.generation {
+                    self.opened = Some(Opened::Project(path.clone()));
+                    self.doc.update(cx, |doc, cx| {
+                        doc.saved_at(place);
+                        cx.notify();
+                    });
+                }
+                let path = path.display().to_string();
+                self.toaster.update(cx, |toaster, cx| {
+                    toaster.push(
+                        Toast::new(i18n::text_with(cx, "project.saved", &[("path", &path)]))
+                            .severity(Severity::Success),
+                        cx,
+                    );
+                });
+            }
+            Err(error) => {
+                log::error!("project: {error:#}");
                 self.toast(
-                    i18n::text_with(cx, "error.open_failed", &[("message", &format!("{error:#}"))]),
+                    i18n::text_with(cx, "error.project_failed", &[("message", &format!("{error:#}"))]),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Packs the frames into the folder they were last written to, or to one chosen now.
+    pub fn pack(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.export_dir.clone() {
+            Some(dir) => self.pack_to(dir, cx),
+            None => {
+                if let Some(plan) = self.pack_plan(cx) {
+                    self.choose_folder_for(Some(Writing::Atlas(plan)), window, cx);
+                }
+            }
+        }
+    }
+
+    /// Packs the frames into `dir` without asking. For the checks, which have no one to answer a dialog.
+    pub fn pack_to(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if let Some(plan) = self.pack_plan(cx) {
+            self.export_dir = Some(dir.clone());
+            self.write_atlas(plan, dir, cx);
+        }
+    }
+
+    /// The frames as they would be packed, or says why they cannot be.
+    fn pack_plan(&mut self, cx: &mut Context<Self>) -> Option<pack::Plan> {
+        if self.doc.read(cx).frames.is_empty() || self.exporting.is_some() {
+            return None;
+        }
+        let plan = pack::Plan::of(
+            self.doc.read(cx),
+            &self.sheet.1,
+            self.atlas_width,
+            self.export_size,
+        );
+        match plan {
+            Ok(plan) => Some(plan),
+            Err(error) => {
+                log::error!("pack: {error:#}");
+                self.toast(
+                    i18n::text_with(cx, "error.pack_failed", &[("message", &error.to_string())]),
+                    cx,
+                );
+                None
+            }
+        }
+    }
+
+    /// How wide an atlas is packed, from 64 to 16384 pixels.
+    pub fn set_atlas_width(&mut self, value: f64, cx: &mut Context<Self>) {
+        let width = value.round().clamp(64.0, 16_384.0) as i32;
+        if width != self.atlas_width {
+            self.atlas_width = width;
+            cx.notify();
+        }
+    }
+
+    /// Writes `plan`'s atlas into `dir` on a background thread, and says so when it is written.
+    fn write_atlas(&mut self, plan: pack::Plan, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.exporting.is_some() {
+            return;
+        }
+        let (size, full, count) = (plan.size(), plan.full(), plan.len());
+        let writer = cx.background_spawn(async move {
+            pack::write(&plan, &dir).map(|packed| (packed.png, size, full, count))
+        });
+        self.exporting = Some(cx.spawn(async move |this, cx| {
+            let written = writer.await;
+            let _ = this.update(cx, |editor, cx| editor.packed(written, cx));
+        }));
+    }
+
+    fn packed(
+        &mut self,
+        written: anyhow::Result<(PathBuf, (i32, i32), u32, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.exporting = None;
+        match written {
+            Ok((png, (w, h), full, count)) => {
+                let dir = png
+                    .parent()
+                    .map_or_else(String::new, |dir| dir.display().to_string());
+                log::info!(
+                    "pack: {count} frames into {w} x {h}, {full}% full, at {}",
+                    png.display()
+                );
+                let said = i18n::text_with(
+                    cx,
+                    "pack.done",
+                    &[
+                        ("n", &count.to_string()),
+                        ("w", &w.to_string()),
+                        ("h", &h.to_string()),
+                        ("dir", &dir),
+                    ],
+                );
+                self.toaster.update(cx, |toaster, cx| {
+                    toaster.push(Toast::new(said).severity(Severity::Success), cx);
+                });
+            }
+            Err(error) => {
+                log::error!("pack: {error:#}");
+                self.toast(
+                    i18n::text_with(cx, "error.pack_failed", &[("message", &format!("{error:#}"))]),
                     cx,
                 );
             }
@@ -2776,6 +3286,14 @@ impl Editor {
         self.export(window, cx);
     }
 
+    fn save_action(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        self.save(window, cx);
+    }
+
+    fn save_as_action(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_as(window, cx);
+    }
+
     /// Opens the folder dialog, and exports to what it picks.
     fn choose_export_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = cx.prompt_for_paths(PathPromptOptions {
@@ -2816,6 +3334,7 @@ impl Editor {
             Some(Writing::Frame(plan)) => self.write_frames(plan, dir, true, cx),
             Some(Writing::Frames(plan)) => self.write_frames(plan, dir, false, cx),
             Some(Writing::Reel(reel, form)) => self.write_reel(reel, form, dir, cx),
+            Some(Writing::Atlas(plan)) => self.write_atlas(plan, dir, cx),
             _ => self.export_to(dir, cx),
         }
     }
@@ -2925,13 +3444,13 @@ impl Editor {
 
     /// Writes the slices into `dir` on a background thread, and says so when they are written.
     pub fn export_to(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        let Some(path) = self.path.clone() else {
-            return;
-        };
-        if self.doc.read(cx).slices.is_empty() || self.exporting.is_some() {
+        if self.opened.is_none()
+            || self.doc.read(cx).slices.is_empty()
+            || self.exporting.is_some()
+        {
             return;
         }
-        let (file, stem) = sheet_names(&path);
+        let (file, stem) = self.sheet.clone();
         let template = self.template.read(cx).text().to_string();
         if let Err(error) = export::check_template(&template) {
             self.toast(
@@ -3118,6 +3637,7 @@ impl Editor {
                 .moments
                 .get(self.moment)
                 .map_or(DEFAULT_MS, |moment| moment.ms),
+            offset: self.offset(cx),
             repeat: animation.repeat,
             playing: self.playing.is_some(),
             can_save: self.exporting.is_none(),
@@ -3156,7 +3676,7 @@ impl Editor {
     }
 
     /// The columns between the toolbar and the status bar.
-    fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // The selection is what a preview is kept to: another selection, another preview.
         if self.previewing
             && self
@@ -3235,7 +3755,7 @@ impl Editor {
                 template: &template,
             };
             body = body.child(
-                column(Side::Right, self.right_width, cx).child(panels::sides::right(given, cx)),
+                column(Side::Right, self.right_width, cx).child(panels::sides::right(given, window, cx)),
             );
         }
         body.into_any_element()
@@ -3256,9 +3776,9 @@ impl Render for Editor {
             self.show_animation_name(window, cx);
         }
         let body: AnyElement = if has_image {
-            self.body(cx)
+            self.body(window, cx)
         } else {
-            panels::welcome::view(&path_input, cx).into_any_element()
+            panels::welcome::view(&path_input, &self.recent, cx).into_any_element()
         };
         let theme = cx.theme();
         // GNOME's desktop, among others, draws no title bar and leaves it to the app: it brings
@@ -3272,6 +3792,8 @@ impl Render for Editor {
             .size_full()
             .on_action(cx.listener(Self::open_action))
             .on_action(cx.listener(Self::export_action))
+            .on_action(cx.listener(Self::save_action))
+            .on_action(cx.listener(Self::save_as_action))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.open_picked(paths.paths().to_vec(), window, cx)
             }))
@@ -3289,7 +3811,7 @@ impl Render for Editor {
                         .font_family(theme.font_family.clone())
                         .text_size(theme.text_size(TextSize::Base))
                         .children(title_bar)
-                        .child(panels::toolbar::view(&bar, cx))
+                        .child(panels::toolbar::view(&bar, window, cx))
                         .child(div().flex_1().min_h_0().child(body))
                         .child(panels::status_bar::view(&readout, cx)),
                 ),

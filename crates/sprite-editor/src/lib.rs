@@ -5,6 +5,7 @@ pub mod args;
 pub mod canvas;
 pub mod i18n;
 pub mod keys;
+pub mod pack;
 pub mod panels;
 pub mod settings;
 #[cfg(target_os = "linux")]

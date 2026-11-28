@@ -27,10 +27,11 @@ use sprite_core::{
 pub use check::Verify;
 
 use crate::keys::{
-    self, Delete, Deselect, NextSlice, NudgeDown, NudgeDownFar, NudgeLeft, NudgeLeftFar, NudgeRight,
-    NudgeRightFar, NudgeUp, NudgeUpFar, PrevSlice, Redo, ToolEraser, ToolEllipse, ToolEyedropper,
-    ToolFill, ToolLine, ToolMarquee, ToolMove, ToolPencil, ToolRectangle, TogglePlay, Undo,
-    ZoomActual, ZoomFit, ZoomIn, ZoomOut,
+    self, CarryDown, CarryDownFar, CarryLeft, CarryLeftFar, CarryRight, CarryRightFar, CarryUp,
+    CarryUpFar, Delete, Deselect, NextSlice, NudgeDown, NudgeDownFar, NudgeLeft, NudgeLeftFar,
+    NudgeRight, NudgeRightFar, NudgeUp, NudgeUpFar, PrevSlice, Redo, ToolEraser, ToolEllipse,
+    ToolEyedropper, ToolFill, ToolLine, ToolMarquee, ToolMove, ToolPencil, ToolRectangle, TogglePlay,
+    Undo, ZoomActual, ZoomFit, ZoomIn, ZoomOut,
 };
 
 /// Room around a fitted sheet, in device pixels.
@@ -62,6 +63,9 @@ pub enum CanvasEvent {
     LeaveFrame,
     /// P: play the animation on show, or pause it. Whether one is on show is the editor's to know.
     TogglePlay,
+    /// Ctrl and an arrow: carry the frame of the moment on show this far right and down. Whether an animation
+    /// is on show is the canvas's to know, and it says nothing when none is.
+    Carry(i32, i32),
     /// The frame the canvas showed is gone from the document.
     FrameGone,
     /// Escape, with a picture over the frame on show: the picture goes first, and the editor knows what it is.
@@ -2017,6 +2021,13 @@ impl Canvas {
         cx.emit(CanvasEvent::Tool(tool));
     }
 
+    /// Ctrl and an arrow asked to carry the frame of the moment on show. With no animation on show, nothing.
+    fn carry_moment(&mut self, dx: i32, dy: i32, cx: &mut Context<Self>) {
+        if self.options.stage.is_some() {
+            cx.emit(CanvasEvent::Carry(dx, dy));
+        }
+    }
+
     /// A key went down or came up: the canvas pans while the space bar is held.
     fn space_key(&mut self, event: &KeyPress, down: bool, cx: &mut Context<Self>) {
         let held = down && event.keystroke().key == "space";
@@ -2392,6 +2403,14 @@ impl Render for Canvas {
             .on_action(cx.listener(|this, _: &ToolMove, _, cx| this.take_tool(Tool::Move, cx)))
             .on_action(cx.listener(|this, _: &ToolEyedropper, _, cx| this.take_tool(Tool::Eyedropper, cx)))
             .on_action(cx.listener(|_, _: &TogglePlay, _, cx| cx.emit(CanvasEvent::TogglePlay)))
+            .on_action(cx.listener(|this, _: &CarryUp, _, cx| this.carry_moment(0, -1, cx)))
+            .on_action(cx.listener(|this, _: &CarryDown, _, cx| this.carry_moment(0, 1, cx)))
+            .on_action(cx.listener(|this, _: &CarryLeft, _, cx| this.carry_moment(-1, 0, cx)))
+            .on_action(cx.listener(|this, _: &CarryRight, _, cx| this.carry_moment(1, 0, cx)))
+            .on_action(cx.listener(|this, _: &CarryUpFar, _, cx| this.carry_moment(0, -10, cx)))
+            .on_action(cx.listener(|this, _: &CarryDownFar, _, cx| this.carry_moment(0, 10, cx)))
+            .on_action(cx.listener(|this, _: &CarryLeftFar, _, cx| this.carry_moment(-10, 0, cx)))
+            .on_action(cx.listener(|this, _: &CarryRightFar, _, cx| this.carry_moment(10, 0, cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.space_key(&KeyPress::Down(event), true, cx)
             }))

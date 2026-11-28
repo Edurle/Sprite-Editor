@@ -219,11 +219,78 @@ impl SliceArgs {
     }
 }
 
+/// What `sprite-editor pack` is asked: lay frames in one atlas, with no window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackArgs {
+    /// A sheet, cut as the editor cuts it on opening, each slice a frame; or a project, with the frames it holds.
+    pub from: PathBuf,
+    /// The folder to write the atlas and the file beside it into. It is made when it is not there.
+    pub out: PathBuf,
+    /// How wide the atlas is, in pixels. A frame wider than that widens it.
+    pub width: u32,
+    /// Whether to pack only what each frame shows, and not the whole frame.
+    pub trim: bool,
+}
+
+impl Default for PackArgs {
+    fn default() -> Self {
+        Self {
+            from: PathBuf::new(),
+            out: PathBuf::new(),
+            width: sprite_core::pack::WIDTH as u32,
+            trim: false,
+        }
+    }
+}
+
+impl PackArgs {
+    /// How to call the subcommand.
+    pub const USAGE: &str =
+        "Usage: sprite-editor pack SHEET_OR_PROJECT --out DIR [--width N] [--trim]";
+
+    /// Reads the subcommand's arguments from `words`: those after the word `pack`.
+    pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
+        let mut args = Self::default();
+        let mut words = words.into_iter();
+        while let Some(word) = words.next() {
+            let mut value = |option: &'static str| -> Result<String> {
+                words
+                    .next()
+                    .with_context(|| format!("{option} needs a value"))
+            };
+            match word.as_str() {
+                "--out" => args.out = PathBuf::from(value("--out")?),
+                "--trim" => args.trim = true,
+                "--width" => {
+                    let text = value("--width")?;
+                    let width = text
+                        .parse::<u32>()
+                        .with_context(|| format!("--width {text:?} is not a whole number"))?;
+                    if !(1..=16_384).contains(&width) {
+                        bail!("--width lies between 1 and 16384 pixels");
+                    }
+                    args.width = width;
+                }
+                option if option.starts_with('-') => bail!("unknown option {option}"),
+                from if args.from.as_os_str().is_empty() => args.from = PathBuf::from(from),
+                _ => bail!("two files given; pack takes one, a sheet or a project"),
+            }
+        }
+        if args.from.as_os_str().is_empty() {
+            bail!("pack needs a sheet or a project to lay out");
+        }
+        if args.out.as_os_str().is_empty() {
+            bail!("pack needs --out, the folder to write to");
+        }
+        Ok(args)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Args, SliceArgs};
+    use super::{Args, PackArgs, SliceArgs};
     use sprite_core::DEFAULT_TEMPLATE;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
@@ -329,6 +396,40 @@ mod tests {
         ] {
             let error = SliceArgs::from(words(text)).expect_err(text);
             assert!(!error.to_string().is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_pack_subcommand_reads_a_sheet_or_a_project_and_its_options() {
+        let pack = PackArgs::from(
+            ["a.png", "--out", "frames", "--trim", "--width", "512"]
+                .map(String::from),
+        )
+        .expect("valid arguments");
+        assert_eq!(pack.from, PathBuf::from("a.png"));
+        assert_eq!(pack.out, PathBuf::from("frames"));
+        assert!(pack.trim);
+        assert_eq!(pack.width, 512);
+        // The width is the atlas's usual one when none is asked for.
+        let pack = PackArgs::from(["a.sprite", "--out", "frames"].map(String::from))
+            .expect("valid arguments");
+        assert_eq!(pack.width, 1024);
+        assert!(!pack.trim);
+    }
+
+    #[test]
+    fn the_pack_subcommand_says_what_it_cannot_read() {
+        for words in [
+            vec!["pack"],
+            vec!["pack", "a.png"],
+            vec!["pack", "a.png", "--out"],
+            vec!["pack", "a.png", "--out", "frames", "--nonsense"],
+            vec!["pack", "a.png", "--out", "frames", "--width", "0"],
+            vec!["pack", "a.png", "--out", "frames", "--width", "wide"],
+            vec!["pack", "a.png", "b.png", "--out", "frames"],
+        ] {
+            let refused = PackArgs::from(words.iter().map(|word| word.to_string()));
+            assert!(refused.is_err(), "{words:?}");
         }
     }
 }

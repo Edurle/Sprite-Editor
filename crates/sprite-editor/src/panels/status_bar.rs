@@ -1,4 +1,5 @@
-//! The bar across the bottom: the sheet, the pixel under the cursor, the indexed mode, the zoom, the slices.
+//! The bar across the bottom: the sheet, whether it is saved, the pixel under the cursor, the indexed mode, the
+//! zoom, the slices.
 
 use ely_core::{
     primitives::IconName,
@@ -22,6 +23,14 @@ pub fn view(readout: &Readout, cx: &mut Context<Editor>) -> impl IntoElement {
         .clone()
         .unwrap_or_else(|| i18n::text(cx, "status.no_image"));
     bar = bar.left(StatusBarItem::new("status-file").icon(IconName::Image).label(file));
+    // Until it is saved, that anything stands otherwise than when it was.
+    if readout.unsaved {
+        bar = bar.left(
+            StatusBarItem::new("status-unsaved")
+                .icon(IconName::Circle)
+                .label(i18n::text(cx, "status.unsaved")),
+        );
+    }
     if let Some((w, h)) = readout.size {
         bar = bar.left(
             StatusBarItem::new("status-size").label(i18n::text_with(

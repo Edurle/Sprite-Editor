@@ -3,15 +3,14 @@
 
 use ely_core::{
     buttons::{Button, ButtonVariant, IconButton},
-    forms::{Input, NumberInput, Switch, TextInput},
+    forms::{Input, NumberInput, TextInput},
     layout::{Panel, h_stack, v_stack},
-    primitives::IconName,
+    primitives::{IconName, Tooltip},
     theme::ControlSize,
-    typography::Caption,
 };
-use gpui::{AnyElement, Context, Entity, IntoElement, ParentElement, SharedString, Styled, div};
+use gpui::{AnyElement, Context, Entity, IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
 
-use super::{clicked, clicked_in, to_editor};
+use super::{clicked, clicked_in, clicked_value, to_editor};
 use crate::{app::Editor, i18n};
 
 /// What the panel shows.
@@ -24,6 +23,9 @@ pub struct Shown<'a> {
     /// How long the whole animation takes, and the moment on show.
     pub total_ms: u32,
     pub ms: u32,
+    /// How far the frame of the moment on show is carried from where it would stand with no offset: right and
+    /// down.
+    pub offset: (i32, i32),
     pub repeat: bool,
     pub playing: bool,
     /// Whether the animation can be written just now: nothing is being written.
@@ -31,6 +33,9 @@ pub struct Shown<'a> {
 }
 
 /// The animation panel, showing `shown`.
+///
+/// The column it stands in is full to its last pixel, the timeline above taking what is left: every row here is
+/// a row the timeline goes without, so there are as few as can be, each as short as it can be.
 pub fn view(shown: &Shown, cx: &mut Context<Editor>) -> impl IntoElement {
     let (first, back, play, on, last) = (
         clicked(cx, Editor::first_moment),
@@ -39,20 +44,22 @@ pub fn view(shown: &Shown, cx: &mut Context<Editor>) -> impl IntoElement {
         clicked(cx, Editor::next_moment),
         clicked(cx, Editor::last_moment),
     );
-    let (earlier, later) = (
+    let (earlier, later, repeating) = (
         clicked(cx, Editor::earlier_moment),
         clicked(cx, Editor::later_moment),
+        clicked_value(cx, Editor::set_repeating),
     );
-    let at = shown.at;
-    let count = shown.count;
+    let (at, count, repeats) = (shown.at, shown.count, shown.repeat);
     let body = v_stack()
-        .gap_2()
+        .gap_1p5()
         .p_3()
         .child(field(
             "animation-name",
             i18n::text(cx, "anim.name"),
             Input::new(shown.name).size(ControlSize::Sm),
         ))
+        // The way through it, and at the end whether the first moment follows the last: a toggle, marked
+        // while on.
         .child(
             h_stack()
                 .gap_1()
@@ -99,31 +106,18 @@ pub fn view(shown: &Shown, cx: &mut Context<Editor>) -> impl IntoElement {
                         .tooltip(i18n::text(cx, "anim.last"))
                         .size(ControlSize::Sm)
                         .on_click(last),
+                ))
+                .child(wrap(
+                    IconButton::new("animation-repeat", IconName::Repeat)
+                        .tooltip(i18n::text(cx, "anim.repeat"))
+                        .variant(if repeats {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .size(ControlSize::Sm)
+                        .on_click(move |event, window, cx| repeating(!repeats, event, window, cx)),
                 )),
-        )
-        .child(
-            h_stack()
-                .justify_between()
-                .items_center()
-                .child(
-                    h_stack()
-                        .gap_3()
-                        .child(Caption::new(i18n::text_with(
-                            cx,
-                            "anim.position",
-                            &[("at", &(at + 1).to_string()), ("n", &count.to_string())],
-                        )))
-                        .child(Caption::new(i18n::text_with(
-                            cx,
-                            "anim.length",
-                            &[("ms", &shown.total_ms.to_string())],
-                        ))),
-                )
-                .child(
-                    Switch::new("animation-repeat", shown.repeat)
-                        .label(i18n::text(cx, "anim.repeat"))
-                        .on_change(to_editor(cx, Editor::set_repeating)),
-                ),
         )
         .child(field(
             "animation-ms",
@@ -136,6 +130,29 @@ pub fn view(shown: &Shown, cx: &mut Context<Editor>) -> impl IntoElement {
                 .size(ControlSize::Sm)
                 .on_commit(to_editor(cx, Editor::set_moment_ms)),
         ))
+        // How far the frame of the moment on show is carried from where it would stand: right and down. Two
+        // numbers in one row, with no labels over them: each says what it is while the pointer is over it.
+        .child(
+            h_stack()
+                .w_full()
+                .gap_2()
+                .child(wrap(offset(
+                    "animation-offset-x",
+                    "X",
+                    "anim.offset_x",
+                    shown.offset.0,
+                    Editor::set_offset_x,
+                    cx,
+                )))
+                .child(wrap(offset(
+                    "animation-offset-y",
+                    "Y",
+                    "anim.offset_y",
+                    shown.offset.1,
+                    Editor::set_offset_y,
+                    cx,
+                ))),
+        )
         .child(pair(
             Button::new("animation-earlier", i18n::text(cx, "anim.earlier"))
                 .icon(IconName::ArrowLeft)
@@ -173,9 +190,38 @@ pub fn view(shown: &Shown, cx: &mut Context<Editor>) -> impl IntoElement {
                 .disabled(!shown.can_save)
                 .on_click(clicked_in(cx, Editor::save_strip)),
         ));
-    Panel::new(i18n::text(cx, "anim.panel"))
-        .flex_none()
-        .child(body)
+    // The title says how long the whole takes, which the panel's rows have no room to say.
+    Panel::new(i18n::text_with(
+        cx,
+        "anim.panel",
+        &[("ms", &shown.total_ms.to_string())],
+    ))
+    .flex_none()
+    .child(body)
+}
+
+/// One of the two offsets of the frame on show: a number from -255 to 255 with `axis` before it, and what
+/// `tip` says while the pointer is over it.
+fn offset(
+    id: &'static str,
+    axis: &'static str,
+    tip: &'static str,
+    value: i32,
+    what: fn(&mut Editor, f64, &mut Context<Editor>),
+    cx: &mut Context<Editor>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .tooltip(Tooltip::text(i18n::text(cx, tip)))
+        .child(
+            NumberInput::new(id, f64::from(value))
+                .range(-255.0, 255.0)
+                .step(1.0)
+                .precision(0)
+                .prefix(axis)
+                .size(ControlSize::Sm)
+                .on_commit(to_editor(cx, what)),
+        )
 }
 
 /// A thing with its share of the width.

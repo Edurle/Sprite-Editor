@@ -1,7 +1,13 @@
 //! The open sheet as the editor changes it: its slices, the frames made of it, the animations made of them, which
 //! slices are selected, the palette its colours are kept to, and the way back.
 
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use anyhow::{Context as _, Result, bail};
 
@@ -27,6 +33,11 @@ const UNDO_BYTES: usize = 256 << 20;
 
 /// Undo keeps a layer's pixels in blocks this large, on each side.
 const BLOCK: i32 = 32;
+
+/// The last number given to a frame anywhere in one run of the editor. No two frames in it share a number,
+/// whichever document each stands in: a cache that knows a frame by its place and its number, as the lists'
+/// thumbnails do, never mistakes a frame of one sheet for a frame of another at the same place.
+static VERSIONS: AtomicU64 = AtomicU64::new(0);
 
 /// The slices of one sheet as they stand, the frames made of it, and the steps back to how they stood before.
 pub struct Document {
@@ -71,8 +82,6 @@ pub struct Document {
     below: u64,
     /// How many steps have been made: the next takes the number after, and no two steps share one.
     made: u64,
-    /// The last number given a frame whose pixels or size changed.
-    version: u64,
     /// The box of key colour of each slice, counted from the slice's corner, once asked for.
     key_boxes: RefCell<Vec<Option<Option<Rect>>>>,
 }
@@ -314,6 +323,11 @@ impl Touch {
     }
 }
 
+/// A number no frame has had, for one whose pixels or size changed.
+fn fresh_version() -> u64 {
+    VERSIONS.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// The pixels of `rect` of a `w`-pixel-wide image: BGRA, a row at a time.
 fn read(pixels: &[u8], w: i32, rect: Rect) -> Vec<u8> {
     let mut out = Vec::with_capacity((rect.area() * 4) as usize);
@@ -413,7 +427,6 @@ impl Document {
             saved: 0,
             below: 0,
             made: 0,
-            version: 0,
             key_boxes: RefCell::new(Vec::new()),
         }
     }
@@ -445,7 +458,7 @@ impl Document {
         let mut document = Self::new(source, background, params, run);
         document.selection = selection;
         for mut frame in frames {
-            frame.version = document.fresh_version();
+            frame.version = fresh_version();
             document.frames.push(frame);
         }
         document.animations = animations;
@@ -454,10 +467,24 @@ impl Document {
         document
     }
 
+    /// Ends the step under way, keeping it among those to undo when it changed anything. A step goes on until
+    /// the next begins, so that many edits are one step; this makes what stands now one step's work, as a file
+    /// written of it would hold, and nothing more.
+    pub fn settle(&mut self) {
+        self.close();
+    }
+
     /// Notes that the document stands as its file holds it. A document stands so when it is made, and again
     /// when every step made since is undone.
     pub fn saved(&mut self) {
-        self.saved = self.standing();
+        let standing = self.standing();
+        self.saved_at(standing);
+    }
+
+    /// Notes that the document stood as its file holds it at `standing`, a place [`Self::standing`] gave: for
+    /// a file written of it since, while other steps were made.
+    pub fn saved_at(&mut self, standing: u64) {
+        self.saved = standing;
     }
 
     /// Whether anything stands otherwise than when the document was last noted as saved: the steps come to
@@ -471,8 +498,9 @@ impl Document {
     }
 
     /// Where the document stands in its steps: the number of the last one still to undo, or of the last one let
-    /// go when none is left, or of none at all.
-    fn standing(&self) -> u64 {
+    /// go when none is left, or of none at all. Another place is another state of the document, unless a step is
+    /// under way; see [`Self::unsaved`].
+    pub fn standing(&self) -> u64 {
         self.undo.last().map_or(self.below, |step| step.number)
     }
 
@@ -655,8 +683,7 @@ impl Document {
                         write(&mut pixels.bgra, w, rect, &block.before);
                         dirty = dirty.union(rect);
                     }
-                    self.version += 1;
-                    self.frames[frame].version = self.version;
+                    self.frames[frame].version = fresh_version();
                     back.push(Change::Pixels {
                         frame,
                         layer,
@@ -684,16 +711,14 @@ impl Document {
                         }
                         (Some(put), None) if index <= self.frames.len() => {
                             self.frames.insert(index, *put);
-                            self.version += 1;
-                            self.frames[index].version = self.version;
+                            self.frames[index].version = fresh_version();
                             dirty = dirty.union(self.frames[index].rect());
                             (Some(self.frames[index].clone()), None)
                         }
                         // The frame was changed: what it was goes back over what it is.
                         (Some(put), Some(_)) if index < self.frames.len() => {
                             let was = std::mem::replace(&mut self.frames[index], *put);
-                            self.version += 1;
-                            self.frames[index].version = self.version;
+                            self.frames[index].version = fresh_version();
                             // What stood and what stands: they may not be one size.
                             dirty = dirty.union(was.rect()).union(self.frames[index].rect());
                             (Some(self.frames[index].clone()), Some(was))
@@ -783,12 +808,6 @@ impl Document {
         self.dirty
     }
 
-    /// A number no frame has had yet, for one whose pixels or size changed.
-    fn fresh_version(&mut self) -> u64 {
-        self.version += 1;
-        self.version
-    }
-
     /// Notes for the step under way that the frame at `index` is about to change as a whole or to go: what
     /// stands there is kept, whole. Pixels of it the step wrote already count as it stood before the step.
     fn frame_changing(&mut self, index: usize) {
@@ -845,7 +864,6 @@ impl Document {
             frames,
             pending,
             dirty,
-            version,
             palette,
             indexed,
             ..
@@ -875,8 +893,7 @@ impl Document {
         let kept: Option<Vec<Rect>> = touch.as_ref().map(|touch| touch.kept_at().collect());
         *dirty = touched;
         if !touched.is_empty() {
-            *version += 1;
-            frame.version = *version;
+            frame.version = fresh_version();
         }
         if *indexed && let Some(palette) = palette.as_ref() {
             let mut edit_of = Edit {
@@ -1235,7 +1252,7 @@ impl Document {
         }
         let index = self.frames.len();
         self.frame_changing(index);
-        frame.version = self.fresh_version();
+        frame.version = fresh_version();
         self.dirty = Rect::new(0, 0, frame.w, frame.h);
         self.frames.push(frame);
         index
@@ -1459,7 +1476,7 @@ impl Document {
             return Rect::default();
         };
         let mut after = before.rotated(turns);
-        after.version = self.fresh_version();
+        after.version = fresh_version();
         self.frame_changing(frame);
         self.dirty = after.rect();
         self.frames[frame] = after;

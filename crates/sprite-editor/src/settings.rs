@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n;
 
+/// How many files are remembered as recently open.
+pub const RECENT: usize = 10;
+
 /// The settings file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -17,6 +20,18 @@ pub struct Settings {
     pub last_dir: Option<PathBuf>,
     /// The last window size, width and height in points.
     pub window: Option<(f32, f32)>,
+    /// The files opened last, sheets and projects alike, the most recent first; [`RECENT`] at most.
+    pub recent: Vec<PathBuf>,
+}
+
+impl Settings {
+    /// Puts `path` first among the recent files, wherever it stood among them, and lets the oldest go past
+    /// [`RECENT`].
+    pub fn remember(&mut self, path: &Path) {
+        self.recent.retain(|seen| seen != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(RECENT);
+    }
 }
 
 impl Settings {
@@ -80,7 +95,7 @@ mod tests {
         sync::atomic::{AtomicU32, Ordering},
     };
 
-    use super::Settings;
+    use super::{RECENT, Settings};
 
     /// A path for a scratch file; each call gives a new name.
     fn scratch() -> PathBuf {
@@ -96,6 +111,7 @@ mod tests {
             locale: Some("zh-CN".into()),
             last_dir: Some(PathBuf::from("/tmp/sheets")),
             window: Some((1280.0, 800.0)),
+            recent: vec![PathBuf::from("/tmp/sheets/one.sprite"), PathBuf::from("/tmp/a.png")],
         };
         settings.save_to(&path).expect("save");
         assert_eq!(Settings::load_from(&path), settings);
@@ -108,6 +124,30 @@ mod tests {
         assert_eq!(Settings::load_from(&path), Settings::default());
         std::fs::write(&path, "{\"locale\": 42,").expect("write");
         assert_eq!(Settings::load_from(&path), Settings::default());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_recent_files_are_the_newest_first_once_each_and_ten_at_most() {
+        let mut settings = Settings::default();
+        let file = |n: usize| PathBuf::from(format!("/tmp/sheets/{n}.png"));
+        for n in 0..12 {
+            settings.remember(&file(n));
+        }
+        assert_eq!(settings.recent.len(), RECENT);
+        assert_eq!(settings.recent[0], file(11), "the newest first");
+        assert_eq!(settings.recent[RECENT - 1], file(2), "the two oldest are let go");
+        // Opened again, a file comes to the front and stands there once.
+        settings.remember(&file(4));
+        assert_eq!(settings.recent[0], file(4));
+        assert_eq!(settings.recent.iter().filter(|seen| **seen == file(4)).count(), 1);
+        assert_eq!(settings.recent.len(), RECENT);
+        // A file written before there were recent files still reads.
+        let path = scratch();
+        std::fs::write(&path, r#"{"locale": "en-US"}"#).expect("write");
+        let read = Settings::load_from(&path);
+        assert_eq!(read.locale.as_deref(), Some("en-US"));
+        assert!(read.recent.is_empty());
         let _ = std::fs::remove_file(path);
     }
 

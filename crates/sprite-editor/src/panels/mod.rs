@@ -70,6 +70,17 @@ pub fn clicked_in(
     }
 }
 
+/// The same for a menu item, or anything that gives the window and the app, whose click needs the window.
+pub fn tapped_in(
+    cx: &mut Context<Editor>,
+    what: fn(&mut Editor, &mut Window, &mut Context<Editor>),
+) -> impl Fn(&mut Window, &mut App) + 'static {
+    let editor = cx.weak_entity();
+    move |window, cx| {
+        let _ = editor.update(cx, |editor, cx| what(editor, window, cx));
+    }
+}
+
 /// The same for a control that reports a click and gives the window and the app, as a menu item does.
 pub fn tapped(
     cx: &mut Context<Editor>,

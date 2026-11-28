@@ -1,20 +1,27 @@
 //! The panel that says how the slices are written out, and writes them.
 
+use std::rc::Rc;
+
 use ely_core::{
-    buttons::Button,
+    buttons::{Button, ButtonVariant, IconButton},
     forms::{Choice, Input, RadioGroup, TextInput},
     layout::{Panel, h_stack, v_stack},
+    menus::{Menu, MenuItem, menu_under},
     primitives::IconName,
     theme::ControlSize,
     typography::Ellipsis,
 };
 use gpui::{
-    AnyElement, Context, Entity, IntoElement, ParentElement, SharedString, Styled, div, prelude::*,
+    AnyElement, App, ClickEvent, Context, ElementId, Entity, IntoElement, ParentElement, SharedString, Styled,
+    Window, div, prelude::*,
 };
 use sprite_core::FrameSize;
 
 use super::{clicked_in, to_editor};
 use crate::{app::Editor, i18n};
+
+/// The widths an atlas can be packed to, from the chevron by the button that packs one.
+const WIDTHS: [u16; 5] = [256, 512, 1024, 2048, 4096];
 
 /// What the panel shows.
 pub struct Shown {
@@ -32,12 +39,17 @@ pub struct Shown {
     pub dir: Option<SharedString>,
     /// Whether there is something to write and it can be.
     pub ready: bool,
+    /// How wide an atlas is packed.
+    pub atlas: i32,
+    /// Whether the frames can be packed just now: there are some, and nothing is being written.
+    pub pack: bool,
 }
 
 /// The export panel, showing `shown`; `template` is the field the file names are written by.
 pub fn view(
     shown: &Shown,
     template: &Entity<TextInput>,
+    window: &mut Window,
     cx: &mut Context<Editor>,
 ) -> impl IntoElement {
     let size = {
@@ -88,16 +100,24 @@ pub fn view(
                         .on_click(clicked_in(cx, Editor::choose_folder)),
                 ),
         ))
+        // The slices written out, and beside them the frames packed into one atlas. Both go to the folder above,
+        // and take as little room as one button: a row more here is a row less for the list of slices.
         .child(
-            Button::new(
-                "export-run",
-                i18n::text_with(cx, "export.button", &[("n", &shown.slices.to_string())]),
-            )
-            .primary()
-            .size(ControlSize::Sm)
-            .full_width()
-            .disabled(!shown.ready)
-            .on_click(clicked_in(cx, Editor::export)),
+            h_stack()
+                .flex_1()
+                .gap_2()
+                .child(wrap(
+                    Button::new(
+                        "export-run",
+                        i18n::text_with(cx, "export.button", &[("n", &shown.slices.to_string())]),
+                    )
+                    .primary()
+                    .size(ControlSize::Sm)
+                    .full_width()
+                    .disabled(!shown.ready)
+                    .on_click(clicked_in(cx, Editor::export)),
+                ))
+                .child(packing(shown, window, cx)),
         )
         // The frames go to the same folder, by their names.
         .when(shown.frame, |body| {
@@ -133,4 +153,52 @@ fn field(id: &'static str, label: SharedString, control: impl IntoElement) -> An
     ely_core::forms::FormField::new((gpui::ElementId::from(id), "field"), label)
         .child(control)
         .into_any_element()
+}
+
+/// A thing with its share of the width.
+fn wrap(thing: impl IntoElement) -> gpui::Div {
+    div().flex_1().min_w_0().child(thing)
+}
+
+/// The frames packed into an atlas, as wide as the chevron beside the button lets one choose.
+fn packing(shown: &Shown, window: &mut Window, cx: &mut Context<Editor>) -> AnyElement {
+    let editor = cx.weak_entity();
+    let widths = WIDTHS.into_iter().map(move |width| {
+        let editor = editor.clone();
+        MenuItem::radio(width.to_string(), i32::from(width) == shown.atlas).on_click(
+            move |_, cx| {
+                let _ = editor.update(cx, |editor, cx| editor.set_atlas_width(f64::from(width), cx));
+            },
+        )
+    });
+    let menu = Menu::new().group(i18n::text(cx, "export.atlas_width"), widths);
+    let (tip, pack) = (i18n::text(cx, "export.atlas_width"), clicked_in(cx, Editor::pack));
+    let said = i18n::text_with(cx, "export.pack", &[("n", &shown.frames.to_string())]);
+    menu_under(
+        ElementId::from("export-pack"),
+        &menu,
+        |click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>| {
+            h_stack()
+                .gap_1()
+                .child(
+                    Button::new("export-pack-run", said)
+                    .icon(IconName::Package)
+                    .size(ControlSize::Sm)
+                    .full_width()
+                    .disabled(!shown.pack)
+                    .on_click(pack),
+                )
+                .child(
+                    IconButton::new("export-pack-width", IconName::ChevronDown)
+                        .tooltip(tip)
+                        .variant(ButtonVariant::Outline)
+                        .size(ControlSize::Sm)
+                        .on_click(move |event, window, cx| click(event, window, cx)),
+                )
+                .into_any_element()
+        },
+        window,
+        cx,
+    )
+    .into_any_element()
 }

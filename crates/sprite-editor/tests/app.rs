@@ -6,22 +6,28 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
-use ely_core::theme::ActiveTheme;
+use ely_core::{primitives::Severity, theme::ActiveTheme};
 use gpui::{
     Context, point, px, CursorStyle, Decorations, Entity, ExternalPaths, FileDropEvent, Modifiers,
     MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, Tiling,
     VisualTestContext,
 };
-use sprite_core::{Colour, Rect, Skin, Viewport, animation::Animation, export};
+use sprite_core::{
+    Colour, ExportOptions, FrameSize, Rect, SheetImage, Skin, Viewport, animation::Animation, export, pack,
+    project,
+};
 use sprite_editor::{
-    app::{Editor, List, Operation, PlayReport, ReelForm, Scope},
+    app::{Editor, List, Opened, Operation, PlayReport, ReelForm, Scope},
     args::Args,
     canvas::{Canvas, Tool},
     i18n,
-    panels::columns::Side,
+    panels::{columns::Side, thumbs::Thumbs},
 };
 use sprite_core::{palette::Source, reel};
 
@@ -3190,3 +3196,510 @@ fn the_fill_takes_the_colours_near_where_it_starts_within_the_tolerance(cx: &mut
     assert_eq!(shown_pixels(&editor, cx), frame_shown(&editor, cx), "the canvas shows what was filled");
 }
 
+/// An editor with `walked()` open, a stroke on the first frame so that it shows something of its own, and the
+/// third moment of the animation carried three right and two up.
+fn kept_open<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+) -> (Entity<Editor>, &'a mut VisualTestContext) {
+    let (editor, cx) = walked(cx, name, 8.0);
+    cx.cx.update(|cx| {
+        let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+        doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.line(0, (1, 1), (5, 1), RED, None);
+            doc.checkpoint();
+            doc.set_moment_offset(0, 2, 3, -2).expect("carried");
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    draw(cx);
+    (editor, cx)
+}
+
+/// How `doc` would be kept, with its sheet called as the editor has it and its pictures written as the editor
+/// writes them.
+fn kept(editor: &Entity<Editor>, cx: &mut VisualTestContext, size: FrameSize) -> project::Plan {
+    cx.cx.update(|cx| {
+        let (sheet, typed) = editor.read_with(cx, |editor, cx| {
+            (
+                editor.sheet().clone(),
+                editor.template().read(cx).text().to_string(),
+            )
+        });
+        editor.read_with(cx, |editor, cx| {
+            project::Plan::of(
+                editor.doc().read(cx),
+                export::SheetName {
+                    file: &sheet.0,
+                    stem: &sheet.1,
+                },
+                &ExportOptions {
+                    size,
+                    template: typed,
+                },
+            )
+        })
+    })
+}
+
+/// What the status bar and the toolbar are told: what is open, the recent files, and whether it is saved.
+fn standing(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> (Option<Opened>, Vec<PathBuf>, bool) {
+    editor.read_with(cx, |editor, cx| {
+        (
+            editor.opened().cloned(),
+            editor.recent().to_vec(),
+            editor.doc().read(cx).unsaved(),
+        )
+    })
+}
+
+/// The toasts on show, oldest first: what each says, and how severe.
+fn toasts(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<(String, Option<Severity>)> {
+    let toaster = editor.read_with(cx, |editor, _| editor.toaster().clone());
+    toaster.read_with(cx, |toaster, _| {
+        toaster
+            .shown()
+            .into_iter()
+            .map(|(said, how)| (said.to_string(), how))
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn a_project_is_saved_and_opens_again_with_everything_as_it_stood(cx: &mut TestAppContext) {
+    let (editor, cx) = kept_open(cx, "kept.png");
+    // Pictures cut to what each holds, and a template of the user's own: kept with the rest.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.set_trim(true, cx)));
+    let typed = "{stem}_{index:03}";
+    cx.cx.update(|cx| {
+        editor.read_with(cx, |editor, _| editor.template().clone()).update(cx, |input, cx| {
+            input.set_text(typed, cx)
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    let before = kept(&editor, cx, FrameSize::Trim);
+    let path = scratch("kept.sprite");
+
+    // Saved without asking: the file is a project, it is the one open, it is the file opened last, and the
+    // document stands as saved.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_to(path.clone(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    let bytes = std::fs::read(&path).expect("the file");
+    assert!(project::is_project(&bytes), "a project by its bytes");
+    // The project is the file opened last, after the sheet it was made of.
+    let sheet = standing(&editor, cx).1[1].clone();
+    assert!(sheet.ends_with("kept.png"), "{sheet:?}");
+    assert_eq!(
+        standing(&editor, cx),
+        (
+            Some(Opened::Project(path.clone())),
+            vec![path.clone(), sheet.clone()],
+            false
+        )
+    );
+    assert_eq!(
+        toasts(&editor, cx),
+        [(format!("Kept the project in {}", path.display()), Some(Severity::Success))]
+    );
+    // A change after that, and it is not saved: the status bar says so.
+    tell(&editor, cx, |editor, cx| editor.duplicate_moment(cx));
+    assert_eq!(moments_of(&editor, cx, 0).len(), 5, "the change was made");
+    assert_eq!(
+        standing(&editor, cx),
+        (Some(Opened::Project(path.clone())), vec![path.clone(), sheet.clone()], true)
+    );
+    assert!(editor.read_with(cx, |editor, cx| editor.readout(cx).unsaved));
+    // Taken back, it is saved again.
+    step_back(&editor, cx);
+    assert!(!standing(&editor, cx).2);
+
+    // Opened again, as the toolbar's list or a drop would: the sheet is on screen and whole, nothing is on show
+    // in its place, and the document is the one that was kept, field by field and pixel by pixel.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.open_path(path.clone(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        standing(&editor, cx),
+        (
+            Some(Opened::Project(path.clone())),
+            vec![path.clone(), sheet.clone()],
+            false
+        )
+    );
+    assert_eq!(
+        editor.read_with(cx, |editor, cx| {
+            (
+                editor.is_settled(cx),
+                editor.frame(),
+                editor.animation(),
+                editor.doc().read(cx).animations[0].moments[2].offset,
+            )
+        }),
+        (true, None, None, (3, -2))
+    );
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)));
+    assert_eq!(
+        cx.cx.update(|cx| editor.read_with(cx, |editor, cx| editor.template().read(cx).text().to_string())),
+        typed
+    );
+    assert_eq!(kept(&editor, cx, FrameSize::Trim), before, "everything as it stood");
+    // The animation shows again from its stage, with the third moment where it was carried to. Its frame, the
+    // turned one, stands at (1, 0) of a 10 x 10 stage; carried to (4, -2), two rows above the stage and two
+    // columns past it, and the stage grows both ways.
+    tell(&editor, cx, |editor, cx| editor.show_animation(0, cx));
+    at_moment(&editor, cx, 2);
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((12, 12)), "the stage grew to hold it");
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 2, None));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[gpui::test]
+fn ctrl_s_asks_where_to_keep_a_sheet_once_and_keeps_a_project_where_it_is(cx: &mut TestAppContext) {
+    let (editor, cx) = cut_open(cx, "keys.png");
+    let keep = scratch("keys.sprite");
+    // The key asks where; the dialog is answered with the path.
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+    let chosen = keep.clone();
+    cx.simulate_new_path_selection(move |_| Some(chosen.clone()));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert!(keep.exists(), "saved where the dialog said");
+    assert_eq!(standing(&editor, cx).0, Some(Opened::Project(keep.clone())));
+    // A name with no extension of its own gets the project's.
+    assert_eq!(keep.extension().and_then(|e| e.to_str()), Some("sprite"));
+
+    // A change, and Ctrl+S again: nothing is asked, and the file holds the change.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.delete_selected(cx)));
+    cx.cx.update(|cx| {
+        let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+        doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.select([1]);
+            doc.checkpoint();
+            doc.delete_selection();
+            cx.notify();
+        })
+    });
+    assert!(standing(&editor, cx).2, "not saved after the change");
+    let was = std::fs::read(&keep).expect("the file");
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert!(!standing(&editor, cx).2, "saved again, where it is");
+    let now = std::fs::read(&keep).expect("the file");
+    assert_ne!(was, now, "the file was written again");
+    let opened = project::read(&now).expect("a project");
+    assert_eq!(opened.document.slices.len(), 2, "the slice deleted is gone from the file");
+    // The sheet and its project are two files in the list, the project the nearer.
+    assert_eq!(standing(&editor, cx).1.len(), 2);
+
+    // Ctrl+Shift+S asks where, though a project is open: a second file, and that one is open now.
+    let again = scratch("again.sprite");
+    cx.simulate_keystrokes("ctrl-shift-s");
+    cx.run_until_parked();
+    let chosen = again.clone();
+    cx.simulate_new_path_selection(move |_| Some(chosen.clone()));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert!(again.exists());
+    // The list of files opened last: the new project, the one before it, and the sheet they were made of.
+    let sheet = standing(&editor, cx).1[2].clone();
+    assert!(sheet.ends_with("keys.png"), "{sheet:?}");
+    assert_eq!(
+        standing(&editor, cx),
+        (
+            Some(Opened::Project(again.clone())),
+            vec![again.clone(), keep.clone(), sheet],
+            false
+        )
+    );
+    let _ = std::fs::remove_file(keep);
+    let _ = std::fs::remove_file(again);
+}
+
+#[gpui::test]
+fn the_files_opened_last_stand_the_newest_first_and_open_again(cx: &mut TestAppContext) {
+    let (first, second) = (framed("recent-a.png"), framed("recent-b.png"));
+    let (editor, cx) = editor(cx, args(&first, Some(2.0)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(standing(&editor, cx).1, vec![first.clone()]);
+    // The first again changes nothing; another file comes to the front of it.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.open_path(first.clone(), cx)));
+    cx.run_until_parked();
+    assert_eq!(standing(&editor, cx).1, vec![first.clone()]);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.open_path(second.clone(), cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(standing(&editor, cx).1, vec![second.clone(), first.clone()]);
+    // A file that is not there says so, and stands in no list.
+    let gone = scratch("gone.sprite");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.open_path(gone.clone(), cx)));
+    cx.run_until_parked();
+    assert_eq!(standing(&editor, cx).1, vec![second.clone(), first.clone()], "the list stands");
+    let shown = toasts(&editor, cx);
+    assert_eq!(
+        shown.last().map(|(_, how)| *how),
+        Some(Some(Severity::Danger))
+    );
+    assert_eq!(
+        shown.last().map(|(said, _)| said.clone()),
+        Some(format!("There is no file at {}", gone.display()))
+    );
+    // Asked to be forgotten, they are.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.forget_recent(cx)));
+    assert!(standing(&editor, cx).1.is_empty());
+    let _ = std::fs::remove_dir_all(first.parent().unwrap());
+    let _ = std::fs::remove_dir_all(second.parent().unwrap());
+}
+
+#[gpui::test]
+fn an_offset_carries_the_frame_of_a_moment_and_the_stage_grows_to_hold_it(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "carried.png", 16.0);
+    let canvas = canvas(&editor, cx);
+    assert_eq!(shown(&canvas, cx).0, Some((10, 10)));
+    // The fields carry the frame of the moment on show three right and two up. The first frame stands at
+    // (0, 2) of a 10 x 10 stage; carried to (3, 0), three columns of it lie past the stage's right edge, and
+    // the stage grows that far.
+    tell(&editor, cx, |editor, cx| editor.set_offset_x(3.0, cx));
+    tell(&editor, cx, |editor, cx| editor.set_offset_y(-2.0, cx));
+    assert_eq!(on_show(&editor, cx), (Some(0), 0, Some(0)));
+    assert_eq!(editor.read_with(cx, |editor, cx| editor.offset(cx)), (3, -2));
+    assert_eq!(shown(&canvas, cx).0, Some((13, 10)));
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 0, None));
+    // The other moments show as they did, each where it stands.
+    at_moment(&editor, cx, 1);
+    assert_eq!(shown(&canvas, cx).0, Some((13, 10)));
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 1, None));
+
+    // The tools work in the frame's own pixels wherever it was carried to: the stage's (4, 1) is its (1, 1).
+    at_moment(&editor, cx, 0);
+    take(&editor, cx, Tool::Pencil);
+    paint_with(&editor, cx, RED);
+    click_pixel(&editor, cx, 4, 1);
+    assert_eq!(pixel(&frame_pixels(&editor, cx, 0), 10, 1, 1), RED.0);
+
+    // Ctrl with an arrow carries the moment on show a pixel that way, and with Shift ten.
+    cx.simulate_keystrokes("ctrl-right");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(editor.read_with(cx, |editor, cx| editor.offset(cx)), (4, -2));
+    cx.simulate_keystrokes("ctrl-shift-up");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(editor.read_with(cx, |editor, cx| editor.offset(cx)), (4, -12));
+    // Carried four right and twelve up from (0, 2): to (4, -10), ten rows above the stage and four columns
+    // past it, and the stage grows both ways.
+    assert_eq!(shown(&canvas, cx).0, Some((14, 20)), "grown to the right and above");
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 0, None));
+    // Each carrying is a step, and each goes back.
+    step_back(&editor, cx);
+    assert_eq!(editor.read_with(cx, |editor, cx| editor.offset(cx)), (4, -2));
+    step_back(&editor, cx);
+    assert_eq!(editor.read_with(cx, |editor, cx| editor.offset(cx)), (3, -2));
+    assert_eq!(shown(&canvas, cx).0, Some((13, 10)));
+
+    // As far as a frame is carried: no further, and asking for more is no step.
+    tell(&editor, cx, |editor, cx| editor.set_offset_x(300.0, cx));
+    assert_eq!(editor.read_with(cx, |editor, cx| editor.offset(cx)), (255, -2));
+    cx.simulate_keystrokes("ctrl-right");
+    cx.run_until_parked();
+    assert_eq!(editor.read_with(cx, |editor, cx| editor.offset(cx)), (255, -2));
+    step_back(&editor, cx);
+    assert_eq!(editor.read_with(cx, |editor, cx| editor.offset(cx)), (3, -2), "the step before is the one taken back");
+    // With no animation on show, the keys carry nothing.
+    tell(&editor, cx, |editor, cx| editor.show_sheet(cx));
+    cx.simulate_keystrokes("ctrl-left");
+    cx.run_until_parked();
+    assert_eq!(
+        editor.read_with(cx, |editor, cx| editor.doc().read(cx).moment_offset(0, 0)),
+        Some((3, -2)),
+        "nothing is carried"
+    );
+    assert_eq!(shown(&canvas, cx).0, Some((50, 20)));
+}
+
+#[gpui::test]
+fn a_moment_dragged_onto_another_in_the_timeline_moves_there_as_one_step(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "dragged.png", 16.0);
+    assert_eq!(moments_of(&editor, cx, 0), [(0, 100), (1, 100), (2, 100), (1, 100)]);
+    let first = cx.debug_bounds("moment-0").expect("the first row is laid out");
+    let third = cx.debug_bounds("moment-2").expect("the third row is laid out");
+    assert!(first.origin.y < third.origin.y, "{first:?} above {third:?}");
+    // The first row is taken hold of and let go over the third: it takes the third's place, and the two it
+    // passed come a place nearer the front. The moment on show went with it.
+    let between = point(first.center().x, (first.center().y + third.center().y) / 2.0);
+    press(cx, MouseButton::Left, first.center());
+    move_along(cx, &[between, third.center()], Some(MouseButton::Left));
+    release(cx, MouseButton::Left, third.center());
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(moments_of(&editor, cx, 0), [(1, 100), (2, 100), (0, 100), (1, 100)]);
+    assert_eq!(on_show(&editor, cx), (Some(0), 2, Some(0)));
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 2, None), "the canvas follows");
+    // One step, and it goes back. The moment on show keeps its place in the timeline, as ever when the
+    // document changes under it: the third, showing the turned frame again.
+    step_back(&editor, cx);
+    assert_eq!(moments_of(&editor, cx, 0), [(0, 100), (1, 100), (2, 100), (1, 100)]);
+    assert_eq!(on_show(&editor, cx), (Some(0), 2, Some(2)));
+
+    // From the last place to the second: the moment on show stays put, and keeps its frame.
+    at_moment(&editor, cx, 1);
+    let second = cx.debug_bounds("moment-1").expect("the second row");
+    let last = cx.debug_bounds("moment-3").expect("the last row");
+    press(cx, MouseButton::Left, last.center());
+    move_along(
+        cx,
+        &[point(last.center().x, (last.center().y + second.center().y) / 2.0), second.center()],
+        Some(MouseButton::Left),
+    );
+    release(cx, MouseButton::Left, second.center());
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(moments_of(&editor, cx, 0), [(0, 100), (1, 100), (1, 100), (2, 100)]);
+    assert_eq!(on_show(&editor, cx), (Some(0), 2, Some(1)), "the moment on show is one place later now");
+    // Taken back, then let go over the row it came from: nothing moves, and no step is made, so the step
+    // taken back is still there to bring again.
+    step_back(&editor, cx);
+    assert_eq!(moments_of(&editor, cx, 0), [(0, 100), (1, 100), (2, 100), (1, 100)]);
+    let first = cx.debug_bounds("moment-0").expect("the first row");
+    press(cx, MouseButton::Left, first.center());
+    move_along(
+        cx,
+        &[point(first.center().x + px(2.0), first.center().y), first.center()],
+        Some(MouseButton::Left),
+    );
+    release(cx, MouseButton::Left, first.center());
+    cx.run_until_parked();
+    tell(&editor, cx, |editor, cx| editor.redo(cx));
+    assert_eq!(
+        moments_of(&editor, cx, 0),
+        [(0, 100), (1, 100), (1, 100), (2, 100)],
+        "the drag let go over its own row was no step"
+    );
+}
+
+#[gpui::test]
+fn a_frame_is_added_after_the_moment_on_show_for_as_long_and_is_shown(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "added.png", 16.0);
+    at_moment(&editor, cx, 1);
+    // The third frame after the second moment, for as long as that one shows; it is on show.
+    tell(&editor, cx, |editor, cx| editor.add_frame_to_animation(2, cx));
+    assert_eq!(
+        moments_of(&editor, cx, 0),
+        [(0, 100), (1, 100), (2, 100), (2, 100), (1, 100)]
+    );
+    assert_eq!(on_show(&editor, cx), (Some(0), 2, Some(2)));
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((10, 10)));
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 2, None));
+    // One step: taken back, the animation is as it was, and the third place shows the turned frame again.
+    step_back(&editor, cx);
+    assert_eq!(moments_of(&editor, cx, 0), [(0, 100), (1, 100), (2, 100), (1, 100)]);
+    assert_eq!(on_show(&editor, cx), (Some(0), 2, Some(2)));
+    // At the last moment, the new one comes after it.
+    at_moment(&editor, cx, 3);
+    tell(&editor, cx, |editor, cx| editor.add_frame_to_animation(0, cx));
+    assert_eq!(moments_of(&editor, cx, 0), [(0, 100), (1, 100), (2, 100), (1, 100), (0, 100)]);
+    assert_eq!(on_show(&editor, cx), (Some(0), 4, Some(0)));
+    // With no animation on show, nothing comes of it.
+    tell(&editor, cx, |editor, cx| editor.show_sheet(cx));
+    tell(&editor, cx, |editor, cx| editor.add_frame_to_animation(1, cx));
+    assert_eq!(moments_of(&editor, cx, 0).len(), 5);
+}
+
+#[gpui::test]
+fn the_frames_are_packed_into_an_atlas_whose_file_cuts_them_back(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "packed.png", 8.0);
+    tell(&editor, cx, |editor, cx| editor.show_sheet(cx));
+    let dir = scratch("atlas");
+    std::fs::create_dir_all(&dir).expect("a folder");
+    // The atlas is named after the sheet, and as wide as asked: 1024 by default, the frames in a row along
+    // its top, the tallest first.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.pack_to(dir.clone(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(files(&dir), ["packed atlas.json", "packed atlas.png"]);
+    let atlas = SheetImage::load(&dir.join("packed atlas.png")).expect("the atlas");
+    assert_eq!((atlas.w, atlas.h), (1024, 10));
+    let index = pack::read(&std::fs::read(dir.join("packed atlas.json")).expect("the file")).expect("the index");
+    let cut = pack::cut(&atlas, &index).expect("cut back");
+    assert_eq!(cut.len(), 3);
+    let shown: Vec<export::Picture> = editor.read_with(cx, |editor, cx| {
+        editor.doc().read(cx).frames.iter().map(|frame| frame.picture()).collect()
+    });
+    assert_eq!(cut, shown, "every frame back as it stands");
+    assert_eq!(
+        toasts(&editor, cx),
+        [(format!("Packed 3 frames into an atlas 1024 × 10 in {}", dir.display()), Some(Severity::Success))]
+    );
+    // As wide as the chevron's smallest choice, and cut to what each frame shows: the ink of each, 4 x 4, in
+    // a row along the top.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| {
+        editor.set_atlas_width(256.0, cx);
+        editor.set_trim(true, cx);
+        editor.pack_to(dir.clone(), cx)
+    }));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    let atlas = SheetImage::load(&dir.join("packed atlas.png")).expect("the atlas");
+    assert_eq!((atlas.w, atlas.h), (256, 4));
+    let index = pack::read(&std::fs::read(dir.join("packed atlas.json")).expect("the file")).expect("the index");
+    assert_eq!(index.frames.iter().map(|frame| frame.source).collect::<Vec<_>>(), [(10, 8), (10, 8), (8, 10)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn a_thumbnail_never_stands_for_a_frame_of_another_sheet_at_the_same_place(cx: &mut TestAppContext) {
+    let first = framed("thumbs-a.png");
+    let second = framed("thumbs-b.png");
+    let (editor, cx) = editor(cx, args(&first, Some(2.0)));
+    cx.run_until_parked();
+    draw(cx);
+    // A frame of the first sheet, painted on so that its picture is its own.
+    cx.cx.update(|cx| {
+        let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+        doc.update(cx, |doc, _| {
+            let index = doc.add_frame(doc.frame_from_slice(0, "one".to_string()).expect("a frame"));
+            doc.line(index, (0, 0), (9, 7), RED, None);
+        })
+    });
+    // The document is one entity whose content gives way to each sheet, so what is read of the first is kept.
+    let mut thumbs = Thumbs::default();
+    let (first_number, of_first) = cx.update(|window, cx| {
+        let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+        let number = doc.read(cx).frames[0].version;
+        let image = thumbs.get(doc.read(cx), 0, (36, 36), window);
+        (number, image)
+    });
+    // The second sheet takes the first's place, and a frame is made at the same place in it: its number is
+    // another one's, so the thumbnail is cut again and is not the first sheet's.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.open_path(second.clone(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    cx.cx.update(|cx| {
+        let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+        doc.update(cx, |doc, cx| {
+            doc.add_frame(doc.frame_from_slice(0, "one".to_string()).expect("a frame"));
+            cx.notify();
+        })
+    });
+    let (second_number, of_second) = cx.update(|window, cx| {
+        let doc = editor.read_with(cx, |editor, _| editor.doc().clone());
+        let number = doc.read(cx).frames[0].version;
+        let image = thumbs.get(doc.read(cx), 0, (36, 36), window);
+        (number, image)
+    });
+    assert_ne!(first_number, second_number, "two frames, two numbers");
+    assert!(
+        !Arc::ptr_eq(&of_first, &of_second),
+        "two frames of two sheets, two thumbnails"
+    );
+    let _ = std::fs::remove_dir_all(first.parent().unwrap());
+    let _ = std::fs::remove_dir_all(second.parent().unwrap());
+}

@@ -1,14 +1,24 @@
 //! The bar across the top.
 
+use std::{path::PathBuf, rc::Rc};
+
 use ely_core::{
     buttons::{Button, ButtonVariant, IconButton},
-    primitives::IconName,
+    menus::{Menu, MenuItem, menu_under},
+    primitives::{IconName, Tooltip},
     shell::{Toolbar, ToolbarGroup, ToolbarSeparator},
     theme::{ActiveTheme, ControlSize, TextSize},
 };
-use gpui::{Context, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui::{
+    App, ClickEvent, Context, ElementId, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
 
-use crate::{app::Editor, i18n};
+use crate::{
+    app::Editor,
+    i18n,
+    panels::{tapped, tapped_in},
+};
 
 /// What the toolbar shows, and whether it may act.
 pub struct Bar {
@@ -16,6 +26,12 @@ pub struct Bar {
     pub sheet: bool,
     /// Whether its slices are in, so that there is something to export.
     pub sliced: bool,
+    /// Whether a project file is open, so that saving goes to where it is.
+    pub project: bool,
+    /// Whether anything stands otherwise than when the document was last saved.
+    pub unsaved: bool,
+    /// The files opened last, the most recent first.
+    pub recent: Vec<PathBuf>,
     /// Whether a step is there to take back.
     pub undo: bool,
     /// Whether a step is there to bring back.
@@ -29,7 +45,10 @@ pub struct Bar {
 }
 
 /// The toolbar of the editor, showing `bar`.
-pub fn view(bar: &Bar, cx: &mut Context<Editor>) -> impl IntoElement {
+pub fn view(bar: &Bar, window: &mut Window, cx: &mut Context<Editor>) -> impl IntoElement {
+    // Each boxed as it is made: a view borrows the context until it is an element of its own.
+    let recent = recent(bar, window, cx).into_any_element();
+    let project = project(bar, window, cx).into_any_element();
     let theme = cx.theme();
     let (sheet, sliced) = (bar.sheet, bar.sliced);
 
@@ -44,6 +63,9 @@ pub fn view(bar: &Bar, cx: &mut Context<Editor>) -> impl IntoElement {
                 .size(ControlSize::Sm)
                 .on_click(cx.listener(|this, _, window, cx| this.prompt_open(window, cx))),
         )
+        .child(recent)
+        .child(ToolbarSeparator)
+        .child(project)
         .child(ToolbarSeparator)
         .child(
             Button::new("toolbar-export", i18n::text(cx, "toolbar.export"))
@@ -141,4 +163,121 @@ pub fn view(bar: &Bar, cx: &mut Context<Editor>) -> impl IntoElement {
                     this.toggle_language(window, cx)
                 })),
         )
+}
+
+/// A small button that opens `menu` under it. Marked while `marked`, as a tool in hand is.
+fn dropdown(
+    id: &'static str,
+    icon: IconName,
+    tooltip: SharedString,
+    marked: bool,
+    disabled: bool,
+    menu: Menu,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> gpui::Stateful<gpui::Div> {
+    let id = ElementId::from(id);
+    let (tip, button) = (
+        ElementId::from((id.clone(), "tip")),
+        ElementId::from((id.clone(), "button")),
+    );
+    menu_under(
+        id,
+        &menu,
+        |click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>| {
+            // The chevron says a menu opens; the tip says which.
+            div()
+                .id(tip)
+                .tooltip(Tooltip::text(tooltip))
+                .child(
+                    Button::new(button, "")
+                        .icon(icon)
+                        .trailing_icon(IconName::ChevronDown)
+                        .variant(if marked {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .size(ControlSize::Sm)
+                        .disabled(disabled)
+                        .on_click(move |event, window, cx| click(event, window, cx)),
+                )
+                .into_any_element()
+        },
+        window,
+        cx,
+    )
+}
+
+/// The files opened last, to open one of them again, and a way to forget them. Nothing to open while there is
+/// none.
+fn recent(
+    bar: &Bar,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> gpui::Stateful<gpui::Div> {
+    let editor = cx.weak_entity();
+    let mut menu = Menu::new();
+    for path in &bar.recent {
+        let name = path
+            .file_name()
+            .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+        let to = path.clone();
+        let editor = editor.clone();
+        menu = menu.item(
+            MenuItem::new(name)
+                .icon(IconName::FileImage)
+                .on_click(move |_, cx| {
+                    let _ = editor.update(cx, |editor, cx| editor.open_path(to.clone(), cx));
+                }),
+        );
+    }
+    if !bar.recent.is_empty() {
+        menu = menu.separator().item(
+            MenuItem::new(i18n::text(cx, "toolbar.recent_clear"))
+                .on_click(tapped(cx, Editor::forget_recent)),
+        );
+    }
+    dropdown(
+        "toolbar-recent",
+        IconName::History,
+        i18n::text(cx, "toolbar.recent"),
+        false,
+        bar.recent.is_empty(),
+        menu,
+        window,
+        cx,
+    )
+}
+
+/// Keeping what is open as a project: where it was kept last time or wherever is chosen, and choosing anew.
+/// Marked while anything stands otherwise than when it was last saved.
+fn project(
+    bar: &Bar,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) -> gpui::Stateful<gpui::Div> {
+    let menu = Menu::new()
+        .item(
+            MenuItem::new(i18n::text(cx, "toolbar.save"))
+                .icon(IconName::Save)
+                .keys(ely_core::secondary!("s"))
+                .on_click(tapped_in(cx, Editor::save)),
+        )
+        .item(
+            MenuItem::new(i18n::text(cx, "toolbar.save_as"))
+                .icon(IconName::Save)
+                .keys(ely_core::secondary!("shift-s"))
+                .on_click(tapped_in(cx, Editor::save_as)),
+        );
+    dropdown(
+        "toolbar-project",
+        IconName::Save,
+        i18n::text(cx, "toolbar.project"),
+        bar.unsaved,
+        !bar.sheet,
+        menu,
+        window,
+        cx,
+    )
 }

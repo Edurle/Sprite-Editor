@@ -5,8 +5,9 @@ use gpui::{actions, App, KeyBinding};
 actions!(
     sprite_editor,
     [
-        Open, Export, Undo, Redo, Delete, NudgeUp, NudgeDown, NudgeLeft, NudgeRight, NudgeUpFar,
-        NudgeDownFar, NudgeLeftFar, NudgeRightFar, NextSlice, PrevSlice, Deselect, ZoomIn, ZoomOut,
+        Open, Export, Save, SaveAs, Undo, Redo, Delete, NudgeUp, NudgeDown, NudgeLeft, NudgeRight, NudgeUpFar,
+        NudgeDownFar, NudgeLeftFar, NudgeRightFar, CarryUp, CarryDown, CarryLeft, CarryRight, CarryUpFar,
+        CarryDownFar, CarryLeftFar, CarryRightFar, NextSlice, PrevSlice, Deselect, ZoomIn, ZoomOut,
         ZoomActual, ZoomFit, ToolPencil, ToolEraser, ToolFill, ToolLine, ToolRectangle, ToolEllipse,
         ToolMarquee, ToolMove, ToolEyedropper, TogglePlay
     ]
@@ -15,11 +16,13 @@ actions!(
 /// The key context of the canvas: its keys work only while it has focus, so typing in a field never zooms or nudges.
 pub const CONTEXT: &str = "SpriteCanvas";
 
-/// Binds the keys. Open and Export work anywhere in the window; the rest need the canvas.
+/// Binds the keys. Open, Export, Save and SaveAs work anywhere in the window; the rest need the canvas.
 pub fn bind(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(ely_core::secondary!("o"), Open, None),
         KeyBinding::new(ely_core::secondary!("e"), Export, None),
+        KeyBinding::new(ely_core::secondary!("s"), Save, None),
+        KeyBinding::new(ely_core::secondary!("shift-s"), SaveAs, None),
     ]);
     bind_canvas(cx);
 }
@@ -60,5 +63,14 @@ pub fn bind_canvas(cx: &mut App) {
         KeyBinding::new("i", ToolEyedropper, Some(CONTEXT)),
         // The animation on show: P plays and pauses it.
         KeyBinding::new("p", TogglePlay, Some(CONTEXT)),
+        // The moment on show of an animation: Ctrl with an arrow carries its frame a pixel, with Shift ten.
+        KeyBinding::new("ctrl-up", CarryUp, Some(CONTEXT)),
+        KeyBinding::new("ctrl-down", CarryDown, Some(CONTEXT)),
+        KeyBinding::new("ctrl-left", CarryLeft, Some(CONTEXT)),
+        KeyBinding::new("ctrl-right", CarryRight, Some(CONTEXT)),
+        KeyBinding::new("ctrl-shift-up", CarryUpFar, Some(CONTEXT)),
+        KeyBinding::new("ctrl-shift-down", CarryDownFar, Some(CONTEXT)),
+        KeyBinding::new("ctrl-shift-left", CarryLeftFar, Some(CONTEXT)),
+        KeyBinding::new("ctrl-shift-right", CarryRightFar, Some(CONTEXT)),
     ]);
 }

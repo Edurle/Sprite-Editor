@@ -4,6 +4,7 @@ use ely_core::{
     buttons::{Button, ButtonVariant},
     forms::TextInput,
     layout::{Panel, ScrollArea, h_stack, v_stack},
+    menus::{Menu, MenuItem, SearchableMenu},
     primitives::IconName,
     theme::ControlSize,
 };
@@ -96,7 +97,7 @@ pub struct Right<'a> {
 /// operations stands under the swatches in the properties' place, and again there is no export: two panels
 /// under the list left the swatches no room at all in an 800-pixel window. The export is of the sheet and the
 /// frames, and has its panel in their tabs; Ctrl+E writes out from anywhere.
-pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
+pub fn right(given: Right<'_>, window: &mut Window, cx: &mut Context<Editor>) -> impl IntoElement {
     let (counts, selected, frame_shown) = {
         let doc = given.doc.read(cx);
         (
@@ -153,6 +154,7 @@ pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
             given.palette,
             selected,
             given.animation.is_some(),
+            given.doc,
             given.slices,
             given.frames,
             given.animations,
@@ -161,7 +163,7 @@ pub fn right(given: Right<'_>, cx: &mut Context<Editor>) -> impl IntoElement {
         ))
         .child(under);
     if given.animation.is_none() && given.list != List::Palette {
-        column = column.child(export_panel::view(given.export, given.template, cx));
+        column = column.child(export_panel::view(given.export, given.template, window, cx));
     }
     column
 }
@@ -174,6 +176,7 @@ fn listing(
     swatches: &palette::Shown,
     selected: usize,
     animated: bool,
+    doc: &Entity<Document>,
     slices: &Entity<SliceList>,
     frames: &Entity<FrameList>,
     animations: &Entity<AnimationList>,
@@ -233,16 +236,44 @@ fn listing(
     }
     let rows: AnyElement = if list == List::Animations {
         if animated {
-            // The timeline of the animation on show, and the way back to all of them.
+            // One row: the way back to all of them, and a menu that adds a frame after the moment on show. Every
+            // frame of the document is in it, found by its name. It takes no row more than the way back did,
+            // since each is a row the timeline goes without.
+            let editor = cx.weak_entity();
+            let mut frames = Menu::new();
+            for (index, frame) in doc.read(cx).frames.iter().enumerate() {
+                let editor = editor.clone();
+                frames = frames.item(
+                    MenuItem::new(frame.name.clone())
+                        .icon(IconName::Image)
+                        .on_click(move |_, cx| {
+                            let _ = editor.update(cx, |editor, cx| {
+                                editor.add_frame_to_animation(index, cx)
+                            });
+                        }),
+                );
+            }
             panel = panel.child(
-                div().p_2().child(
-                    Button::new("timeline-back", i18n::text(cx, "timeline.list"))
-                        .icon(IconName::ArrowLeft)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ControlSize::Sm)
-                        .full_width()
-                        .on_click(clicked(cx, Editor::show_animation_list)),
-                ),
+                h_stack()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    // The menu's button is a little taller than the one beside it; less room above and below
+                    // keeps the row the height it had, and the timeline its rows.
+                    .px_2()
+                    .py_1p5()
+                    .child(wrap(
+                        Button::new("timeline-back", i18n::text(cx, "timeline.list"))
+                            .icon(IconName::ArrowLeft)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ControlSize::Sm)
+                            .full_width()
+                            .on_click(clicked(cx, Editor::show_animation_list)),
+                    ))
+                    .child(
+                        SearchableMenu::new("timeline-add", i18n::text(cx, "anim.add"), frames)
+                            .placeholder(i18n::text(cx, "anim.add_placeholder")),
+                    ),
             );
             timeline.clone().into_any_element()
         } else {

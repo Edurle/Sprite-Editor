@@ -13,7 +13,9 @@ use sprite_core::{
     Background, Document, ExportOptions, FrameSize, SheetImage, SliceParams,
     colour::Colour,
     export,
+    pack,
     palette::Source,
+    project,
     rect::Rect,
 };
 
@@ -140,6 +142,200 @@ fn cut(sheet: &Path, extra: &[&str]) -> (PathBuf, String) {
     let output = program(&words);
     assert!(output.status.success(), "{}", said(&output));
     (out, said(&output))
+}
+
+/// Lays the frames of `from` into a fresh folder with these extra arguments; the folder and what the program
+/// said.
+fn lay(from: &Path, extra: &[&str]) -> (PathBuf, String) {
+    let out = folder("atlas");
+    let mut words = vec!["pack", from.to_str().unwrap(), "--out", out.to_str().unwrap()];
+    words.extend(extra.iter().copied());
+    let output = program(&words);
+    assert!(output.status.success(), "{}", said(&output));
+    (out, said(&output))
+}
+
+/// The test sheet as the editor cuts it on opening, with a frame of each slice named as an export names it.
+fn cut_up(sheet: &SheetImage) -> Document {
+    let background = Background::detect(sheet).expect("a background");
+    let mut document =
+        Document::sliced(Arc::new(sheet.clone()), background, SliceParams::default())
+            .expect("a document");
+    for index in 0..document.slices.len() {
+        let named = export::name_of(&document.slices, index, "{stem}_{index:04}", "hero")
+            .expect("a name");
+        let frame = document
+            .frame_from_slice(index, named)
+            .expect("a frame");
+        document.add_frame(frame);
+    }
+    document
+}
+
+/// What the same frames write through the core alone: an atlas `width` wide, each frame whole or cut to what it
+/// shows.
+fn core_atlas(width: i32, trim: bool) -> Vec<(String, Vec<u8>)> {
+    let document = cut_up(&sheet());
+    let plan = pack::Plan::of(
+        &document,
+        "hero",
+        width,
+        if trim { FrameSize::Trim } else { FrameSize::Keep },
+    )
+    .expect("a plan");
+    let dir = folder("core");
+    pack::write(&plan, &dir).expect("written out");
+    let written = bytes(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    written
+}
+
+#[test]
+fn pack_lays_the_frames_of_a_sheet_in_an_atlas_with_no_window() {
+    let sheet = sheet_file();
+    let (out, said) = lay(&sheet, &["--width", "300"]);
+    assert_eq!(files(&out), ["hero atlas.json", "hero atlas.png"]);
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("hero atlas.json")).expect("read")).expect("JSON");
+    assert_eq!(json["image"], "hero atlas.png");
+    // Three frames of 10 x 8 in a row along the top of an atlas 300 wide.
+    assert_eq!(json["size"], serde_json::json!([300, 8]));
+    let frames = json["frames"].as_array().expect("the frames");
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0], serde_json::json!({
+        "name": "hero_0001", "x": 0, "y": 0, "w": 10, "h": 8, "source": [10, 8], "offset": [0, 0]
+    }));
+    assert_eq!((frames[1]["x"].as_i64(), frames[2]["x"].as_i64()), (Some(10), Some(20)));
+    assert!(said.contains("3 frames packed into a 300 x 8 atlas"), "{said}");
+    assert!(said.contains("hero atlas.json"), "{said}");
+    let atlas = SheetImage::load(&out.join("hero atlas.png")).expect("the atlas");
+    assert_eq!((atlas.w, atlas.h), (300, 8));
+    // Read back by the file beside it, the frames are those of the sheet.
+    let index = pack::read(&std::fs::read(out.join("hero atlas.json")).expect("read")).expect("the index");
+    let back = pack::cut(&atlas, &index).expect("cut back");
+    let document = cut_up(&SheetImage::load(&sheet).expect("the sheet"));
+    for (back, frame) in back.iter().zip(&document.frames) {
+        assert_eq!(back, &frame.picture());
+    }
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(sheet.parent().unwrap());
+}
+
+#[test]
+fn the_command_line_packs_what_the_core_packs() {
+    let sheet = sheet_file();
+    let cases: [(&[&str], i32, bool); 4] = [
+        (&[], 1024, false),
+        (&["--width", "12"], 12, false),
+        (&["--trim"], 1024, true),
+        (&["--width", "12", "--trim"], 12, true),
+    ];
+    for (extra, width, trim) in cases {
+        let (out, _) = lay(&sheet, extra);
+        assert_eq!(bytes(&out), core_atlas(width, trim), "{extra:?}");
+        let _ = std::fs::remove_dir_all(&out);
+    }
+    let _ = std::fs::remove_dir_all(sheet.parent().unwrap());
+}
+
+#[test]
+fn a_project_is_packed_by_the_frames_it_holds_and_named_by_its_sheet() {
+    let sheet = sheet_file();
+    let mut document = cut_up(&SheetImage::load(&sheet).expect("the sheet"));
+    // The first frame painted on, as a frame of a project may be: the atlas holds what it holds.
+    document.line(0, (0, 0), (9, 7), Colour::rgb(0xFF, 0x00, 0x00), None);
+    let kept = folder("kept").join("my work.sprite");
+    project::write(
+        &project::Plan::of(
+            &document,
+            export::SheetName {
+                file: "hero.png",
+                stem: "hero",
+            },
+            &ExportOptions::default(),
+        ),
+        &kept,
+    )
+    .expect("kept");
+    let (out, said) = lay(&kept, &["--width", "20"]);
+    // Named by the sheet inside the project, not by the project's own name.
+    assert_eq!(files(&out), ["hero atlas.json", "hero atlas.png"]);
+    // Three frames of 10 x 8, two to a row of a 20-wide atlas: two rows.
+    assert!(said.contains("3 frames packed into a 20 x 16 atlas"), "{said}");
+    let atlas = SheetImage::load(&out.join("hero atlas.png")).expect("the atlas");
+    let index = pack::read(&std::fs::read(out.join("hero atlas.json")).expect("read")).expect("the index");
+    for (back, frame) in pack::cut(&atlas, &index)
+        .expect("cut back")
+        .iter()
+        .zip(&document.frames)
+    {
+        assert_eq!(back, &frame.picture(), "{}", frame.name);
+    }
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(kept.parent().unwrap());
+    let _ = std::fs::remove_dir_all(sheet.parent().unwrap());
+}
+
+#[test]
+fn packing_what_cannot_be_read_says_why_and_fails() {
+    let out = folder("nowhere");
+    let absent = scratch("absent.png");
+    let missing = program(&["pack", absent.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(said(&missing).contains("could not open"), "{}", said(&missing));
+    // A file that is neither a picture nor a project.
+    let odd = folder("odd").join("odd.sprite");
+    std::fs::write(&odd, b"neither a picture nor a project").expect("write");
+    let refused = program(&["pack", odd.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+    assert_eq!(refused.status.code(), Some(1));
+    for words in [
+        vec!["pack"],
+        vec!["pack", "a.png"],
+        vec!["pack", "a.png", "--out"],
+        vec!["pack", "a.png", "--out", "frames", "--nonsense"],
+        vec!["pack", "a.png", "--out", "frames", "--width", "0"],
+    ] {
+        let refused = program(&words);
+        assert_eq!(refused.status.code(), Some(2), "{words:?}");
+        assert!(
+            said(&refused).contains("Usage: sprite-editor pack"),
+            "{words:?}: {}",
+            said(&refused)
+        );
+    }
+    // Nothing was written anywhere.
+    assert!(std::fs::read_dir(&out).expect("a folder").next().is_none());
+}
+
+/// The frames the command line packs from the sample sheet, as an atlas 1024 wide.
+#[test]
+fn on_the_sample_sheet_the_command_line_packs_every_frame() {
+    let Some(blue) = fixture("Blue Mary") else {
+        return;
+    };
+    let (out, said) = lay(&blue, &["--width", "1024"]);
+    assert!(
+        said.contains("815 frames packed into a 1024 x 5072 atlas"),
+        "{said}"
+    );
+    let (png, json) = (
+        files(&out)
+            .iter()
+            .find(|name| name.ends_with("atlas.png"))
+            .expect("the atlas")
+            .clone(),
+        files(&out)
+            .iter()
+            .find(|name| name.ends_with("atlas.json"))
+            .expect("the file beside it")
+            .clone(),
+    );
+    let atlas = SheetImage::load(&out.join(&png)).expect("the atlas");
+    assert_eq!((atlas.w, atlas.h), (1024, 5072));
+    let index = pack::read(&std::fs::read(out.join(&json)).expect("read")).expect("the index");
+    assert_eq!(index.frames.len(), 815);
+    assert_eq!(index.image, png);
+    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// What the same cut writes through the core alone, with the sheet's palette kept to `colours` when that is asked.
