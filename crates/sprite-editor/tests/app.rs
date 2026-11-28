@@ -2120,6 +2120,35 @@ fn tab_steps_through_the_frames_and_an_eyedropper_reads_an_opaque_colour(cx: &mu
 }
 
 #[gpui::test]
+fn a_second_sheet_is_placed_as_asked_though_the_window_did_not_resize(cx: &mut TestAppContext) {
+    // The first sheet is shown at twice its size, by the command line.
+    let (editor, cx) = cut_open(cx, "first.png");
+    let first = view(&canvas(&editor, cx), cx);
+
+    // The second, of another size, asks to be fitted. Until M2 the canvas only placed a sheet when its own
+    // size changed, so in a window that stayed put the second sheet kept the first one's view.
+    let second = sheet("second.png", 400, 200);
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| {
+            let typed = second.display().to_string();
+            editor.open_typed(typed, cx)
+        })
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    let canvas = canvas(&editor, cx);
+    let (size, by) = canvas.read_with(cx, |canvas, _| (canvas.view_size(), canvas.scale_factor()));
+    assert_eq!(
+        view(&canvas, cx),
+        Viewport::fitted(size.0, size.1, 400.0, 200.0, 24.0, by),
+        "fitted, with the canvas's margin of 24 device pixels"
+    );
+    assert_ne!(view(&canvas, cx), first);
+    let _ = std::fs::remove_file(second);
+}
+
+#[gpui::test]
 fn a_sheet_opened_while_a_frame_is_on_show_leaves_no_frame_on_show(cx: &mut TestAppContext) {
     let (editor, cx) = frame_open(cx, "replaced.png", 8.0);
     let other = sheet("other.png", 40, 24);
