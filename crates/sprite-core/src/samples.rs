@@ -15,6 +15,8 @@ use super::{
     SheetImage,
     animation::{self, Animation},
     background::Background,
+    batch::Batch,
+    colour::Colour,
     document::Document,
     export::{self, ExportOptions, FrameSize, SheetName},
     frame::Frame,
@@ -437,5 +439,63 @@ fn the_sample_palettes_hold_what_the_slices_show_and_write_indexed() {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A batch operation on the real sheets' frames, and how long each takes: on a frame of a slice, and on one of the
+/// whole sheet, the largest a frame gets here. Each is done to a document of its own, since one that changes
+/// nothing is no step to take back.
+#[test]
+fn the_sample_frames_take_a_batch_operation() {
+    let Some(brodan) = sheet("Brodan") else {
+        return;
+    };
+    let blue = sheet("Blue Mary").expect("the fixtures come together");
+    let red = Colour::rgb(0xFF, 0x00, 0x00);
+    for (name, image) in [("Brodan", brodan), ("Blue Mary", blue)] {
+        let background = Background::detect(&image).expect("a background");
+        let image = Arc::new(image);
+        let paper = background.sheet;
+        let batches = [
+            (
+                "an outline",
+                Batch::Outline {
+                    colour: red,
+                    corners: true,
+                },
+            ),
+            (
+                "a speck-clean under two pixels",
+                Batch::Despeckle { min: 2 },
+            ),
+            (
+                "a replace of the paper's colour",
+                Batch::Replace {
+                    from: paper,
+                    to: red,
+                    tolerance: 0,
+                },
+            ),
+        ];
+        for (what, batch) in batches {
+            let mut document =
+                Document::sliced(image.clone(), background, SliceParams::default())
+                    .expect("a document");
+            document.checkpoint();
+            document.add_frame(document.frame_from_slice(0, "of a slice".into()).expect("a frame"));
+            document.checkpoint();
+            let whole = document.add_frame(document.frame_from_sheet("of the sheet".into()).expect("a frame"));
+            for index in [0, whole] {
+                document.checkpoint();
+                let started = Instant::now();
+                let set = document.batch(&[index], &batch, None);
+                let took = started.elapsed();
+                let frame = &document.frames[index];
+                println!(
+                    "sample: {name}, {what} on a frame of {} x {}: {set} pixels in {took:?}",
+                    frame.w, frame.h
+                );
+            }
+        }
     }
 }

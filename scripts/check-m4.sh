@@ -6,8 +6,9 @@
 # Builds the release binary and runs the tests. FIXTURES names a folder holding the two
 # sample sheets, told by "Blue Mary" and "Brodan" in their file names. With it, a release
 # build of the core's tests finds the palette of each sheet and holds it against what its
-# slices show, whole and kept to fewer colours, and writes every picture of both sheets in
-# sixteen colours and reads them back. Then, with Blue Mary:
+# slices show, whole and kept to fewer colours, writes every picture of both sheets in
+# sixteen colours and reads them back, and times the batch operations on frames of the
+# sheets. Then, with Blue Mary:
 #
 #   - the command line cuts the sheet in sixteen colours, and ImageMagick, which is not
 #     ours, is asked of every picture whether it is an indexed PNG with no larger palette;
@@ -47,8 +48,8 @@ sheet_in() {
 
 blue=$(sheet_in "Blue Mary")
 
-echo "== the real sheets' palettes, whole and kept to fewer colours, and their pictures written indexed, in a release build"
-cargo test --release -p sprite-core the_sample_palettes -- --nocapture --test-threads=1 || status=1
+echo "== the real sheets' palettes, whole and kept to fewer colours, their pictures written indexed, and the batch operations on their frames, in a release build"
+cargo test --release -p sprite-core the_sample_ -- --nocapture --test-threads=1 || status=1
 
 if [[ -z "$blue" ]]; then
     echo "== no sheet found with Blue Mary in its name"
