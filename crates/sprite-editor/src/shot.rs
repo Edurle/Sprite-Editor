@@ -8,22 +8,58 @@ use std::{
     time::{Duration, Instant},
 };
 
+use std::path::PathBuf;
+
 use gpui::{App, Window, WindowHandle};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use sprite_core::SheetImage;
 use crate::{app::Editor, args::Args, canvas::Verify};
 
 /// How long to wait for the sheet to come on screen.
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// Where `--paint` keeps the frame it paints on: beside the picture of the window, `-frame` after its stem.
+fn painted(shot: &Path) -> PathBuf {
+    let stem = shot
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("frame");
+    shot.with_file_name(format!("{stem}-frame.png"))
+}
+
 /// Runs the checks `args` asks for, then closes the editor. The exit status is 0 when they pass.
 pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
     cx.spawn(async move |cx| {
-        if !wait_for_sheet(&window, cx).await {
+        if !wait_settled(&window, cx).await {
             std::process::exit(1);
         }
         let mut code = 0;
+        // A frame of the first slice, painted on with every tool, takes the sheet's place; the picture of the
+        // window is then held against it as it was saved, not against the sheet.
+        let painted = args.paint.then(|| args.shot.as_deref().map(painted)).flatten();
+        if args.paint {
+            let kept = painted
+                .as_deref()
+                .map_or_else(|| "in memory".to_string(), |path| path.display().to_string());
+            match window.update(cx, |editor, _, cx| editor.paint_check(painted.as_deref(), cx)) {
+                Ok(Ok(())) => {
+                    if !wait_settled(&window, cx).await {
+                        std::process::exit(1);
+                    }
+                    println!("paint: a frame painted with every tool, kept {kept}");
+                }
+                Ok(Err(error)) => {
+                    eprintln!("paint: {error:#}");
+                    code |= 1;
+                }
+                Err(error) => {
+                    eprintln!("paint: the window is gone: {error}");
+                    code |= 1;
+                }
+            }
+        }
         if let Some(path) = &args.shot {
-            code |= screenshot(&window, path, args.verify, cx).await;
+            code |= screenshot(&window, path, args.verify, painted.as_deref(), cx).await;
         }
         if let Some(seconds) = args.perf {
             code |= frame_times(&window, seconds, cx).await;
@@ -36,8 +72,8 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
     .detach();
 }
 
-/// Waits until the sheet is on screen whole; `false` when that takes too long.
-async fn wait_for_sheet(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) -> bool {
+/// Waits until what the canvas shows is on screen whole, the slices in; `false` when that takes too long.
+async fn wait_settled(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) -> bool {
     let deadline = Instant::now() + PATIENCE;
     loop {
         if window
@@ -47,15 +83,22 @@ async fn wait_for_sheet(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) 
             return true;
         }
         if Instant::now() >= deadline {
-            eprintln!("shot: the sheet did not come on screen in time");
+            eprintln!("shot: what the canvas shows did not come on screen whole in time");
             return false;
         }
         let _ = cx.background_executor().timer(Duration::from_millis(20)).await;
     }
 }
 
-/// Reads the window into `path`, and compares it with the sheet when asked. The status is 0 when all is well.
-async fn screenshot(window: &WindowHandle<Editor>, path: &Path, verify: bool, cx: &mut gpui::AsyncApp) -> i32 {
+/// Reads the window into `path`, and compares it with the sheet, or with the frame saved to `painted`, when
+/// asked. The status is 0 when all is well.
+async fn screenshot(
+    window: &WindowHandle<Editor>,
+    path: &Path,
+    verify: bool,
+    painted: Option<&Path>,
+    cx: &mut gpui::AsyncApp,
+) -> i32 {
     // Let the frame that drew the last tiles reach the screen.
     let _ = cx
         .background_executor()
@@ -92,31 +135,52 @@ async fn screenshot(window: &WindowHandle<Editor>, path: &Path, verify: bool, cx
         .chunks_exact(4)
         .flat_map(|p| [p[2], p[1], p[0], 255])
         .collect();
-    let Ok(verify) = window.update(cx, |editor, _, cx| editor.verify(&rgba, width, height, cx))
-    else {
-        eprintln!("verify: the window is gone");
+    let compared = match painted {
+        Some(painted) => match SheetImage::load(painted) {
+            // Only the opaque pixels can be held against the window: the canvas shows through the rest.
+            Ok(picture) => {
+                let opaque = picture
+                    .bgra
+                    .chunks_exact(4)
+                    .filter(|pixel| pixel[3] == 255)
+                    .count() as u32;
+                window
+                    .update(cx, |editor, _, cx| {
+                        editor.verify_against(&picture, &rgba, width, height, cx)
+                    })
+                    .ok()
+                    .flatten()
+                    .map(|verify| (verify, opaque))
+            }
+            Err(error) => {
+                eprintln!("verify: {error:#}");
+                return 1;
+            }
+        },
+        None => window
+            .update(cx, |editor, _, cx| editor.verify(&rgba, width, height, cx))
+            .ok()
+            .flatten()
+            .map(|verify| (verify, verify.blocks)),
+    };
+    let Some((Verify { pixels, blocks, mixed_blocks, max_diff }, whole)) = compared else {
+        eprintln!("verify: nothing to compare with");
         return 1;
     };
-    let Some(Verify {
-        pixels,
-        blocks,
-        mixed_blocks,
-        max_diff,
-    }) = verify
-    else {
-        eprintln!("verify: no sheet to compare with");
-        return 1;
-    };
-    // The renderer may round a channel by one; it must never blend pixels.
-    // A check that saw no sheet pixel proves nothing.
+    // The renderer may round a channel by one; it must never blend pixels. A check that saw no pixel proves
+    // nothing, and every pixel that could be seen must have been on screen.
     let flat = mixed_blocks == 0 && pixels > 0;
     let close = max_diff <= 1;
+    let entire = blocks == whole;
     println!(
-        "verify: {pixels} captured pixels on {blocks} sheet pixels; \
+        "verify: {pixels} captured pixels on {blocks} of {whole} picture pixels; \
          {mixed_blocks} not flat; largest channel difference {max_diff}"
     );
-    println!("verify: {}", if flat && close { "PASS" } else { "FAIL" });
-    i32::from(!(flat && close))
+    println!(
+        "verify: {}",
+        if flat && close && entire { "PASS" } else { "FAIL" }
+    );
+    i32::from(!(flat && close && entire))
 }
 
 /// Pans the sheet for `seconds` and prints how long each frame took. The status is 0 when the pan ran.

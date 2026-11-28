@@ -255,6 +255,7 @@ impl Editor {
                 }
                 CanvasEvent::LeaveFrame => this.show_sheet(cx),
                 CanvasEvent::FrameGone => this.show_sheet(cx),
+                CanvasEvent::StepFrame(forward) => this.step_frame(*forward, cx),
             }),
             cx.subscribe(&path_input, |this, _, event: &InputEvent, cx| {
                 if *event == InputEvent::Submit {
@@ -516,6 +517,66 @@ impl Editor {
         self.canvas.read(cx).verify(shot, width, height)
     }
 
+    /// Compares a capture of the window with `picture` pixel for pixel where it is opaque; see
+    /// [`Canvas::verify_against`].
+    pub fn verify_against(
+        &self,
+        picture: &SheetImage,
+        shot: &[u8],
+        width: i32,
+        height: i32,
+        cx: &App,
+    ) -> Option<Verify> {
+        self.canvas
+            .read(cx)
+            .verify_against(picture, shot, width, height)
+    }
+
+    /// For the screenshot check: makes a frame of the first slice, paints on it with every tool the way the
+    /// canvas calls them, writes it to `png` when one is given, and shows it.
+    pub fn paint_check(&mut self, png: Option<&Path>, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        let name = self.frame_name_of(0, cx)?;
+        let painted: anyhow::Result<usize> = self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            let frame = doc.frame_from_slice(0, name)?;
+            let index = doc.add_frame(frame);
+            // The painting is a step of its own.
+            doc.checkpoint();
+            let (w, h) = (doc.frames[index].w, doc.frames[index].h);
+            let red = Colour::rgb(0xFF, 0x00, 0x00);
+            let blue = Colour::rgb(0x00, 0x00, 0xFF);
+            let gold = Colour::rgb(0xFF, 0xD7, 0x00);
+            let lime = Colour::rgb(0x00, 0xE0, 0x50);
+            // A line along the top with a stretch erased out of it, and the corner above it filled.
+            doc.line(index, (w / 12, 3), (w - 1 - w / 12, 3), red, None);
+            doc.erase(index, (w / 3, 3), (w / 3 + w / 12, 3), None);
+            doc.fill(index, (0, 0), blue, None);
+            // A rectangle's sides, and a filled ellipse beside it.
+            doc.rectangle(index, Rect::new(w / 8, h / 4, w / 4, h / 3), gold, false, None);
+            doc.ellipse(index, Rect::new(w / 2, h / 4, w / 4, h / 3), gold, true, None);
+            // A diagonal, and a line kept to a selection.
+            doc.line(index, (w / 10, h - 1 - h / 10), (w / 2, h / 2), lime, None);
+            let inside = Rect::new(w / 2 + w / 8, h / 2, w / 4, h / 4);
+            doc.line(index, (w / 2, h - 1 - h / 8), (w - 1, h - 1 - h / 8), red, Some(inside));
+            // A square carried aside, another turned over, and a quarter turn there and back.
+            let square = Rect::new(w / 4, h / 2, w / 12, w / 12);
+            if let Some(carried) = doc.cut(index, square) {
+                doc.paste(index, &carried, (w / 4 + w / 6, h / 2 + h / 12));
+            }
+            doc.flip(index, true, Some(Rect::new(w * 3 / 4, h / 2, w / 12, w / 12)));
+            doc.rotate(index, 1);
+            doc.rotate(index, -1);
+            cx.notify();
+            Ok(index)
+        });
+        let index = painted?;
+        if let Some(png) = png {
+            self.doc.read(cx).frames[index].save(png)?;
+        }
+        self.show_frame(index, cx);
+        Ok(())
+    }
+
     pub fn toggle_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         i18n::toggle(cx);
         self.settings.locale = Some(i18n::locale(cx).to_string());
@@ -692,6 +753,28 @@ impl Editor {
             self.tool = self.tool.elsewhere();
         }
         cx.notify();
+    }
+
+    /// No frame is on show from now on, and the tools are the sheet's.
+    fn leave_frame(&mut self) {
+        self.frame = None;
+        if !self.tool.on_sheet() {
+            self.tool = self.tool.elsewhere();
+        }
+    }
+
+    /// Shows the frame after the one on show, round the list, or the one before it. Nothing with no frames.
+    pub fn step_frame(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let count = self.doc.read(cx).frames.len();
+        if count == 0 {
+            return;
+        }
+        let next = match self.frame {
+            None => 0,
+            Some(now) if forward => (now + 1) % count,
+            Some(now) => (now + count - 1) % count,
+        };
+        self.show_frame(next, cx);
     }
 
     /// How a frame is first placed on the canvas: at the scale the command line asks for, else as large as the
@@ -1362,6 +1445,8 @@ impl Editor {
                 self.path = Some(opening);
                 let start = self.start_scale.map_or(Start::Fit, Start::Scale);
                 let source = Arc::new(sheet);
+                // A frame of the sheet that was on show goes with the sheet.
+                self.leave_frame();
                 // The zoom keys are the canvas's, so it takes the keyboard.
                 self.canvas.update(cx, |canvas, cx| {
                     canvas.show(source.clone(), start, cx);
@@ -1408,8 +1493,6 @@ impl Editor {
                     document.slices.len(),
                     document.ignored.len()
                 );
-                // The new sheet's slices are what there is; no frame of the old one is on show.
-                self.frame = None;
                 self.doc.update(cx, |doc, cx| {
                     *doc = document;
                     cx.notify();

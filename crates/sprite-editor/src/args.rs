@@ -20,11 +20,15 @@ pub struct Args {
     pub perf: Option<f32>,
     /// The window size to ask for, width and height in points.
     pub size: Option<(f32, f32)>,
+    /// Make a frame of the first slice, paint on it with every tool and show it: for the screenshot check, which
+    /// then holds the window against the frame as it was saved.
+    pub paint: bool,
 }
 
 impl Args {
     /// How to call the editor.
-    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify]] [--perf SECONDS] [--size WxH]";
+    pub const USAGE: &str =
+        "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint]] [--perf SECONDS] [--size WxH]";
 
     /// Reads arguments from `words`.
     pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
@@ -57,12 +61,16 @@ impl Args {
                     );
                 }
                 "--size" => args.size = Some(parse_size(&value("--size")?)?),
+                "--paint" => args.paint = true,
                 option if option.starts_with('-') => bail!("unknown option {option}"),
                 sheet => args.path = Some(PathBuf::from(sheet)),
             }
         }
         if args.verify && args.shot.is_none() {
             bail!("--verify compares a --shot; give both");
+        }
+        if args.paint && args.scale.is_none() {
+            bail!("--paint shows the frame at a --scale; give both, as in --scale 4");
         }
         Ok(args)
     }
@@ -168,11 +176,13 @@ mod tests {
 
     #[test]
     fn a_sheet_and_options_are_read() {
-        let args = Args::from(words("a.png --scale 4 --shot out.png --verify --size 3840x2160")).expect("valid");
+        let args = Args::from(words("a.png --scale 4 --shot out.png --verify --paint --size 3840x2160"))
+            .expect("valid");
         assert_eq!(args.path.as_deref(), Some(Path::new("a.png")));
         assert_eq!(args.scale, Some(4.0));
         assert_eq!(args.shot.as_deref(), Some(Path::new("out.png")));
         assert!(args.verify);
+        assert!(args.paint);
         assert_eq!(args.size, Some((3840.0, 2160.0)));
     }
 
@@ -190,6 +200,8 @@ mod tests {
             "--nonsense",
             "--size big",
             "--perf",
+            "--paint",
+            "a.png --paint",
         ] {
             let error = Args::from(words(text)).expect_err(text);
             assert!(!error.to_string().is_empty(), "{text}");

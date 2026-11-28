@@ -2079,3 +2079,62 @@ fn the_tools_are_chosen_by_their_letters_and_the_eyedropper_sets_the_colour(cx: 
     assert_eq!(tool(cx), Tool::Pencil);
 }
 
+#[gpui::test]
+fn tab_steps_through_the_frames_and_an_eyedropper_reads_an_opaque_colour(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "stepping.png", 8.0);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame_of_sheet(cx)));
+    cx.run_until_parked();
+    assert_eq!(frames(&editor, cx), 2);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), Some(1));
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_frame(0, cx)));
+    cx.run_until_parked();
+    draw(cx);
+
+    // On to the next frame, round the list, and back.
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), Some(1));
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)), "the canvas follows");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), Some(0), "round the list");
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), Some(1));
+
+    // The eyedropper reads a colour to draw with: off a pixel that shows nothing, the colour it keeps, opaque.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.show_frame(0, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    take(&editor, cx, Tool::Eyedropper);
+    click_pixel(&editor, cx, 0, 0);
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.colour()),
+        Colour([0xFF, 0x00, 0xFF, 255]),
+        "the key colour's own, opaque"
+    );
+}
+
+#[gpui::test]
+fn a_sheet_opened_while_a_frame_is_on_show_leaves_no_frame_on_show(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "replaced.png", 8.0);
+    let other = sheet("other.png", 40, 24);
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| {
+            let typed = other.display().to_string();
+            editor.open_typed(typed, cx)
+        })
+    });
+    cx.run_until_parked();
+    // The old sheet's frames went with the old sheet, and none is on show.
+    assert_eq!(editor.read_with(cx, |editor, _| editor.frame()), None);
+    draw(cx);
+    assert_eq!(frames(&editor, cx), 0);
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((40, 24)));
+    let _ = std::fs::remove_file(other);
+}
+

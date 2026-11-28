@@ -42,10 +42,13 @@ pub enum CanvasEvent {
     /// The sheet pixel under the cursor changed.
     Hover(Option<Cursor>),
     /// The eyedropper read a pixel: its colour, and whether it is to be the key colour rather than the paper.
+    /// Off a frame it is opaque, being one to draw with.
     Pick {
         bgra: [u8; 4],
         key: bool,
     },
+    /// Tab: on to the next frame, or back to the one before. The editor knows the frames.
+    StepFrame(bool),
     /// The pointer asked for the menu of the slice at this sheet pixel, to open at this point of the window.
     Menu {
         at: Point<Pixels>,
@@ -658,7 +661,7 @@ impl Canvas {
             self.sheet_view = Some(self.viewport);
             self.place = Some(self.frame_place.take().unwrap_or(Start::Crisp));
         } else {
-            // The same frame after another size: the zoom stays, about the middle.
+            // Another frame, or the same one after another size: the zoom stays, about the middle.
             self.viewport = self.centred(self.viewport.scale);
         }
         self.image = Some(Arc::new(image));
@@ -688,6 +691,7 @@ impl Canvas {
         }
         if let Some(floating) = &self.floating {
             let at = floating.at;
+            let carried = floating.pixels.top().expect("a layer");
             for y in 0..floating.pixels.h {
                 for x in 0..floating.pixels.w {
                     let (tx, ty) = (at.0 + x, at.1 + y);
@@ -696,7 +700,7 @@ impl Canvas {
                     }
                     let from = ((y * floating.pixels.w + x) * 4) as usize;
                     let to = ((ty * image.w + tx) * 4) as usize;
-                    image.bgra[to..to + 4].copy_from_slice(&floating.pixels.top().expect("a layer").bgra[from..from + 4]);
+                    image.bgra[to..to + 4].copy_from_slice(&carried.bgra[from..from + 4]);
                 }
             }
         }
@@ -883,6 +887,26 @@ impl Canvas {
     pub fn verify(&self, shot: &[u8], width: i32, height: i32) -> Option<Verify> {
         check::against_sheet(
             self.image.as_ref()?,
+            self.viewport,
+            self.view,
+            self.origin,
+            shot,
+            width,
+            height,
+        )
+    }
+
+    /// Compares a capture of the window with `picture`, pixel for pixel where it is opaque; see
+    /// [`check::against_opaque`].
+    pub fn verify_against(
+        &self,
+        picture: &SheetImage,
+        shot: &[u8],
+        width: i32,
+        height: i32,
+    ) -> Option<Verify> {
+        check::against_opaque(
+            picture,
             self.viewport,
             self.view,
             self.origin,
@@ -1310,13 +1334,17 @@ impl Canvas {
         });
     }
 
-    /// Reads the pixel under `at` and tells the editor: the key colour when `key`, the paper otherwise.
+    /// Reads the pixel under `at` and tells the editor: the key colour when `key`, the paper otherwise. Off a
+    /// frame, whatever shows or not under the pointer, the colour is one to draw with.
     fn pick(&mut self, at: Point<Pixels>, key: bool, cx: &mut Context<Self>) {
         if let Some(cursor) = self.cursor_at(at) {
-            cx.emit(CanvasEvent::Pick {
-                bgra: cursor.bgra,
-                key,
-            });
+            let bgra = if self.shown.is_some() {
+                let [blue, green, red, _] = cursor.bgra;
+                [blue, green, red, 255]
+            } else {
+                cursor.bgra
+            };
+            cx.emit(CanvasEvent::Pick { bgra, key });
         }
     }
 
@@ -1618,6 +1646,11 @@ impl Canvas {
     /// Selects the next slice round the list, or the one before. With nothing selected the key goes on to move
     /// the focus, so that the keyboard is not held by the canvas.
     fn step_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        // On a frame, Tab goes on to the next frame and back: the editor knows them.
+        if self.shown.is_some() {
+            cx.emit(CanvasEvent::StepFrame(forward));
+            return;
+        }
         let stepped = self.doc.update(cx, |doc, cx| {
             if doc.selection.is_empty() {
                 return false;

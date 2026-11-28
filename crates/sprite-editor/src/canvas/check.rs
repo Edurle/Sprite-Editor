@@ -31,6 +31,43 @@ pub fn against_sheet(
     width: i32,
     height: i32,
 ) -> Option<Verify> {
+    compare(
+        image,
+        viewport,
+        view,
+        origin,
+        shot,
+        width,
+        height,
+        false,
+    )
+}
+
+/// The same against a frame as it was saved, which shows the canvas through its transparent pixels: those are
+/// not looked at, only the opaque ones are. [`Verify::blocks`] then counts the opaque pixels on screen, to be held
+/// against how many the frame has.
+pub fn against_opaque(
+    image: &SheetImage,
+    viewport: Viewport,
+    view: (f32, f32),
+    origin: (f32, f32),
+    shot: &[u8],
+    width: i32,
+    height: i32,
+) -> Option<Verify> {
+    compare(image, viewport, view, origin, shot, width, height, true)
+}
+
+fn compare(
+    image: &SheetImage,
+    viewport: Viewport,
+    view: (f32, f32),
+    origin: (f32, f32),
+    shot: &[u8],
+    width: i32,
+    height: i32,
+    only_opaque: bool,
+) -> Option<Verify> {
     if shot.len() < (width * height * 4) as usize {
         return None;
     }
@@ -45,6 +82,9 @@ pub fn against_sheet(
             }
             let (sx, sy) = viewport.to_sheet(cx + 0.5, cy + 0.5);
             if sx < 0.0 || sy < 0.0 || sx >= image.w as f32 || sy >= image.h as f32 {
+                continue;
+            }
+            if only_opaque && image.pixel(sx as i32, sy as i32).is_none_or(|bgra| bgra[3] != 255) {
                 continue;
             }
             let i = ((y * width + x) * 4) as usize;
@@ -79,7 +119,7 @@ pub fn against_sheet(
 
 #[cfg(test)]
 mod tests {
-    use super::{against_sheet, Verify};
+    use super::{Verify, against_opaque, against_sheet};
     use sprite_core::{SheetImage, Viewport};
 
     const WIDTH: i32 = 200;
@@ -181,6 +221,74 @@ mod tests {
         }));
         let verify = check(&shot);
         assert!(verify.mixed_blocks > 0, "{verify:?}");
+    }
+
+    #[test]
+    fn against_a_frame_only_its_opaque_pixels_are_looked_at() {
+        // A 4 x 4 picture with a transparent corner and a half-transparent one beside it: the capture shows
+        // the canvas's checkerboard there, which is nobody's business, and the right colours elsewhere.
+        let mut picture = sheet();
+        for at in [0, 5, 6, 9, 10] {
+            picture.bgra[at * 4 + 3] = 0;
+        }
+        for at in [1, 4] {
+            picture.bgra[at * 4 + 3] = 128;
+        }
+        let mut shot = capture(|x, y| under(x, y).map_or([255, 0, 255], |(sx, sy)| {
+            if picture.pixel(sx, sy).expect("on it")[3] != 255 {
+                [90, 90, 90]
+            } else {
+                colour(sx, sy)
+            }
+        }));
+        // Make one opaque pixel's square two-coloured, to see it is still being looked at: the pixel (3, 3) of
+        // the picture, whose square on screen starts four device pixels in from the corner (10, 20).
+        let at = (((20 + 6) * WIDTH + 10 + 6) * 4) as usize;
+        shot[at..at + 4].copy_from_slice(&[7, 7, 7, 255]);
+        let verify = against_opaque(
+            &picture,
+            Viewport::new(10.0, 20.0, 2.0),
+            (WIDTH as f32, HEIGHT as f32),
+            (0.0, 0.0),
+            &shot,
+            WIDTH,
+            HEIGHT,
+        )
+        .expect("a long enough capture");
+        // Sixteen pixels less the five clear and the two half: and one of those is not flat.
+        assert_eq!(verify.blocks, 16 - 5 - 2);
+        assert_eq!(verify.mixed_blocks, 1);
+        // All of them, as one flat colour: the same count, and nothing to say about the clear ones.
+        let flat = capture(|x, y| under(x, y).map_or([255, 0, 255], |(sx, sy)| {
+            if picture.pixel(sx, sy).expect("on it")[3] != 255 {
+                [90, 90, 90]
+            } else {
+                colour(sx, sy)
+            }
+        }));
+        let verify = against_opaque(
+            &picture,
+            Viewport::new(10.0, 20.0, 2.0),
+            (WIDTH as f32, HEIGHT as f32),
+            (0.0, 0.0),
+            &flat,
+            WIDTH,
+            HEIGHT,
+        )
+        .expect("a long enough capture");
+        assert_eq!((verify.mixed_blocks, verify.max_diff), (0, 0));
+        // Held to the sheet's rule, the same capture does not pass: the canvas shows through.
+        let whole = against_sheet(
+            &picture,
+            Viewport::new(10.0, 20.0, 2.0),
+            (WIDTH as f32, HEIGHT as f32),
+            (0.0, 0.0),
+            &flat,
+            WIDTH,
+            HEIGHT,
+        )
+        .expect("a long enough capture");
+        assert!(whole.max_diff > 1);
     }
 
     #[test]
