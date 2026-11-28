@@ -16,6 +16,7 @@ use crate::{
     palette::{self, Palette, Source, Tally},
     rect::Rect,
     slicer::{self, Slice, SliceParams, SliceRun},
+    batch::{self, Batch},
 };
 
 /// Steps kept to go back through.
@@ -1464,6 +1465,44 @@ impl Document {
         changed
     }
 
+    // Batch operations. Each is carried out on the top layer of each frame asked for, as the tools draw on, and
+    // the step under way keeps what stood.
+
+    /// Carries `batch` out on each of the `frames`, as one step for the caller to have begun; see [`batch::apply`]
+    /// for what it does, and for the `clip` it is kept to. How many pixels were set, over them all.
+    pub fn batch(&mut self, frames: &[usize], batch: &Batch, clip: Option<Rect>) -> usize {
+        let mut set = 0;
+        let mut dirty = Rect::default();
+        for &index in frames {
+            if self.frames.get(index).is_none() {
+                continue;
+            }
+            let touched = self.edit(index, |edit| {
+                set += batch::apply(batch, edit, clip);
+            });
+            dirty = dirty.union(touched);
+        }
+        self.dirty = dirty;
+        set
+    }
+
+    /// The frame at `index` as `batch` would leave it, and how many pixels it would set, the document standing as
+    /// it does; see [`batch::previewed`]. `None` when there is no such frame.
+    pub fn previewed(
+        &self,
+        index: usize,
+        batch: &Batch,
+        clip: Option<Rect>,
+    ) -> Option<(export::Picture, usize)> {
+        let frame = self.frames.get(index)?;
+        Some(batch::previewed(
+            frame,
+            batch,
+            clip,
+            self.palette.as_ref().filter(|_| self.indexed),
+        ))
+    }
+
     // Animations. Each moment of one shows a frame by its place among the frames. An edit of them changes no
     // pixel; what the canvas shows of one follows from what it is asked to show.
 
@@ -1686,6 +1725,7 @@ mod tests {
         background::Background,
         colour::Colour,
         export,
+        batch::Batch,
         frame::Frame,
         paint,
         palette::{self, Palette, Source},
@@ -3052,5 +3092,110 @@ mod tests {
         document.checkpoint();
         assert_eq!(document.undo.len(), steps, "nothing to undo");
         assert_eq!(top(&document, 0), redone);
+    }
+
+    // Batch operations.
+
+    /// `document()` with a frame of each of its first two slices: a blob of ink in each.
+    fn inked_two() -> Document {
+        let mut document = document();
+        for (index, name) in [(0usize, "first"), (1, "second")] {
+            document.checkpoint();
+            let frame = document.frame_from_slice(index, name.into()).expect("a frame");
+            document.add_frame(frame);
+        }
+        document
+    }
+
+    /// Whether the pixel at (`x`, `y`) of the frame at `index` shows nothing.
+    fn shows_nothing(document: &Document, index: usize, x: i32, y: i32) -> bool {
+        let frame = &document.frames[index];
+        let at = ((y * frame.w + x) * 4) as usize;
+        frame.top().expect("a layer").bgra[at + 3] == 0
+    }
+
+    #[test]
+    fn a_batch_is_done_to_the_frames_asked_for_as_one_step_as_it_was_previewed() {
+        let mut document = inked_two();
+        let outline = Batch::Outline {
+            colour: BLUE,
+            corners: false,
+        };
+        // Around a four by four blob: the sixteen pixels that show nothing, edge to edge with it.
+        let (first, set) = document.previewed(0, &outline, None).expect("a frame");
+        let (second, set_again) = document.previewed(1, &outline, None).expect("a frame");
+        assert_eq!((set, set_again), (16, 16));
+        assert_eq!((first.w, first.h), (10, 8));
+        assert_eq!(first.pixel(2, 1), Some(BLUE.0));
+        assert_eq!(first.pixel(1, 1).map(|pixel| pixel[3]), Some(0), "not at a corner");
+        assert!(document.previewed(7, &outline, None).is_none(), "no such frame");
+        // Looking changes nothing.
+        assert!(shows_nothing(&document, 0, 2, 1));
+
+        document.checkpoint();
+        assert_eq!(
+            document.batch(&[0, 1, 7], &outline, None),
+            32,
+            "the frame that is not there is nothing"
+        );
+        assert_eq!(
+            document.dirty,
+            Rect::new(0, 0, 10, 8),
+            "both frames, each over its whole frame"
+        );
+        assert_eq!(
+            document.frame_picture(0),
+            Some(first),
+            "what was previewed is what was done"
+        );
+        assert_eq!(document.frame_picture(1), Some(second));
+
+        // One step takes both back, and brings both again.
+        let done: Vec<Vec<u8>> = (0..2).map(|index| top(&document, index)).collect();
+        assert!(document.undo());
+        assert!((0..2).all(|index| top(&document, index)
+            .chunks_exact(4)
+            .all(|pixel| pixel != BLUE.0)));
+        assert!(document.redo());
+        assert_eq!(
+            (0..2).map(|index| top(&document, index)).collect::<Vec<_>>(),
+            done
+        );
+        document.checkpoint();
+        let steps = document.undo.len();
+
+        // Kept to a selection; and in the indexed mode, what it sets takes the palette's colours, and the preview
+        // says so beforehand.
+        let inside = Rect::new(1, 1, 8, 6);
+        let replace = Batch::Replace {
+            from: INK,
+            to: RED,
+            tolerance: 0,
+        };
+        assert_eq!(document.batch(&[0], &replace, Some(inside)), 16);
+        document.checkpoint();
+        assert_eq!(document.undo.len(), steps + 1, "a step of its own");
+        document.set_palette(Palette::of([INK.0].into_iter(), palette::MOST));
+        assert!(document.set_indexed(true));
+        document.checkpoint();
+        // The outline drawn before is the ink's colour now too, so thirty-two pixels are the ink's.
+        let (shown, set) = document.previewed(0, &replace, Some(inside)).expect("a frame");
+        assert_eq!(set, 32);
+        assert!(
+            shown
+                .bgra
+                .chunks_exact(4)
+                .all(|pixel| pixel[3] == 0 || pixel == INK.0),
+            "the red would take the ink, the palette's only colour"
+        );
+        assert_eq!(document.batch(&[0], &replace, Some(inside)), set);
+        assert_eq!(document.frame_picture(0), Some(shown));
+        // Two steps were made since the outline: the replace, and the indexed mode coming on. The last batch set
+        // pixels the palette took straight back, and a step that changes nothing is none. Taken back, the mode's
+        // step leaves the replace on the stack.
+        assert!(document.undo());
+        assert_eq!(document.undo.len(), steps + 1);
+        assert!(document.undo());
+        assert!(!document.indexed, "the mode came on as a step, and goes off with it");
     }
 }

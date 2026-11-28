@@ -6,6 +6,7 @@
 
 pub mod animation;
 pub mod background;
+pub mod batch;
 pub mod colour;
 pub mod document;
 pub mod export;
@@ -21,6 +22,7 @@ pub mod viewport;
 
 pub use animation::{Animation, Moment, Skin};
 pub use background::Background;
+pub use batch::Batch;
 pub use colour::Colour;
 pub use document::Document;
 pub use export::{DEFAULT_TEMPLATE, ExportOptions, FrameSize};
