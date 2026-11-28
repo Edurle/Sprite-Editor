@@ -520,14 +520,32 @@ impl Document {
 
     /// Carries out `step`, backwards to undo it or forwards to take it again, and says what that changed: the
     /// step the other way.
+    ///
+    /// The changes are carried out by kind, each in the order it was noted: first the pixels and the names,
+    /// whose frames are where they stand now; then the frames made and taken, in their order when the step is
+    /// taken again and backwards when it is undone, since each of them moves the place of the frames after it;
+    /// then the slices and the animations, which stand apart from the places of the frames. The way back is
+    /// noted in the same order, so that it reads the same.
     fn apply(&mut self, step: Step, backwards: bool) -> Step {
-        let mut back = Vec::with_capacity(step.changes.len());
+        let Step { changes } = step;
+        let (mut back, mut back_frames, mut back_apart) = (Vec::new(), Vec::new(), Vec::new());
         let mut dirty = Rect::default();
         let mut whole = false;
-        for change in step.changes {
+        let (mut pixels, mut frames, mut apart) = (Vec::new(), Vec::new(), Vec::new());
+        for change in changes {
+            match change {
+                Change::Pixels { .. } | Change::Name { .. } => pixels.push(change),
+                Change::Frame { .. } => frames.push(change),
+                Change::Table(_) | Change::Animations(_) => apart.push(change),
+            }
+        }
+        if backwards {
+            frames.reverse();
+        }
+        for change in pixels.into_iter().chain(frames).chain(apart) {
             match change {
                 Change::Table(before) => {
-                    back.push(Change::Table(Snapshot::of(self)));
+                    back_apart.push(Change::Table(Snapshot::of(self)));
                     self.restore(before);
                     whole = true;
                 }
@@ -605,7 +623,7 @@ impl Document {
                     } else {
                         (was, now)
                     };
-                    back.push(Change::Frame {
+                    back_frames.push(Change::Frame {
                         index,
                         before: before.map(Box::new),
                         after: after.map(Box::new),
@@ -622,12 +640,18 @@ impl Document {
                 // What stands now is the other side of it. The frames its moments name are put back by the step's
                 // own list of them, in the same pass.
                 Change::Animations(before) => {
-                    back.push(Change::Animations(std::mem::replace(
+                    back_apart.push(Change::Animations(std::mem::replace(
                         &mut self.animations, before,
                     )));
                 }
             }
         }
+        // Undone, the frames went from the last made to the first. The way back is read from the first.
+        if backwards {
+            back_frames.reverse();
+        }
+        back.extend(back_frames);
+        back.extend(back_apart);
         if whole {
             self.whole();
         } else {
@@ -2499,6 +2523,49 @@ mod tests {
         assert!(document.undo());
         assert_eq!(frames_of(&document, 0), [0, 1]);
         assert_eq!(frames_of(&document, 1), [1]);
+    }
+
+    #[test]
+    fn frames_made_together_go_back_together_and_come_again_together() {
+        let mut document = document();
+        // Three frames in one step, as an animation of slices is made.
+        document.checkpoint();
+        for index in 0..3 {
+            let frame = document
+                .frame_from_slice(index, format!("hero_000{}", index + 1))
+                .expect("a frame");
+            document.add_frame(frame);
+        }
+        let all = ["hero_0001", "hero_0002", "hero_0003"];
+        assert_eq!(names(&document), all);
+        document.checkpoint();
+        // Each made frame moves the place of the next: undone, they go from the last to the first, or
+        // the last of them would be left standing where another had been.
+        assert!(document.undo());
+        assert!(document.frames.is_empty(), "all three go");
+        assert!(!document.undo());
+        assert!(document.redo());
+        assert_eq!(names(&document), all);
+        document.checkpoint();
+        assert!(document.undo());
+        assert!(document.frames.is_empty());
+        assert!(document.redo());
+        assert_eq!(names(&document), all);
+
+        // Two taken away in one step, the second from where the first had moved it: both come back
+        // where they stood, and go again in the same order.
+        document.checkpoint();
+        assert!(document.remove_frame(0));
+        assert!(document.remove_frame(1));
+        assert_eq!(names(&document), ["hero_0002"]);
+        document.checkpoint();
+        assert!(document.undo());
+        assert_eq!(names(&document), all);
+        assert!(document.redo());
+        assert_eq!(names(&document), ["hero_0002"]);
+        document.checkpoint();
+        assert!(document.undo());
+        assert_eq!(names(&document), all);
     }
 
     #[test]
