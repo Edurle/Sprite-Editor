@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Document, ExportOptions, FrameSize, SheetImage,
-    animation::{self, Animation, Moment},
+    animation::{self, Animation, Moment, Skin},
     background::Background,
     colour::Colour,
     crc,
@@ -85,10 +85,51 @@ pub struct Plan {
     palette: Option<Palette>,
     indexed: bool,
     export: ExportOptions,
+    view: View,
 }
 
-/// A project read back: its sheet, the document made of it, how its pictures are written out, and the sheet's
-/// file name as the project records it.
+/// What a window showed when a project was kept, for it to show the same when the project is opened again. None
+/// of it is the document's: a view that speaks of what the project no longer holds is read as showing the sheet,
+/// and never keeps the project from opening.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct View {
+    /// What stood in the sheet's place: the sheet itself, a frame, or a moment of an animation.
+    pub show: Shown,
+    /// Which list stood beside the canvas.
+    pub list: Listing,
+    /// Whether the frames next to the moment on show were showing through it.
+    pub skin_on: bool,
+    /// How they were showing.
+    pub skin: Skin,
+}
+
+/// What stood in the sheet's place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shown {
+    /// The sheet, with its slices.
+    #[default]
+    Sheet,
+    /// The frame at `frame` among the document's frames.
+    Frame { frame: usize },
+    /// The moment at `moment` of the animation at `animation` among the document's animations.
+    Animation { animation: usize, moment: usize },
+}
+
+/// Which list stood beside the canvas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Listing {
+    #[default]
+    Slices,
+    Frames,
+    Animations,
+    Palette,
+}
+
+/// How many moments away from the one on show the skin can reach, as the window keeps the number.
+const SKIN_FARTHEST: u8 = 5;
+
+/// A project read back: its sheet, the document made of it, how its pictures are written out, the sheet's file
+/// name as the project records it, and what a window showed when it was kept.
 pub struct Opened {
     /// The sheet's file name, and the same without its extension.
     pub sheet: (String, String),
@@ -96,6 +137,8 @@ pub struct Opened {
     /// As the project stood when it was written: nothing to undo, and nothing unsaved.
     pub document: Document,
     pub export: ExportOptions,
+    /// What was shown when the project was kept, held against what the project holds.
+    pub view: View,
 }
 
 impl Plan {
@@ -115,7 +158,14 @@ impl Plan {
             palette: doc.palette.clone(),
             indexed: doc.indexed,
             export: export.clone(),
+            view: View::default(),
         }
+    }
+
+    /// The same, kept with `view` as what a window showed of it.
+    pub fn showing(mut self, view: View) -> Self {
+        self.view = view;
+        self
     }
 
     /// How many slices, frames and animations it holds.
@@ -144,6 +194,7 @@ impl Plan {
         say(self.palette == other.palette, "the palette");
         say(self.indexed == other.indexed, "the indexed mode");
         say(self.export == other.export, "how the pictures are written");
+        say(self.view == other.view, "what was on show");
         apart
     }
 
@@ -231,6 +282,20 @@ impl Plan {
                 },
                 template: self.export.template.clone(),
             },
+            view: Some(Sight {
+                show: match self.view.show {
+                    Shown::Sheet => Showing::Sheet,
+                    Shown::Frame { frame } => Showing::Frame { frame },
+                    Shown::Animation { animation, moment } => Showing::Animation { animation, moment },
+                },
+                list: self.view.list.into(),
+                skin: Peeling {
+                    on: self.view.skin_on,
+                    before: self.view.skin.before,
+                    after: self.view.skin.after,
+                    opacity: self.view.skin.opacity,
+                },
+            }),
         };
         let mut description = serde_json::to_string_pretty(&described)?;
         description.push('\n');
@@ -480,11 +545,16 @@ pub fn read(bytes: &[u8]) -> Result<Opened> {
         palette,
         saved.indexed,
     );
+    // A file written before views were kept says nothing of what was shown: the sheet was.
+    let view = saved
+        .view
+        .map_or_else(View::default, |sight| sight.held_against(&document));
     Ok(Opened {
         sheet: (saved.sheet.name, stem),
         source,
         document,
         export,
+        view,
     })
 }
 
@@ -505,6 +575,8 @@ struct Saved {
     palette: Option<Colours>,
     indexed: bool,
     export: Written,
+    /// What a window showed; `None` in a file written before it was kept.
+    view: Option<Sight>,
 }
 
 /// The sheet: what its file was called, and how large it is.
@@ -623,6 +695,126 @@ struct Written {
 enum Size {
     Keep,
     Trim,
+}
+
+/// What a window showed, as the description says it.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Sight {
+    /// What stood in the sheet's place, told by its own key among the rest.
+    #[serde(flatten)]
+    show: Showing,
+    #[serde(default)]
+    list: KeptListing,
+    #[serde(default)]
+    skin: Peeling,
+}
+
+/// The sheet itself, a frame, or a moment of an animation.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(tag = "show", rename_all = "snake_case")]
+enum Showing {
+    #[default]
+    Sheet,
+    Frame {
+        frame: usize,
+    },
+    Animation {
+        animation: usize,
+        moment: usize,
+    },
+}
+
+/// Which list stood beside the canvas.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KeptListing {
+    #[default]
+    Slices,
+    Frames,
+    Animations,
+    Palette,
+}
+
+impl From<Listing> for KeptListing {
+    fn from(list: Listing) -> Self {
+        match list {
+            Listing::Slices => Self::Slices,
+            Listing::Frames => Self::Frames,
+            Listing::Animations => Self::Animations,
+            Listing::Palette => Self::Palette,
+        }
+    }
+}
+
+/// Whether the frames next to the one on show showed through it, and how.
+#[derive(Debug, Serialize, Deserialize)]
+struct Peeling {
+    #[serde(default)]
+    on: bool,
+    before: u8,
+    after: u8,
+    opacity: u8,
+}
+
+impl Default for Peeling {
+    /// The skin off, with its numbers where a window keeps them when nobody has set them.
+    fn default() -> Self {
+        let skin = Skin::default();
+        Self {
+            on: false,
+            before: skin.before,
+            after: skin.after,
+            opacity: skin.opacity,
+        }
+    }
+}
+
+impl Sight {
+    /// The view as the window can show it: whatever speaks of what `doc` does not hold stands as the sheet, and
+    /// a moment past the end of its animation as its last. An animation is shown in its own list alone, and a
+    /// frame in the list of the frames or of the palette.
+    fn held_against(self, doc: &Document) -> View {
+        let show = match self.show {
+            Showing::Sheet => Shown::Sheet,
+            Showing::Frame { frame } => doc
+                .frames
+                .get(frame)
+                .map_or(Shown::Sheet, |_| Shown::Frame { frame }),
+            Showing::Animation { animation, moment } => {
+                match doc.animations.get(animation).map_or(0, |run| run.moments.len()) {
+                    0 => Shown::Sheet,
+                    count => Shown::Animation {
+                        animation,
+                        moment: moment.min(count - 1),
+                    },
+                }
+            }
+        };
+        let list = match show {
+            Shown::Animation { .. } => Listing::Animations,
+            Shown::Frame { .. } => match self.list {
+                KeptListing::Palette => Listing::Palette,
+                _ => Listing::Frames,
+            },
+            Shown::Sheet => match self.list {
+                KeptListing::Slices => Listing::Slices,
+                KeptListing::Frames => Listing::Frames,
+                KeptListing::Animations => Listing::Animations,
+                KeptListing::Palette => Listing::Palette,
+            },
+        };
+        let skin = Skin {
+            before: self.skin.before.min(SKIN_FARTHEST),
+            after: self.skin.after.min(SKIN_FARTHEST),
+            opacity: self.skin.opacity.min(100),
+        };
+        View {
+            show,
+            list,
+            skin_on: self.skin.on,
+            skin,
+        }
+    }
 }
 
 /// `colour` as the description writes it: `#RRGGBBAA`, the alpha with the rest, for a paper or a key colour
@@ -863,7 +1055,7 @@ mod tests {
     };
     use crate::{
         Document, ExportOptions, FrameSize,
-        animation::Animation,
+        animation::{Animation, Skin},
         background::Background,
         colour::Colour,
         export::SheetName,
@@ -1108,6 +1300,197 @@ mod tests {
                 "the indexed mode",
             ]
         );
+        // What was on show is held against what was on show.
+        let shown = plan.clone().showing(super::View {
+            show: super::Shown::Frame { frame: 1 },
+            ..super::View::default()
+        });
+        assert_eq!(shown.apart(&plan), ["what was on show"]);
+    }
+
+    /// The description of `plan`'s file, as JSON.
+    fn description(plan: &super::Plan) -> serde_json::Value {
+        let entries = plan.entries().expect("the entries");
+        serde_json::from_slice(&entries[0].bytes).expect("the description is JSON")
+    }
+
+    #[test]
+    fn what_a_window_showed_is_kept_with_the_project_and_read_back() {
+        let document = everything();
+        let views = [
+            // An animation, at its third moment, with the frames before it showing through.
+            super::View {
+                show: super::Shown::Animation {
+                    animation: 0,
+                    moment: 2,
+                },
+                list: super::Listing::Animations,
+                skin_on: true,
+                skin: Skin {
+                    before: 3,
+                    after: 0,
+                    opacity: 20,
+                },
+            },
+            // A frame, in the list of the frames and in the palette's.
+            super::View {
+                show: super::Shown::Frame { frame: 2 },
+                list: super::Listing::Frames,
+                skin_on: false,
+                skin: Skin::default(),
+            },
+            super::View {
+                show: super::Shown::Frame { frame: 1 },
+                list: super::Listing::Palette,
+                ..super::View::default()
+            },
+            // The sheet, under each of the lists it can stand in.
+            super::View {
+                show: super::Shown::Sheet,
+                list: super::Listing::Animations,
+                skin_on: true,
+                skin: Skin {
+                    before: 0,
+                    after: 5,
+                    opacity: 100,
+                },
+            },
+            super::View {
+                list: super::Listing::Palette,
+                ..super::View::default()
+            },
+            super::View::default(),
+        ];
+        for view in views {
+            let path = scratch("shown.sprite");
+            write(&plan(&document).showing(view), &path).expect("written");
+            let opened = read(&std::fs::read(&path).expect("the file")).expect("read back");
+            assert_eq!(opened.view, view, "{view:?}");
+            // What was opened, kept again as it stands, is the plan that was kept: the view among the rest.
+            let again = super::Plan::of(&opened.document, sheet(), &opened.export).showing(opened.view);
+            assert!(plan(&document).showing(view).apart(&again).is_empty(), "{view:?}");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn the_view_is_written_as_plain_words() {
+        let document = everything();
+        let said = |view| description(&plan(&document).showing(view))["view"].clone();
+        assert_eq!(
+            said(super::View {
+                show: super::Shown::Animation {
+                    animation: 0,
+                    moment: 1,
+                },
+                list: super::Listing::Animations,
+                skin_on: true,
+                skin: Skin {
+                    before: 2,
+                    after: 1,
+                    opacity: 50,
+                },
+            }),
+            serde_json::json!({
+                "show": "animation",
+                "animation": 0,
+                "moment": 1,
+                "list": "animations",
+                "skin": { "on": true, "before": 2, "after": 1, "opacity": 50 }
+            })
+        );
+        assert_eq!(
+            said(super::View {
+                show: super::Shown::Frame { frame: 2 },
+                ..super::View::default()
+            })["show"],
+            "frame"
+        );
+        assert_eq!(said(super::View::default())["show"], "sheet");
+        // A file written before views were kept says nothing of them, and opens with the sheet on show and
+        // everything else as a window keeps it. A view that says only part of it: the rest likewise, and a
+        // frame stands in the list of the frames.
+        let base = plan(&document);
+        let older = described_so(&base, |described| {
+            described.as_object_mut().expect("an object").remove("view");
+        });
+        assert_eq!(read(&older).expect("read back").view, super::View::default());
+        let partial = described_so(&base, |described| {
+            described["view"] = serde_json::json!({ "show": "frame", "frame": 0 });
+        });
+        assert_eq!(
+            read(&partial).expect("read back").view,
+            super::View {
+                show: super::Shown::Frame { frame: 0 },
+                list: super::Listing::Frames,
+                ..super::View::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_view_that_speaks_of_what_the_project_does_not_hold_stands_as_the_sheet() {
+        let document = everything();
+        let base = plan(&document);
+        // The project is opened whatever the view says: it is not the document's.
+        let view_so = |said: serde_json::Value| {
+            let bytes = described_so(&base, |described| described["view"] = said);
+            read(&bytes)
+                .expect("a view never keeps a project from opening")
+                .view
+        };
+        assert_eq!(
+            view_so(serde_json::json!({ "show": "frame", "frame": 9 })),
+            super::View::default(),
+            "there is no ninth frame"
+        );
+        assert_eq!(
+            view_so(serde_json::json!({ "show": "animation", "animation": 3, "moment": 0 })),
+            super::View::default(),
+            "no fourth animation"
+        );
+        // A moment past the end of its animation is its last, and the skin's numbers go no further than a
+        // window keeps them. An animation is shown in its own list, whatever the file says.
+        assert_eq!(
+            view_so(serde_json::json!({
+                "show": "animation", "animation": 0, "moment": 99, "list": "frames",
+                "skin": { "on": true, "before": 40, "after": 200, "opacity": 250 }
+            })),
+            super::View {
+                show: super::Shown::Animation {
+                    animation: 0,
+                    moment: 3,
+                },
+                list: super::Listing::Animations,
+                skin_on: true,
+                skin: Skin {
+                    before: super::SKIN_FARTHEST,
+                    after: super::SKIN_FARTHEST,
+                    opacity: 100,
+                },
+            }
+        );
+        // A frame is shown in the list of the frames, or of the palette; the sheet in any of the four.
+        let list_so = |list: &str| {
+            view_so(serde_json::json!({ "show": "frame", "frame": 0, "list": list })).list
+        };
+        assert_eq!(list_so("slices"), super::Listing::Frames);
+        assert_eq!(list_so("animations"), super::Listing::Frames);
+        assert_eq!(list_so("frames"), super::Listing::Frames);
+        assert_eq!(list_so("palette"), super::Listing::Palette);
+        let lists = [
+            ("slices", super::Listing::Slices),
+            ("frames", super::Listing::Frames),
+            ("animations", super::Listing::Animations),
+            ("palette", super::Listing::Palette),
+        ];
+        for (said, list) in lists {
+            assert_eq!(
+                view_so(serde_json::json!({ "show": "sheet", "list": said })).list,
+                list,
+                "{said}"
+            );
+        }
     }
 
     #[test]

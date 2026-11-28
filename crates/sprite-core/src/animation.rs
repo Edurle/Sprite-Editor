@@ -50,6 +50,17 @@ pub struct Skin {
     pub opacity: u8,
 }
 
+impl Default for Skin {
+    /// The moment next to the one on show on either side, half showing.
+    fn default() -> Self {
+        Self {
+            before: 1,
+            after: 1,
+            opacity: 50,
+        }
+    }
+}
+
 /// `ms` as the time of a moment, when a moment can show for it.
 pub fn checked(ms: u32) -> Result<u32> {
     if (LEAST_MS..=MOST_MS).contains(&ms) {

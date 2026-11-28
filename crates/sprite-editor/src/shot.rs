@@ -169,17 +169,24 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
                 } else if !wait_settled(&window, cx).await {
                     std::process::exit(1);
                 } else {
+                    // What is open has to be the file: a document compared with itself would pass. And it has to
+                    // have come back to what was kept showing by itself, with nothing here to show it.
                     let opened = window
                         .update(cx, |editor, _, cx| {
-                            // What is open has to be the file: a document compared with itself would pass.
-                            (editor.opened().map(Opened::path) == Some(path.as_path()))
-                                .then(|| editor.project_opened(cx))
-                                .flatten()
+                            if editor.opened().map(Opened::path) != Some(path.as_path()) {
+                                return Err("it is not what stands open, so there is nothing of it to hold".to_string());
+                            }
+                            editor
+                                .project_opened(cx)
+                                .map_err(|wrong| format!("{wrong:#}"))
                         })
                         .ok()
-                        .flatten();
+                        .and_then(|held| held.ok());
                     match opened {
                         Some(opened) => {
+                            println!(
+                                "project: opened again showing what it was kept showing: the animation at its third moment, the skin on"
+                            );
                             let (slices, frames, animations) = opened.counts();
                             let apart = plan.apart(&opened);
                             println!(

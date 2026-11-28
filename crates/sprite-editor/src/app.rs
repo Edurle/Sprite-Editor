@@ -117,6 +117,28 @@ impl Opened {
     }
 }
 
+impl From<List> for project::Listing {
+    fn from(list: List) -> Self {
+        match list {
+            List::Slices => Self::Slices,
+            List::Frames => Self::Frames,
+            List::Animations => Self::Animations,
+            List::Palette => Self::Palette,
+        }
+    }
+}
+
+impl From<project::Listing> for List {
+    fn from(list: project::Listing) -> Self {
+        match list {
+            project::Listing::Slices => Self::Slices,
+            project::Listing::Frames => Self::Frames,
+            project::Listing::Animations => Self::Animations,
+            project::Listing::Palette => Self::Palette,
+        }
+    }
+}
+
 /// What a file held, read on a background thread.
 pub(crate) enum Loaded {
     /// A sheet, as an image file holds it.
@@ -555,11 +577,7 @@ impl Editor {
             animation: None,
             moment: 0,
             skin_on: false,
-            skin: Skin {
-                before: 1,
-                after: 1,
-                opacity: 50,
-            },
+            skin: Skin::default(),
             playing: None,
             since: Instant::now(),
             stays: Vec::new(),
@@ -1272,6 +1290,9 @@ impl Editor {
             Ok(())
         });
         painted?;
+        // The third moment on show with the skin on: what is opened again has to come back to it by itself.
+        self.show_moment(2, cx);
+        self.set_skin(true, cx);
         let plan = self.kept(cx);
         let bytes = project::write(&plan, path)?;
         self.doc.update(cx, |doc, cx| {
@@ -1282,12 +1303,16 @@ impl Editor {
         Ok(plan)
     }
 
-    /// For the checks on a project: what was opened again is shown as its animation, at the moment that was
-    /// carried. What the document holds, to hold against what was kept.
-    pub fn project_opened(&mut self, cx: &mut Context<Self>) -> Option<project::Plan> {
-        self.show_animation(0, cx);
-        self.show_moment(2, cx);
-        Some(self.kept(cx))
+    /// For the checks on a project: what was opened again has to be showing, by itself, what was kept showing:
+    /// the animation at the moment that was carried, with the skin on. It shows anything else, that is said and
+    /// nothing is held. What the document holds, to hold against what was kept.
+    pub fn project_opened(&mut self, cx: &mut Context<Self>) -> anyhow::Result<project::Plan> {
+        let shown = (self.animation(), self.moment(), self.skin_on(), self.listing());
+        anyhow::ensure!(
+            shown == (Some(0), 2, true, List::Animations),
+            "opened again, the window shows {shown:?}: not the animation at its third moment with the skin on, as it was kept showing"
+        );
+        Ok(self.kept(cx))
     }
 
     /// For the checks on packing: packs the frames into `dir` as the button would, reads the atlas and the file
@@ -1597,6 +1622,47 @@ impl Editor {
         self.moment = at;
         self.frame = Some(frame);
         cx.notify();
+    }
+
+    /// What the window shows now, as a project keeps it: which list, what in the sheet's place, and the skin.
+    fn view(&self) -> project::View {
+        let show = match (self.animation, self.frame) {
+            (Some(animation), _) => project::Shown::Animation {
+                animation,
+                moment: self.moment,
+            },
+            (None, Some(frame)) => project::Shown::Frame { frame },
+            (None, None) => project::Shown::Sheet,
+        };
+        project::View {
+            show,
+            list: self.listing.into(),
+            skin_on: self.skin_on,
+            skin: self.skin,
+        }
+    }
+
+    /// Shows what a project was kept showing, each way the pointer would have shown it.
+    fn show_again(&mut self, view: project::View, cx: &mut Context<Self>) {
+        self.skin_on = view.skin_on;
+        self.skin = view.skin;
+        match view.show {
+            project::Shown::Animation {
+                animation,
+                moment,
+            } => {
+                self.show_animation(animation, cx);
+                self.show_moment(moment, cx);
+            }
+            // A frame stays on show in the palette's tab, as it did when the tab was chosen.
+            project::Shown::Frame { frame } => {
+                self.show_frame(frame, cx);
+                if view.list == project::Listing::Palette {
+                    self.show_list(List::Palette, cx);
+                }
+            }
+            project::Shown::Sheet => self.show_list(view.list.into(), cx),
+        }
     }
 
     /// The document changed under what is on show: an animation may be gone, its moments moved or taken, or the
@@ -3050,7 +3116,8 @@ impl Editor {
         cx.notify();
     }
 
-    /// A project was read: its document is the open one and its sheet is on screen, with nothing left to cut.
+    /// A project was read: its document is the open one and its sheet is on screen, with nothing left to cut;
+    /// then what the project was kept showing is shown again.
     fn project_shown(
         &mut self,
         opened: project::Opened,
@@ -3063,6 +3130,7 @@ impl Editor {
             source,
             document,
             export,
+            view,
         } = opened;
         log::info!(
             "project: {} slices, {} frames, {} animations",
@@ -3088,6 +3156,7 @@ impl Editor {
             canvas.show(source, start, cx);
             canvas.ask_for_focus();
         });
+        self.show_again(view, cx);
     }
 
     /// Saves what is open as a project: where it was saved last time, or to a place chosen now when it never was.
@@ -3164,8 +3233,8 @@ impl Editor {
         cx.notify();
     }
 
-    /// What is open as a project file's writer takes it: the document, its sheet's name, and how its pictures
-    /// are written.
+    /// What is open as a project file's writer takes it: the document, its sheet's name, how its pictures are
+    /// written, and what the window shows of it.
     fn kept(&self, cx: &App) -> project::Plan {
         project::Plan::of(
             self.doc.read(cx),
@@ -3178,6 +3247,7 @@ impl Editor {
                 template: self.template.read(cx).text().to_string(),
             },
         )
+        .showing(self.view())
     }
 
     fn saved(

@@ -2530,7 +2530,7 @@ fn repeats(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Option<bool> 
 fn tell(
     editor: &Entity<Editor>,
     cx: &mut VisualTestContext,
-    what: fn(&mut Editor, &mut Context<Editor>),
+    what: impl FnOnce(&mut Editor, &mut Context<Editor>),
 ) {
     cx.cx.update(|cx| editor.update(cx, what));
     cx.run_until_parked();
@@ -3317,8 +3317,9 @@ fn a_project_is_saved_and_opens_again_with_everything_as_it_stood(cx: &mut TestA
     step_back(&editor, cx);
     assert!(!standing(&editor, cx).2);
 
-    // Opened again, as the toolbar's list or a drop would: the sheet is on screen and whole, nothing is on show
-    // in its place, and the document is the one that was kept, field by field and pixel by pixel.
+    // Opened again, as the toolbar's list or a drop would: the document is the one that was kept, field by field
+    // and pixel by pixel, and the window is back where it stood when the project was kept: the animation on
+    // show at its first moment, with its stage on the canvas rather than the sheet.
     cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.open_path(path.clone(), cx)));
     cx.run_until_parked();
     cx.run_until_parked();
@@ -3340,17 +3341,22 @@ fn a_project_is_saved_and_opens_again_with_everything_as_it_stood(cx: &mut TestA
                 editor.doc().read(cx).animations[0].moments[2].offset,
             )
         }),
-        (true, None, None, (3, -2))
+        (true, Some(0), Some(0), (3, -2))
     );
-    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)));
+    assert_eq!(on_show(&editor, cx), (Some(0), 0, Some(0)), "showing again what it was kept showing");
+    // The stage is as large as every moment of the animation needs, the carried one among them.
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((12, 12)), "the stage, not the sheet");
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 0, None));
     assert_eq!(
         cx.cx.update(|cx| editor.read_with(cx, |editor, cx| editor.template().read(cx).text().to_string())),
         typed
     );
     assert_eq!(kept(&editor, cx, FrameSize::Trim), before, "everything as it stood");
-    // The animation shows again from its stage, with the third moment where it was carried to. Its frame, the
-    // turned one, stands at (1, 0) of a 10 x 10 stage; carried to (4, -2), two rows above the stage and two
-    // columns past it, and the stage grows both ways.
+    // The sheet again, whole, by leaving the animation for its list. The animation shows again from its stage,
+    // with the third moment where it was carried to. Its frame, the turned one, stands at (1, 0) of a 10 x 10
+    // stage; carried to (4, -2), two rows above the stage and two columns past it, and the stage grows both ways.
+    tell(&editor, cx, |editor, cx| editor.show_animation_list(cx));
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)));
     tell(&editor, cx, |editor, cx| editor.show_animation(0, cx));
     at_moment(&editor, cx, 2);
     assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((12, 12)), "the stage grew to hold it");
@@ -3705,10 +3711,11 @@ fn a_thumbnail_never_stands_for_a_frame_of_another_sheet_at_the_same_place(cx: &
 }
 
 #[gpui::test]
-fn the_checks_on_a_project_keep_one_open_it_again_and_show_its_animation(cx: &mut TestAppContext) {
+fn the_checks_on_a_project_keep_one_open_it_again_and_find_it_showing_what_was_kept(cx: &mut TestAppContext) {
     let (editor, cx) = opened(cx, "checked.png", 8.0);
     let path = scratch("checked.sprite");
-    // What the self-check does, in its order: keep a project of the sheet, open it again, and show the animation.
+    // What the self-check does, in its order: keep a project of the sheet, open it again, and hold what is open
+    // against what was kept, once it has come back by itself to what it was kept showing.
     let kept = cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.project_check(16, &path, cx)));
     let kept = kept.expect("kept");
     assert!(path.exists());
@@ -3727,18 +3734,102 @@ fn the_checks_on_a_project_keep_one_open_it_again_and_show_its_animation(cx: &mu
     draw(cx);
     assert!(editor.read_with(cx, |editor, cx| editor.is_settled(cx)));
     assert_eq!(standing(&editor, cx).0, Some(Opened::Project(path.clone())));
+    // Nothing has shown it: the project came back by itself to the animation at its third moment, the skin on.
+    assert_eq!(on_show(&editor, cx), (Some(0), 2, Some(2)));
+    let (skin, on) = editor.read_with(cx, |editor, _| (editor.skin(), editor.skin_on()));
+    assert!(on);
+    assert_eq!(editor.read_with(cx, |editor, _| editor.listing()), List::Animations);
     let opened = cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.project_opened(cx)));
-    let opened = opened.expect("opened");
+    let opened = opened.expect("showing what was kept");
     assert!(kept.apart(&opened).is_empty(), "{:?}", kept.apart(&opened));
     cx.run_until_parked();
     cx.run_until_parked();
     draw(cx);
-    assert_eq!(
-        on_show(&editor, cx),
-        (Some(0), 2, Some(2)),
-        "the animation is on show at the moment that was carried"
-    );
     assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((18, 12)));
-    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 2, None));
+    assert_eq!(shown_pixels(&editor, cx), stage_pixels(&editor, cx, 2, Some(skin)));
+    // Shown somewhere else, the check says so and holds nothing against the window.
+    tell(&editor, cx, |editor, cx| editor.show_moment(0, cx));
+    let wrong = cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.project_opened(cx)));
+    let wrong = wrong.expect_err("not what was kept showing").to_string();
+    assert!(wrong.contains("not the animation at its third moment"), "{wrong}");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Keeps what stands open to `path` and opens it again, as the toolbar's list or a drop would.
+fn kept_and_opened(editor: &Entity<Editor>, cx: &mut VisualTestContext, path: &Path) {
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.save_to(path.to_path_buf(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert!(!standing(editor, cx).2, "kept");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.open_path(path.to_path_buf(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert!(editor.read_with(cx, |editor, cx| editor.is_settled(cx)));
+    assert_eq!(standing(editor, cx).0, Some(Opened::Project(path.to_path_buf())));
+}
+
+#[gpui::test]
+fn a_project_opens_again_at_the_frame_the_animation_and_the_tab_it_was_kept_showing(cx: &mut TestAppContext) {
+    let (editor, cx) = walked(cx, "again.png", 8.0);
+    let path = scratch("again.sprite");
+    // The third moment on show, the skin on with numbers of the user's own.
+    at_moment(&editor, cx, 2);
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| {
+            editor.set_skin(true, cx);
+            editor.set_skin_before(3.0, cx);
+            editor.set_skin_after(0.0, cx);
+            editor.set_skin_opacity(20.0, cx);
+        })
+    });
+    let skin = Skin {
+        before: 3,
+        after: 0,
+        opacity: 20,
+    };
+    kept_and_opened(&editor, cx, &path);
+    assert_eq!(on_show(&editor, cx), (Some(0), 2, Some(2)));
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((10, 10)), "the stage, not the sheet");
+    assert_eq!(
+        editor.read_with(cx, |editor, _| (editor.skin_on(), editor.skin(), editor.listing())),
+        (true, skin, List::Animations)
+    );
+    // Left somewhere else before the project was kept again, it opens there: the second frame, in the list of
+    // the frames; then the first frame, with the palette's tab on show.
+    for (frame, list, size) in [(1, List::Frames, (10, 8)), (0, List::Palette, (10, 8))] {
+        tell(&editor, cx, |editor, cx| editor.show_frame(frame, cx));
+        tell(&editor, cx, |editor, cx| editor.show_list(list, cx));
+        kept_and_opened(&editor, cx, &path);
+        assert_eq!(on_show(&editor, cx), (None, 0, Some(frame)));
+        assert_eq!(editor.read_with(cx, |editor, _| editor.listing()), list);
+        assert_eq!(shown(&canvas(&editor, cx), cx).0, Some(size), "the frame, not the sheet");
+        // The skin's numbers are kept with the project, though they show with an animation alone.
+        assert_eq!(editor.read_with(cx, |editor, _| (editor.skin_on(), editor.skin())), (true, skin));
+    }
+    // The sheet under the palette's tab, and under the lists of the animations and of the frames: a frame left
+    // first, since one on show stays on show in the palette's tab and in the list of the frames.
+    for list in [List::Palette, List::Animations, List::Frames] {
+        tell(&editor, cx, |editor, cx| {
+            editor.show_sheet(cx);
+            editor.show_list(list, cx);
+        });
+        kept_and_opened(&editor, cx, &path);
+        assert_eq!(on_show(&editor, cx), (None, 0, None));
+        assert_eq!(editor.read_with(cx, |editor, _| editor.listing()), list);
+        assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)), "the sheet");
+    }
+    // A file kept the way M5 kept them, with nothing in it of what was shown, opens with the sheet on show in
+    // the list of the slices, wherever the window stood before it.
+    tell(&editor, cx, |editor, cx| editor.show_animation(0, cx));
+    at_moment(&editor, cx, 1);
+    project::write(&kept(&editor, cx, FrameSize::Keep), &path).expect("kept without a view");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.open_path(path.clone(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(on_show(&editor, cx), (None, 0, None));
+    assert_eq!(editor.read_with(cx, |editor, _| editor.listing()), List::Slices);
+    assert_eq!(shown(&canvas(&editor, cx), cx).0, Some((50, 20)), "the sheet");
     let _ = std::fs::remove_file(&path);
 }

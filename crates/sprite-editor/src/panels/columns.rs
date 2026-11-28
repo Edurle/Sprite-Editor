@@ -51,6 +51,7 @@ pub fn column(side: Side, width: Pixels, cx: &mut Context<Editor>) -> Stateful<g
     let theme = cx.theme();
     div()
         .id(side.name())
+        .debug_selector(|| side.name().into())
         .flex_none()
         .h_full()
         .relative()
