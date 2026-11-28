@@ -20,7 +20,9 @@ use super::{
     document::Document,
     export::{self, ExportOptions, FrameSize, SheetName},
     frame::Frame,
+    pack,
     palette::{self, Source},
+    project,
     reel,
     slicer::{self, SliceParams, SliceRun},
 };
@@ -503,6 +505,114 @@ fn the_sample_frames_take_a_batch_operation() {
                     frame.w, frame.h
                 );
             }
+        }
+    }
+}
+
+/// What a frame shows next to what a picture cut from an atlas shows, pixel for pixel where they show: what
+/// shows nothing in the picture keeps no colour, and what shows is as the frame has it.
+fn shows_the_same(back: &export::Picture, shown: &export::Picture) -> bool {
+    (back.w, back.h) == (shown.w, shown.h)
+        && back.bgra.chunks_exact(4).zip(shown.bgra.chunks_exact(4)).all(|(a, b)| {
+            a[3] == b[3] && (a[3] == 0 || a == b)
+        })
+}
+
+/// Each sample's frames, one for each of its slices, with an animation of the first thirteen and the sheet's
+/// palette, are kept in a project file and come back from it whole; and Blue Mary's 815 pack into one atlas
+/// with a file that cuts them all back as they were. Timed, to be held against a second each.
+#[test]
+fn the_sample_frames_are_kept_in_a_project_and_pack_into_an_atlas() {
+    let Some(brodan) = sheet("Brodan") else {
+        return;
+    };
+    let blue = sheet("Blue Mary").expect("the fixtures come together");
+    for (name, image, count) in [("Brodan", brodan, 33), ("Blue Mary", blue, 815)] {
+        let background = Background::detect(&image).expect("a background");
+        let mut document =
+            Document::sliced(Arc::new(image), background, SliceParams::default()).expect("a document");
+        for index in 0..count {
+            let frame = document
+                .frame_from_slice(index, format!("{name}_{:04}", index + 1))
+                .expect("a frame");
+            document.add_frame(frame);
+        }
+        // A walk of the first thirteen moments, one of them carried from where it would stand; and the palette.
+        let mut walk = Animation::new(format!("{name} walk"), 0..13, animation::DEFAULT_MS)
+            .expect("an animation");
+        walk.moments[3].offset = (4, -8);
+        document.add_animation(walk).expect("an animation");
+        document.extract_palette(Source::Sheet, palette::MOST);
+        let sheet = SheetName {
+            file: &format!("{name}.png"),
+            stem: name,
+        };
+
+        // Kept in a project file and read back: every setting and every pixel as they stood.
+        let started = Instant::now();
+        let plan = project::Plan::of(&document, sheet, &ExportOptions::default());
+        let path = std::env::temp_dir().join(format!(
+            "sprite-core-sample-project-{}-{}.sprite",
+            std::process::id(),
+            name.replace(' ', "-")
+        ));
+        let bytes = project::write(&plan, &path).expect("written");
+        let wrote = started.elapsed();
+        let started = Instant::now();
+        let opened = project::read(&std::fs::read(&path).expect("the file")).expect("read back");
+        let took = started.elapsed();
+        assert_eq!(
+            project::Plan::of(&opened.document, sheet, &opened.export),
+            plan,
+            "{name}: every setting and every pixel as they stood"
+        );
+        println!(
+            "sample: {name}, {} slices, {count} frames and an animation of 13 kept in a project of {} KB: {wrote:?} to write, {took:?} to read back",
+            document.slices.len(),
+            (bytes + 1023) / 1024,
+        );
+        let _ = std::fs::remove_file(&path);
+        if name != "Blue Mary" {
+            continue;
+        }
+
+        // Packed whole, and packed cut to what each frame shows: the file beside each atlas cuts all 815 back.
+        for (size, width, what) in [
+            (FrameSize::Keep, pack::WIDTH, "whole"),
+            (FrameSize::Trim, 512, "cut to what they show"),
+        ] {
+            let started = Instant::now();
+            let plan = pack::Plan::of(&opened.document, name, width, size).expect("a plan");
+            let laid = started.elapsed();
+            let dir = std::env::temp_dir().join(format!(
+                "sprite-core-sample-pack-{}-{}",
+                std::process::id(),
+                what.replace(' ', "-")
+            ));
+            let written = pack::write(&plan, &dir).expect("written");
+            let wrote = started.elapsed() - laid;
+            let atlas = SheetImage::load(&written.png).expect("the atlas");
+            let index = pack::read(&std::fs::read(&written.json).expect("the file")).expect("the index");
+            let cut = pack::cut(&atlas, &index).expect("cut back");
+            let took = started.elapsed() - laid - wrote;
+            assert_eq!(plan.len(), 815);
+            assert_eq!(cut.len(), 815);
+            for (at, (back, frame)) in cut.iter().zip(&opened.document.frames).enumerate() {
+                let shown = frame.picture();
+                if size == FrameSize::Keep {
+                    assert_eq!(back, &shown, "{what}: frame {at}, byte for byte");
+                } else {
+                    assert!(shows_the_same(back, &shown), "{what}: frame {at}");
+                }
+            }
+            let (w, h) = plan.size();
+            println!(
+                "sample: Blue Mary, 815 frames {what} in an atlas {w} x {h}, {}% full: {laid:?} to lay out, {wrote:?} to write {} KB of PNG and {} KB of JSON, {took:?} to read back and cut apart",
+                plan.full(),
+                std::fs::metadata(&written.png).expect("the PNG").len() / 1024,
+                std::fs::metadata(&written.json).expect("the JSON").len() / 1024,
+            );
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

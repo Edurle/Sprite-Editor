@@ -425,6 +425,7 @@ pub(crate) fn is_file_name(name: &str) -> bool {
 }
 
 /// The sheet a document was opened from, as its files are named after it.
+#[derive(Clone, Copy, Debug)]
 pub struct SheetName<'a> {
     /// The sheet's file name, as the index records it.
     pub file: &'a str,

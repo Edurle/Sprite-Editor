@@ -14,6 +14,7 @@ pub mod export;
 pub mod frame;
 pub mod image;
 pub mod palette;
+pub mod pack;
 pub mod paint;
 pub mod project;
 pub mod reel;
