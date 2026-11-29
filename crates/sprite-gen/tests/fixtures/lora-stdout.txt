@@ -1,0 +1,34 @@
+[I] Detected model family: SD 1.x (v1-5-pruned-emaonly.safetensors) --- generation.cpp:124
+[I] loading 1/1145 tensors from /home/dzj/comfyui-models/checkpoints/v1-5-pruned-emaonly.safetensors --- model_loader.cpp:1181
+  |##################################################| 1/1 -   0.38MB/s[K
+[I] loading tensors completed, taking 0.01s (read: 0.00s, memcpy: 0.00s, convert: 0.00s, copy_to_backend: 0.00s) --- model_loader.cpp:1451
+[I] flash attention auto: CUDA0 -> on (CUDA MMA) --- flash_attn.cpp:74
+[I] conv2d direct auto: CUDA0 -> on (implicit GEMM) --- conv_direct.cpp:87
+[I] conv3d direct auto: CUDA0 -> on (implicit GEMM) --- conv_direct.cpp:87
+[I] Diffusion model weights: 2155.33 MiB --- model_runtime.cpp:483
+[I] Conditioner model weights: 469.44 MiB --- model_runtime.cpp:483
+[I] using VAE for encoding / decoding --- component_builders.cpp:187
+[I] VAE weights: 159.68 MiB --- model_runtime.cpp:483
+[I] Diffusion model weights: 2155.33 MiB --- model_runtime.cpp:483
+[I] apply lora immediately --- lora.cpp:113
+[I] Conditioner model weights: 469.44 MiB --- model_runtime.cpp:483
+[I] apply lora immediately --- lora.cpp:113
+[I] loading 196/1145 tensors from /home/dzj/comfyui-models/checkpoints/v1-5-pruned-emaonly.safetensors --- model_loader.cpp:1181
+  |#####                                             |  19/196 -  17.58MB/s[K  |##################################################| 196/196 -   2.28GB/s[K
+[I] loading tensors completed, taking 0.20s (read: 0.01s, memcpy: 0.00s, convert: 0.00s, copy_to_backend: 0.08s) --- model_loader.cpp:1451
+[I] (216 / 792) LoRA tensors have been applied, lora_file_path = /home/dzj/comfyui-models/loras/简易线条小插图_v1.0.safetensors --- lora.hpp:1135
+[I] running in eps-prediction mode --- denoising_parameterization.cpp:55
+[I] get_sigmas with discrete scheduler --- denoiser.hpp:1132
+[I] sampling started: method=euler_a, steps=8 --- sampling.cpp:60
+[I] loading 686/1145 tensors from /home/dzj/comfyui-models/checkpoints/v1-5-pruned-emaonly.safetensors --- model_loader.cpp:1181
+  |##                                                |  27/686 - 449.22MB/s[K  |##################                                | 236/686 -   2.04GB/s[K  |###########################                       | 370/686 -   3.00GB/s[K  |##################################                | 466/686 -   2.59GB/s[K  |######################################            | 520/686 -   3.09GB/s[K  |##################################################| 686/686 -   3.20GB/s[K
+[I] loading tensors completed, taking 1.00s (read: 0.17s, memcpy: 0.00s, convert: 0.14s, copy_to_backend: 0.49s) --- model_loader.cpp:1451
+[I] (576 / 792) LoRA tensors have been applied, lora_file_path = /home/dzj/comfyui-models/loras/简易线条小插图_v1.0.safetensors --- lora.hpp:1135
+  |======>                                           | 1/8 -   1.47s/it[K  |============>                                     | 2/8 -   7.31it/s[K  |==================>                               | 3/8 -   7.32it/s[K  |=========================>                        | 4/8 -   7.30it/s[K  |===============================>                  | 5/8 -   7.15it/s[K  |=====================================>            | 6/8 -   7.21it/s[K  |===========================================>      | 7/8 -   7.16it/s[K  |==================================================| 8/8 -   7.23it/s[K
+[I] sampling completed, taking 2.43s --- sampling.cpp:99
+[I] loading 140/1145 tensors from /home/dzj/comfyui-models/checkpoints/v1-5-pruned-emaonly.safetensors --- model_loader.cpp:1181
+  |##############                                    |  38/140 - 122.08MB/s[K  |##################################################| 140/140 - 934.60MB/s[K
+[I] loading tensors completed, taking 0.20s (read: 0.02s, memcpy: 0.00s, convert: 0.02s, copy_to_backend: 0.01s) --- model_loader.cpp:1451
+[I] computing vae decode graph completed, taking 0.45s --- vae.hpp:372
+[I] save result image 0 to '/tmp/sd-probe/lora/stem.png' (success) --- main.cpp:451
+[I] 1/1 images saved --- main.cpp:527

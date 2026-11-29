@@ -27,8 +27,8 @@ use gpui::{
 };
 
 use sprite_core::{
-    DEFAULT_TEMPLATE, Document, ExportOptions, FrameSize, Rect, SheetImage, Skin, SliceMode, SliceParams,
-    SliceRun, Viewport,
+    DEFAULT_TEMPLATE, Document, ExportOptions, Frame, FrameSize, Rect, SheetImage, Skin, SliceMode,
+    SliceParams, SliceRun, Viewport,
     animation::{Animation, DEFAULT_MS, FARTHEST, LEAST_MS, MOST_MS, Moment},
     background::Background,
     batch,
@@ -45,7 +45,7 @@ use crate::{
     args::Args,
     canvas::{Canvas, CanvasEvent, Cursor, Options, PerfReport, Stage, Start, Tool, Verify},
     i18n,
-    keys::{Export, Open, Save, SaveAs},
+    keys::{Export, Generate, Open, Save, SaveAs},
     panels::{
         self,
         animation_list::AnimationList,
@@ -55,8 +55,9 @@ use crate::{
         timeline::Timeline,
         toolbar::Bar,
     },
-    settings::{Column, Settings},
+    settings::{Column, Generator, Settings},
     slice::sheet_names,
+    studio::Studio,
 };
 
 /// How many moments before and after the one on show the onion skin can reach.
@@ -312,6 +313,8 @@ pub struct Readout {
     pub indexed: Option<usize>,
     /// Whether anything stands otherwise than when the document was last saved.
     pub unsaved: bool,
+    /// While a picture is being generated, the steps done and those there are.
+    pub generating: Option<(u32, u32)>,
 }
 
 /// The window's root view.
@@ -457,6 +460,12 @@ pub struct Editor {
     window: AnyWindowHandle,
     /// The title the window was last given, so that it is given a new one only when it changes.
     title: SharedString,
+    /// The generating view, made the first time it is opened and kept, with its results, until the window goes.
+    studio: Option<Entity<Studio>>,
+    /// Whether the generating view stands in place of the sheet and the columns.
+    studio_open: bool,
+    /// While a picture is being generated, the steps done and those there are, whether or not the view is open.
+    generating: Option<(u32, u32)>,
     /// The writing of the settings that waits for them to stop changing; let go of when they change again.
     settling: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -531,32 +540,39 @@ impl Editor {
             }),
             // The window's size is kept, to open as large the next time.
             cx.observe_window_bounds(window, |this, window, cx| this.resized(window, cx)),
-            cx.subscribe(&canvas, |this, _, event: &CanvasEvent, cx| match event {
-                CanvasEvent::Hover(_) => cx.notify(),
-                CanvasEvent::Pick { bgra, key } => this.picked(Colour(*bgra), *key, cx),
-                CanvasEvent::Menu { at, sheet } => {
-                    this.menu_at = Some(*sheet);
-                    let number = this.menu.map_or(0, |(number, _)| number) + 1;
-                    this.menu = Some((number, *at));
-                    cx.notify();
+            cx.subscribe(&canvas, |this, _, event: &CanvasEvent, cx| {
+                // While the generating view stands over the canvas, what the canvas says of the document is
+                // of a picture that is only looked at.
+                if this.studio_open {
+                    return;
                 }
-                CanvasEvent::Tool(tool) => {
-                    // A tool goes in hand only where the pointer can use it.
-                    let works = if this.frame.is_some() {
-                        tool.on_frame()
-                    } else {
-                        tool.on_sheet()
-                    };
-                    if works {
-                        this.set_tool(*tool, cx);
+                match event {
+                    CanvasEvent::Hover(_) => cx.notify(),
+                    CanvasEvent::Pick { bgra, key } => this.picked(Colour(*bgra), *key, cx),
+                    CanvasEvent::Menu { at, sheet } => {
+                        this.menu_at = Some(*sheet);
+                        let number = this.menu.map_or(0, |(number, _)| number) + 1;
+                        this.menu = Some((number, *at));
+                        cx.notify();
                     }
+                    CanvasEvent::Tool(tool) => {
+                        // A tool goes in hand only where the pointer can use it.
+                        let works = if this.frame.is_some() {
+                            tool.on_frame()
+                        } else {
+                            tool.on_sheet()
+                        };
+                        if works {
+                            this.set_tool(*tool, cx);
+                        }
+                    }
+                    CanvasEvent::LeaveFrame => this.show_sheet(cx),
+                    CanvasEvent::FrameGone => this.show_stands(cx),
+                    CanvasEvent::StepFrame(forward) => this.step_frame(*forward, cx),
+                    CanvasEvent::TogglePlay => this.toggle_play(cx),
+                    CanvasEvent::LeaveBatch => this.cancel_preview(cx),
+                    CanvasEvent::Carry(dx, dy) => this.nudge_moment(*dx, *dy, cx),
                 }
-                CanvasEvent::LeaveFrame => this.show_sheet(cx),
-                CanvasEvent::FrameGone => this.show_stands(cx),
-                CanvasEvent::StepFrame(forward) => this.step_frame(*forward, cx),
-                CanvasEvent::TogglePlay => this.toggle_play(cx),
-                CanvasEvent::LeaveBatch => this.cancel_preview(cx),
-                CanvasEvent::Carry(dx, dy) => this.nudge_moment(*dx, *dy, cx),
             }),
             cx.subscribe(&path_input, |this, _, event: &InputEvent, cx| {
                 if *event == InputEvent::Submit {
@@ -667,6 +683,9 @@ impl Editor {
             leaving: None,
             window: handle,
             title: SharedString::default(),
+            studio: None,
+            studio_open: false,
+            generating: None,
             settling: None,
             _subscriptions: subscriptions,
         };
@@ -905,9 +924,11 @@ impl Editor {
     pub fn readout(&self, cx: &App) -> Readout {
         let canvas = self.canvas.read(cx);
         let doc = self.doc.read(cx);
-        // With a frame on show the status bar names it and its size rather than the sheet's.
+        // With a frame on show the status bar names it and its size rather than the sheet's; over the generating
+        // view the canvas shows a picture that is neither, sized as it is.
         let frame = self
             .frame
+            .filter(|_| !self.studio_open)
             .and_then(|index| doc.frames.get(index))
             .map(|frame| (frame.name.clone(), (frame.w, frame.h)));
         Readout {
@@ -939,6 +960,7 @@ impl Editor {
                 .indexed
                 .then(|| doc.palette.as_ref().map_or(0, |palette| palette.len())),
             unsaved: doc.unsaved(),
+            generating: self.generating,
         }
     }
 
@@ -946,7 +968,7 @@ impl Editor {
     fn bar(&self, cx: &App) -> Bar {
         let doc = self.doc.read(cx);
         Bar {
-            sheet: self.has_image(cx),
+            sheet: self.has_image(cx) || self.studio_open,
             sliced: self.sliced && !doc.slices.is_empty(),
             undo: doc.can_undo(),
             redo: doc.can_redo(),
@@ -956,6 +978,7 @@ impl Editor {
             recent: self.recent.clone(),
             left: self.left_open,
             right: self.right_open,
+            studio: self.studio_open,
             zoom: self.zoom_percent(cx),
         }
     }
@@ -3198,6 +3221,8 @@ impl Editor {
                 self.settings.remember(&opening);
                 self.recent = self.settings.recent.clone();
                 self.save_settings();
+                // The generating view goes: what it laid aside was of the sheet that goes.
+                self.close_studio(cx);
                 // A frame of the sheet that was on show goes with the sheet.
                 self.leave_frame();
                 let start = self.start_scale.map_or(Start::Fit, Start::Scale);
@@ -4161,31 +4186,272 @@ impl Editor {
 
     /// Tells the canvas how the editor wants the sheet shown.
     fn show_canvas_as_asked(&self, cx: &mut Context<Self>) {
-        self.canvas.update(cx, |canvas, cx| {
-            canvas.set_options(
-                Options {
-                    tool: self.tool,
-                    frame: self.frame,
-                    stage: self.animation.map(|animation| Stage {
-                        animation,
-                        moment: self.moment,
-                        // The skin is for stepping through an animation, not for watching it play.
-                        skin: (self.skin_on && self.playing.is_none()).then_some(self.skin),
-                    }),
-                    colour: self.colour,
-                    filled: self.filled,
-                    fill_tolerance: self.fill_tolerance,
-                    preview: self.preview,
-                    show_ignored: self.show_ignored,
-                    overlay: !self.bare,
-                },
-                cx,
-            )
+        let asked = if self.studio_open {
+            // Over the generating view the canvas shows a picture that is only looked at: no frame, no stage,
+            // no slices, and nothing for the pointer to change.
+            Options {
+                tool: self.tool,
+                frame: None,
+                stage: None,
+                colour: self.colour,
+                filled: self.filled,
+                fill_tolerance: self.fill_tolerance,
+                preview: false,
+                show_ignored: false,
+                overlay: false,
+                locked: true,
+            }
+        } else {
+            Options {
+                tool: self.tool,
+                frame: self.frame,
+                stage: self.animation.map(|animation| Stage {
+                    animation,
+                    moment: self.moment,
+                    // The skin is for stepping through an animation, not for watching it play.
+                    skin: (self.skin_on && self.playing.is_none()).then_some(self.skin),
+                }),
+                colour: self.colour,
+                filled: self.filled,
+                fill_tolerance: self.fill_tolerance,
+                preview: self.preview,
+                show_ignored: self.show_ignored,
+                overlay: !self.bare,
+                locked: false,
+            }
+        };
+        self.canvas.update(cx, |canvas, cx| canvas.set_options(asked, cx));
+    }
+
+    /// The generating view in place of the sheet and the columns: its two columns about the canvas, which shows
+    /// what the view holds over what it showed before.
+    fn studio_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.show_canvas_as_asked(cx);
+        let mut body = div().flex().h_full().min_w_0();
+        let studio = self.studio.clone();
+        if let (true, Some(studio)) = (self.left_open, studio.clone()) {
+            let left = studio.update(cx, |studio, cx| studio.left(window, cx));
+            body = body.child(column(Side::Left, self.left_width, cx).child(left));
+        }
+        let canvas = self.canvas.clone();
+        let held = studio.and_then(|studio| studio.read(cx).over().cloned());
+        // With nothing over the canvas yet, the view says what it is for, where the canvas is.
+        let said = held.is_none().then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    ely_core::typography::Label::new(i18n::text(cx, "gen.start"))
+                        .text_color(cx.theme().colors.fg_muted),
+                )
         });
+        body = body.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .relative()
+                .child(canvas)
+                .children(said),
+        );
+        if let (true, Some(studio)) = (self.right_open, self.studio.clone()) {
+            let right = studio.update(cx, |studio, cx| studio.right(window, cx));
+            body = body.child(column(Side::Right, self.right_width, cx).child(right));
+        }
+        body.into_any_element()
+    }
+
+    /// Whether the generating view stands in place of the sheet and the columns.
+    pub fn studio_open(&self) -> bool {
+        self.studio_open
+    }
+
+    /// The generating view, once it has been opened.
+    pub fn studio(&self) -> Option<&Entity<Studio>> {
+        self.studio.as_ref()
+    }
+
+    /// Opens the generating view, or closes it. A generation under way goes on either way.
+    pub fn toggle_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.studio_open {
+            self.close_studio(cx);
+        } else {
+            self.open_studio(window, cx);
+        }
+    }
+
+    /// The generating view in place of what the window shows. What the canvas showed is laid aside for, to go
+    /// back where it stood when the view closes.
+    pub fn open_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.studio_open || !self.has_image(cx) {
+            return;
+        }
+        if self.studio.is_none() {
+            let doc = self.doc.clone();
+            let editor = cx.weak_entity();
+            let generator = self.settings.generator.clone();
+            self.studio = Some(cx.new(|cx| Studio::new(doc, editor, generator, window, cx)));
+        }
+        // The frame on show now is the view's to follow, to put a result in and to take a picture from; the
+        // view keeps it rather than reading the editor back while the window is drawn.
+        let frame = self
+            .frame
+            .filter(|_| self.animation.is_none())
+            .and_then(|index| {
+                let frame = self.doc.read(cx).frames.get(index)?;
+                Some((index, (frame.w, frame.h)))
+            });
+        if let Some(studio) = &self.studio {
+            studio.update(cx, |studio, cx| studio.entered(frame, cx));
+        }
+        self.leave_preview(cx);
+        self.canvas.update(cx, |canvas, cx| canvas.aside(None, cx));
+        self.studio_open = true;
+        self.show_canvas_as_asked(cx);
+        // What the view held over the canvas the last time goes back over it.
+        if let Some(held) = self.studio.as_ref().and_then(|studio| studio.read(cx).over().cloned()) {
+            self.studio_hold(held, cx);
+        }
+        cx.notify();
+    }
+
+    /// The sheet and the columns back in the window, the canvas back as it stood.
+    pub fn close_studio(&mut self, cx: &mut Context<Self>) {
+        if !self.studio_open {
+            return;
+        }
+        self.studio_open = false;
+        self.canvas.update(cx, |canvas, cx| canvas.back(cx));
+        self.show_canvas_as_asked(cx);
+        cx.notify();
+    }
+
+    /// Shows `picture` on the canvas over what it showed before the generating view: fitted the first time, and
+    /// where the one before it stood after, when it is as large. Nothing comes of it with the view closed.
+    pub fn studio_hold(&mut self, picture: Arc<SheetImage>, cx: &mut Context<Self>) {
+        if !self.studio_open {
+            return;
+        }
+        self.canvas.update(cx, |canvas, cx| {
+            if canvas.laid_aside() {
+                canvas.hold(picture, cx);
+            } else {
+                canvas.aside(Some(picture), cx);
+            }
+        });
+    }
+
+    /// How far the generation under way is, for the status bar; `None` once it has ended.
+    pub fn generating(&mut self, steps: Option<(u32, u32)>, cx: &mut Context<Self>) {
+        if self.generating != steps {
+            self.generating = steps;
+            cx.notify();
+        }
+    }
+
+    /// Takes what the generating view keeps of `sd-cli` and the models as the settings.
+    pub fn generator_kept(&mut self, generator: Generator, cx: &mut Context<Self>) {
+        if self.settings.generator != generator {
+            self.settings.generator = generator;
+            self.save_settings_soon(cx);
+        }
+    }
+
+    /// The folder a file is saved to by default: the open one's, or the last one opened from.
+    pub fn last_dir(&self) -> Option<&Path> {
+        self.opened
+            .as_ref()
+            .and_then(|opened| opened.path().parent())
+            .or(self.settings.last_dir.as_deref())
+    }
+
+    /// Makes a frame of `picture`, named after the sheet, shows it in place of the generating view, and leaves the
+    /// view. One step. The frame's place among the frames.
+    pub fn generated_frame(&mut self, picture: &SheetImage, cx: &mut Context<Self>) -> anyhow::Result<usize> {
+        let stem = self.sheet.1.clone();
+        let made: anyhow::Result<usize> = self.doc.update(cx, |doc, cx| {
+            let taken: Vec<&str> = doc.frames.iter().map(|frame| frame.name.as_str()).collect();
+            let name = (1..)
+                .map(|n| format!("{stem}_gen{n:03}"))
+                .find(|name| !taken.contains(&name.as_str()))
+                .context("the names run out before the numbers do")?;
+            doc.checkpoint();
+            let at = doc.add_frame(Frame::from_image(picture, name)?);
+            cx.notify();
+            Ok(at)
+        });
+        let at = made?;
+        self.close_studio(cx);
+        self.show_frame(at, cx);
+        Ok(at)
+    }
+
+    /// Puts `picture` in place of the pixels of the frame on show, when it is as large as that frame. One step.
+    /// Whether it was: not when there is no frame on show, or the picture is of another size.
+    pub fn replaced_frame(&mut self, picture: &SheetImage, cx: &mut Context<Self>) -> anyhow::Result<bool> {
+        let Some(index) = self.frame else {
+            return Ok(false);
+        };
+        let Some(frame) = self.doc.read(cx).frames.get(index) else {
+            return Ok(false);
+        };
+        if (frame.w, frame.h) != (picture.w, picture.h) {
+            return Ok(false);
+        }
+        let into = Frame::from_image(picture, frame.name.clone())?;
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.clear(index, into.rect(), None);
+            doc.paste(index, &into, (0, 0));
+            cx.notify();
+        });
+        Ok(true)
+    }
+
+    /// For the screenshot check: makes a frame of the first slice, shows it, and opens the generating view over
+    /// it. The view, to be set up and asked in an update of its own; and where `sd-cli` is to be asked: `cli`
+    /// when given, else the stand-in beside the editor.
+    pub fn generate_check(
+        &mut self,
+        cli: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<(Entity<Studio>, PathBuf)> {
+        let name = self.frame_name_of(0, cx)?;
+        let made: anyhow::Result<usize> = self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            let frame = doc.frame_from_slice(0, name)?;
+            let at = doc.add_frame(frame);
+            cx.notify();
+            Ok(at)
+        });
+        self.show_frame(made?, cx);
+        self.open_studio(window, cx);
+        let studio = self
+            .studio
+            .clone()
+            .context("the generating view did not open")?;
+        let cli = match cli {
+            Some(cli) => cli,
+            None => std::env::current_exe()?
+                .parent()
+                .context("the editor runs from nowhere")
+                .map(|folder| folder.join("sd-cli-fake"))?,
+        };
+        Ok((studio, cli))
+    }
+
+    fn generate_action(&mut self, _: &Generate, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_studio(window, cx);
     }
 
     /// The columns between the toolbar and the status bar.
     fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.studio_open {
+            return self.studio_body(window, cx);
+        }
         // The selection is what a preview is kept to: another selection, another preview.
         if self.previewing
             && self
@@ -4275,7 +4541,8 @@ impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = self.root.clone();
         let toaster = self.toaster.clone();
-        let has_image = self.has_image(cx);
+        // The generating view stands over what is open even before anything is held over the canvas.
+        let has_image = self.has_image(cx) || self.studio_open;
         let bar = self.bar(cx);
         let readout = self.readout(cx);
         let path_input = self.path_input().clone();
@@ -4309,6 +4576,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::export_action))
             .on_action(cx.listener(Self::save_action))
             .on_action(cx.listener(Self::save_as_action))
+            .on_action(cx.listener(Self::generate_action))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.open_picked(paths.paths().to_vec(), window, cx)
             }))

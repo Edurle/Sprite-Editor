@@ -260,6 +260,9 @@ pub struct Options {
     /// The frame on show is a moment of an animation: the image is the animation's stage. `None` shows the frame
     /// alone, as large as itself.
     pub stage: Option<Stage>,
+    /// The picture on show is only looked at: a press pans, the right button and the keys do nothing, and no slice
+    /// is read under the pointer. For a picture the editor lays over what it shows, as in the generating view.
+    pub locked: bool,
 }
 
 impl Default for Options {
@@ -274,6 +277,7 @@ impl Default for Options {
             show_ignored: false,
             overlay: true,
             stage: None,
+            locked: false,
         }
     }
 }
@@ -290,6 +294,22 @@ pub struct Stage {
     pub moment: usize,
     /// The onion skin under the frame. `None` while nothing of the frames around is to show, as while playing.
     pub skin: Option<Skin>,
+}
+
+/// What the canvas showed before another picture was laid over it, kept to go back as it stood: the picture on show
+/// and where it stood, whether it was a frame or a stage, and what lay over the frame.
+struct Aside {
+    image: Option<Arc<SheetImage>>,
+    viewport: Viewport,
+    place: Option<Start>,
+    fitting: bool,
+    shown: Option<usize>,
+    frame_place: Option<Start>,
+    sheet_view: Option<Viewport>,
+    stage: Option<Stage>,
+    frame_at: Rect,
+    over: Option<Arc<SheetImage>>,
+    asked_over: Option<Arc<SheetImage>>,
 }
 
 /// The frame times of an automatic pan.
@@ -548,6 +568,8 @@ pub struct Canvas {
     asked_over: Option<Arc<SheetImage>>,
     /// The picture over the frame that the image is; `None` while the image is the frame's own picture.
     over: Option<Arc<SheetImage>>,
+    /// What was on show before a picture was laid over it, while one is.
+    aside: Option<Box<Aside>>,
 }
 
 impl EventEmitter<CanvasEvent> for Canvas {}
@@ -596,6 +618,7 @@ impl Canvas {
             paints: 0,
             asked_over: None,
             over: None,
+            aside: None,
         }
     }
 
@@ -662,6 +685,111 @@ impl Canvas {
         self.over.as_ref()
     }
 
+    /// Lays aside what the canvas shows, the sheet, a frame or a stage and where it stood, to show `picture` in its
+    /// place, fitted to the canvas: for a picture that is only looked at, as in the generating view. What was on
+    /// show goes back with [`Self::back`]. Nothing comes of asking twice: the picture on show is held with
+    /// [`Self::hold`].
+    pub fn aside(&mut self, picture: Option<Arc<SheetImage>>, cx: &mut Context<Self>) {
+        if self.aside.is_some() {
+            return;
+        }
+        self.aside = Some(Box::new(Aside {
+            image: self.image.take(),
+            viewport: self.viewport,
+            place: self.place,
+            fitting: self.fitting,
+            shown: self.shown,
+            frame_place: self.frame_place,
+            sheet_view: self.sheet_view,
+            stage: self.stage,
+            frame_at: self.frame_at,
+            over: self.over.take(),
+            asked_over: self.asked_over.take(),
+        }));
+        self.hover = None;
+        self.hover_slice = None;
+        self.press = None;
+        self.middle = None;
+        self.labels.clear();
+        self.stale = Rect::default();
+        self.shown = None;
+        self.sheet_view = None;
+        self.floating = None;
+        self.marquee = None;
+        self.shape = None;
+        self.stage = None;
+        self.frame_at = Rect::default();
+        self.settled = false;
+        self.arrived = Some(Instant::now());
+        self.image = picture;
+        self.place = Some(Start::Fit);
+        self.fitting = true;
+        cx.notify();
+    }
+
+    /// Whether a picture is laid over what the canvas shows.
+    pub fn laid_aside(&self) -> bool {
+        self.aside.is_some()
+    }
+
+    /// Shows `picture` where the picture laid over the canvas stands: where the one before it stood when it is of
+    /// the same size, fitted to the canvas when it is not, or there was none. Whether it went on show: nothing comes
+    /// of it with nothing laid aside.
+    pub fn hold(&mut self, picture: Arc<SheetImage>, cx: &mut Context<Self>) -> bool {
+        if self.aside.is_none() {
+            return false;
+        }
+        let size = (picture.w, picture.h);
+        let same = self
+            .image
+            .as_ref()
+            .is_some_and(|image| (image.w, image.h) == size);
+        self.hover = None;
+        self.hover_slice = None;
+        self.press = None;
+        self.image = Some(picture);
+        if !same {
+            self.place = Some(Start::Fit);
+            self.fitting = true;
+            self.settled = false;
+            self.arrived = Some(Instant::now());
+        }
+        cx.notify();
+        true
+    }
+
+    /// Puts back what the canvas showed before [`Self::aside`], where it stood. The document may have changed
+    /// meanwhile, so a frame or a stage is made to show again whole. Whether anything had been laid aside.
+    pub fn back(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(laid) = self.aside.take() else {
+            return false;
+        };
+        self.image = laid.image;
+        self.viewport = laid.viewport;
+        self.place = laid.place;
+        self.fitting = laid.fitting;
+        self.shown = laid.shown;
+        self.frame_place = laid.frame_place;
+        self.sheet_view = laid.sheet_view;
+        self.stage = laid.stage;
+        self.frame_at = laid.frame_at;
+        self.over = laid.over;
+        self.asked_over = laid.asked_over;
+        self.hover = None;
+        self.hover_slice = None;
+        self.press = None;
+        self.labels.clear();
+        self.transparency = None;
+        self.noted = true;
+        self.stale = self
+            .image
+            .as_ref()
+            .map_or(Rect::default(), |image| image.rect());
+        self.settled = false;
+        cx.notify();
+        true
+    }
+
     /// The frame on show in place of the sheet, if any.
     pub fn shows_frame(&self) -> Option<usize> {
         self.shown
@@ -693,6 +821,10 @@ impl Canvas {
     /// The document changed: what the slices show may have, their numbers may be other ones, and the frame on
     /// show may have other pixels, or be gone.
     fn slices_changed(&mut self, cx: &mut Context<Self>) {
+        // While another picture is laid over the canvas, what the document came to is settled when that goes back.
+        if self.aside.is_some() {
+            return;
+        }
         let doc = self.doc.read(cx);
         // What changed is said in the pixels of the frame on show: on a stage, where the frame stands.
         let changed = if self.stage.is_some() {
@@ -961,6 +1093,8 @@ impl Canvas {
         self.hover = None;
         self.stage = None;
         self.frame_at = Rect::default();
+        // What was laid aside was of the document that goes.
+        self.aside = None;
         self.store.update(cx, |store, _| store.clear(window));
         cx.notify();
     }
@@ -1336,8 +1470,8 @@ impl Canvas {
             self.hover = hover;
             cx.emit(CanvasEvent::Hover(hover));
         }
-        // A frame has no slices over it.
-        let under = if self.shown.is_some() {
+        // A frame has no slices over it, nor has a picture that is only looked at.
+        let under = if self.shown.is_some() || self.options.locked {
             None
         } else {
             hover.and_then(|hover| self.doc.read(cx).slice_at(hover.x, hover.y))
@@ -1356,7 +1490,7 @@ impl Canvas {
         };
         let (across, down) = self.to_canvas(at);
         let hover = self.pixel_under(across, down, cx);
-        let under = if self.shown.is_some() {
+        let under = if self.shown.is_some() || self.options.locked {
             None
         } else {
             hover.and_then(|hover| self.doc.read(cx).slice_at(hover.x, hover.y))
@@ -1489,6 +1623,8 @@ impl Canvas {
         let press = match self.options.tool {
             // The space bar pans, whatever the tool.
             _ if self.space => Some(Press::Pan { last: at }),
+            // A picture that is only looked at: a press pans and nothing else.
+            _ if self.options.locked => Some(Press::Pan { last: at }),
             // While a picture is over the frame only the selection works: the eyedropper reads nothing off it.
             _ if self.over.is_some() && self.options.tool != Tool::Marquee => None,
             Tool::Eyedropper => Some(Press::Pick { key: false }),
@@ -1623,6 +1759,10 @@ impl Canvas {
     /// The right button went down on the canvas: the eyedropper reads a colour, anything else asks for a menu of
     /// the slice under the pointer, where there are slices.
     fn right_pressed(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // A picture that is only looked at has no colour to read and no menu.
+        if self.options.locked {
+            return;
+        }
         if self.options.tool == Tool::Eyedropper {
             // On the sheet the right button reads the key colour; on a frame there is one colour to read.
             self.pick(event.position, self.shown.is_none(), cx);
@@ -2050,6 +2190,10 @@ impl Canvas {
         if self.space {
             return CursorStyle::OpenHand;
         }
+        // A picture that is only looked at is panned.
+        if self.options.locked {
+            return CursorStyle::OpenHand;
+        }
         // On a frame the tools draw in a crosshair, the move tool holds a hand over what it carries.
         if self.shown.is_some() {
             return match self.options.tool {
@@ -2365,7 +2509,11 @@ impl Render for Canvas {
 
         div()
             .id("canvas")
-            .key_context(keys::CONTEXT)
+            // A picture that is only looked at takes no keys: the tools and the steps through the frames are for
+            // what the canvas shows of the document.
+            .when(!self.options.locked, |canvas| {
+                canvas.key_context(keys::CONTEXT)
+            })
             .track_focus(&focus)
             .size_full()
             .bg(gpui::checkerboard(theme.colors.sunken, 8.0))

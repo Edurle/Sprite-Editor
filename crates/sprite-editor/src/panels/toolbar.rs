@@ -40,6 +40,8 @@ pub struct Bar {
     pub left: bool,
     /// Whether the column of slices is open.
     pub right: bool,
+    /// Whether the generating view stands in place of the sheet and the columns.
+    pub studio: bool,
     /// The zoom, in percent.
     pub zoom: SharedString,
 }
@@ -66,6 +68,19 @@ pub fn view(bar: &Bar, window: &mut Window, cx: &mut Context<Editor>) -> impl In
         .child(recent)
         .child(ToolbarSeparator)
         .child(project)
+        .child(
+            // Marked while the generating view is the one on show, as a tool in hand is.
+            Button::new("toolbar-generate", i18n::text(cx, "toolbar.generate"))
+                .icon(IconName::Sparkles)
+                .variant(if bar.studio {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .size(ControlSize::Sm)
+                .disabled(!sheet)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_studio(window, cx))),
+        )
         .child(ToolbarSeparator)
         .child(
             Button::new("toolbar-export", i18n::text(cx, "toolbar.export"))

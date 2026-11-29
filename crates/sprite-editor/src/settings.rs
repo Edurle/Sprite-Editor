@@ -31,6 +31,128 @@ impl Default for Column {
     }
 }
 
+/// Whether the model asked for pictures is a whole checkpoint or the diffusion part alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    #[default]
+    Checkpoint,
+    Diffusion,
+}
+
+/// A text encoder, by the flag `sd-cli` is given it with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Encoder {
+    #[default]
+    ClipL,
+    ClipG,
+    T5Xxl,
+    Llm,
+}
+
+/// How a picture is changed: by a reference picture and an instruction, or from a base picture and how much of it
+/// is drawn again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Edit {
+    #[default]
+    Reference,
+    Img2Img,
+}
+
+/// A model that can be asked for pictures: the files it is made of, and how it is asked by default.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    /// The model's weights.
+    pub diffusion: PathBuf,
+    pub kind: Kind,
+    pub vae: Option<PathBuf>,
+    /// The text encoders, each with its flag.
+    pub text: Vec<(Encoder, PathBuf)>,
+    /// The vision projector, the file still called mmproj; for changing a picture with a GGUF text encoder.
+    pub vision: Option<PathBuf>,
+    pub edit: Edit,
+    pub steps: u32,
+    pub cfg: f32,
+    /// The sampling method, as `sd-cli` names it.
+    pub method: String,
+    /// The sigmas asked for, as `sd-cli` takes them: a preset's name or a list of numbers.
+    pub sigmas: Option<String>,
+    /// The LoRAs in use, with their strengths.
+    pub loras: Vec<(PathBuf, f32)>,
+}
+
+impl Default for Profile {
+    /// Eight steps, no guidance beyond the text's, Euler, and no file.
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            diffusion: PathBuf::new(),
+            kind: Kind::Checkpoint,
+            vae: None,
+            text: Vec::new(),
+            vision: None,
+            edit: Edit::Reference,
+            steps: 8,
+            cfg: 1.0,
+            method: "euler".into(),
+            sigmas: None,
+            loras: Vec::new(),
+        }
+    }
+}
+
+impl Profile {
+    /// Whether the files are said that `sd-cli` needs: the model's, and a text encoder when the model is the
+    /// diffusion part alone.
+    pub fn whole(&self) -> bool {
+        !self.diffusion.as_os_str().is_empty()
+            && (self.kind == Kind::Checkpoint || !self.text.is_empty())
+    }
+}
+
+/// Asking `sd-cli` for pictures: where it is, the models, and what is left to other programs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Generator {
+    /// `sd-cli`, of stable-diffusion.cpp. `None` until it is said where it is, and then nothing is generated.
+    pub cli: Option<PathBuf>,
+    /// The models that can be asked.
+    pub profiles: Vec<Profile>,
+    /// The one asked last, by its name.
+    pub chosen: Option<String>,
+    /// How much of the graphics card's memory is left to other programs, in GiB.
+    pub reserve: f32,
+    /// Whether the VAE decodes in tiles: a third of the memory, some seconds more, and not quite the same pixels.
+    pub vae_tiling: bool,
+    /// The folder the LoRAs are listed from.
+    pub lora_dir: Option<PathBuf>,
+}
+
+impl Default for Generator {
+    fn default() -> Self {
+        Self {
+            cli: None,
+            profiles: Vec::new(),
+            chosen: None,
+            reserve: 0.0,
+            vae_tiling: false,
+            lora_dir: None,
+        }
+    }
+}
+
+impl Generator {
+    /// The profile asked last, when it is still there; else the first.
+    pub fn profile(&self) -> Option<&Profile> {
+        let named = self
+            .chosen
+            .as_ref()
+            .and_then(|chosen| self.profiles.iter().find(|profile| &profile.name == chosen));
+        named.or_else(|| self.profiles.first())
+    }
+}
+
 /// The settings file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,6 +169,8 @@ pub struct Settings {
     /// The column of tools left of the canvas, and the column of slices right of it.
     pub left: Column,
     pub right: Column,
+    /// Asking `sd-cli` for pictures.
+    pub generator: Generator,
 }
 
 /// What stands between a file's name and its folder in a list of the files opened last.
@@ -178,7 +302,9 @@ mod tests {
         sync::atomic::{AtomicU32, Ordering},
     };
 
-    use super::{COLUMN, FOLDER_AFTER, Column, RECENT, Settings, labelled};
+    use super::{
+        COLUMN, Column, Edit, Encoder, FOLDER_AFTER, Generator, Kind, Profile, RECENT, Settings, labelled,
+    };
 
     /// A path for a scratch file; each call gives a new name.
     fn scratch() -> PathBuf {
@@ -203,10 +329,80 @@ mod tests {
                 open: true,
                 width: 360.0,
             },
+            generator: Generator {
+                cli: Some(PathBuf::from("/opt/sd.cpp/bin/sd-cli")),
+                chosen: Some("Qwen 2.1 Turbo".into()),
+                reserve: 1.5,
+                vae_tiling: true,
+                lora_dir: Some(PathBuf::from("/models/loras")),
+                profiles: vec![Profile {
+                    name: "Qwen 2.1 Turbo".into(),
+                    diffusion: PathBuf::from("/models/qwen-image-2.1-turbo-Q4_K_M.gguf"),
+                    kind: Kind::Diffusion,
+                    vae: Some(PathBuf::from("/models/qwen_image_2.1_vae_bf16.safetensors")),
+                    text: vec![(Encoder::Llm, PathBuf::from("/models/Qwen3-VL-8B-Instruct.gguf"))],
+                    vision: Some(PathBuf::from("/models/mmproj-Qwen3VL-8B-Instruct-F16.gguf")),
+                    edit: Edit::Img2Img,
+                    steps: 8,
+                    cfg: 1.0,
+                    method: "euler".into(),
+                    sigmas: Some("qwen-image-2.1-turbo".into()),
+                    loras: vec![(PathBuf::from("/models/loras/a.safetensors"), 0.8)],
+                }],
+                ..Generator::default()
+            },
         };
         settings.save_to(&path).expect("save");
         assert_eq!(Settings::load_from(&path), settings);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_settings_file_from_before_there_was_generating_reads_with_nothing_to_generate() {
+        let path = scratch();
+        std::fs::write(&path, r#"{"locale": "en-US"}"#).expect("write");
+        let read = Settings::load_from(&path);
+        assert_eq!(read.generator, Generator::default());
+        let profile = Profile::default();
+        assert!(!profile.whole(), "no file is said yet");
+        assert_eq!(
+            (profile.steps, profile.cfg, profile.method.as_str()),
+            (8, 1.0, "euler")
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_profile_asked_last_is_the_one_asked_again_and_the_first_one_otherwise() {
+        let mut generator = Generator::default();
+        assert!(generator.profile().is_none(), "nothing to ask with no model");
+        let model = |name: &str, steps: u32| Profile {
+            name: name.into(),
+            diffusion: PathBuf::from("/models/one.gguf"),
+            kind: Kind::Diffusion,
+            text: vec![(Encoder::Llm, PathBuf::from("/models/llm.gguf"))],
+            steps,
+            ..Profile::default()
+        };
+        generator.profiles = vec![model("one", 8), model("two", 20)];
+        assert_eq!(generator.profile().map(|profile| profile.name.as_str()), Some("one"));
+        generator.chosen = Some("two".into());
+        assert_eq!(generator.profile().map(|profile| profile.steps), Some(20));
+        // Named one that is gone: the first stands in.
+        generator.chosen = Some("gone".into());
+        assert_eq!(generator.profile().map(|profile| profile.name.as_str()), Some("one"));
+    }
+
+    #[test]
+    fn a_model_whose_files_are_not_whole_is_said_so() {
+        let mut profile = Profile::default();
+        assert!(!profile.whole(), "no file at all");
+        profile.diffusion = PathBuf::from("/models/sd15.safetensors");
+        assert!(profile.whole(), "a whole checkpoint carries its encoders");
+        profile.kind = Kind::Diffusion;
+        assert!(!profile.whole(), "the diffusion part alone needs a text encoder");
+        profile.text = vec![(Encoder::ClipL, PathBuf::from("/models/clip_l.safetensors"))];
+        assert!(profile.whole());
     }
 
     #[test]

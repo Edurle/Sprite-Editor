@@ -11,6 +11,7 @@ ely-core.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 sprite-core.workspace = true
+sprite-gen.workspace = true
 image = { workspace = true, features = ["png"] }
 anyhow.workspace = true
 log.workspace = true

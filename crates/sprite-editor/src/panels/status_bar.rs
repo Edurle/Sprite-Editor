@@ -60,6 +60,18 @@ pub fn view(readout: &Readout, cx: &mut Context<Editor>) -> impl IntoElement {
             )),
         );
     }
+    // A picture being generated says how far it is, with the view open or closed.
+    if let Some((done, total)) = readout.generating {
+        bar = bar.left(
+            StatusBarItem::new("status-generating")
+                .icon(IconName::Sparkles)
+                .label(i18n::text_with(
+                    cx,
+                    "status.generating",
+                    &[("done", &done.to_string()), ("total", &total.to_string())],
+                )),
+        );
+    }
     if let Some(cursor) = readout.cursor {
         let [blue, green, red, _] = cursor.bgra;
         let swatch = div()

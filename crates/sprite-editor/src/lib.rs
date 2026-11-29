@@ -8,6 +8,7 @@ pub mod keys;
 pub mod pack;
 pub mod panels;
 pub mod settings;
+pub mod studio;
 #[cfg(target_os = "linux")]
 pub mod shot;
 pub mod slice;

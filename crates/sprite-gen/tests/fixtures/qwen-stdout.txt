@@ -1,0 +1,25 @@
+[I] Detected model family: Qwen Image 2.1 (qwen-image-2.1-turbo-Q4_K_M.gguf) --- generation.cpp:124
+[I] flash attention auto: CUDA0 -> on (CUDA MMA) --- flash_attn.cpp:74
+[I] conv2d direct auto: CUDA0 -> on (implicit GEMM) --- conv_direct.cpp:87
+[I] conv3d direct auto: CUDA0 -> on (implicit GEMM) --- conv_direct.cpp:87
+[I] Diffusion model weights: 4005.00 MiB --- model_runtime.cpp:483
+[I] Conditioner model weights: 5522.96 MiB --- model_runtime.cpp:483
+[I] using VAE for encoding / decoding --- component_builders.cpp:187
+[I] VAE weights: 644.38 MiB --- model_runtime.cpp:483
+[I] loading 397/399 tensors from /home/dzj/big_model/big_model/qwen_image_turbo/Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf --- model_loader.cpp:1181
+  |###                                               |  16/397 -  17.09MB/s[K  |#########                                         |  65/397 -   1.64GB/s[K  |####################                              | 152/397 -   3.02GB/s[K  |###########################                       | 209/397 -   2.96GB/s[K  |######################################            | 296/397 -   3.32GB/s[K  |##################################################| 397/397 -   4.31GB/s[K
+[I] loading tensors completed, taking 1.00s (read: 0.94s, memcpy: 0.00s, convert: 0.00s, copy_to_backend: 0.00s) --- model_loader.cpp:1451
+[I] computing condition graph completed, taking 2209 ms --- conditioner.hpp:3420
+[I] running in FLOW mode --- denoising_parameterization.cpp:67
+[I] sampling started: method=euler, steps=8 --- sampling.cpp:60
+[I] loading 265/265 tensors from /home/dzj/big_model/big_model/qwen_image_turbo/qwen-image-2.1-turbo-Q4_K_M.gguf --- model_loader.cpp:1181
+  |###                                               |  15/265 -   0.98MB/s[K  |##########                                        |  51/265 -   1.25GB/s[K  |#################                                 |  85/265 -   2.04GB/s[K  |#######################                           | 118/265 -   2.10GB/s[K  |#############################                     | 150/265 -   2.13GB/s[K  |####################################              | 189/265 -   2.28GB/s[K  |##########################################        | 221/265 -   2.29GB/s[K  |################################################# | 257/265 -   2.35GB/s[K  |##################################################| 265/265 -   2.44GB/s[K
+[I] loading tensors completed, taking 1.60s (read: 1.53s, memcpy: 0.00s, convert: 0.00s, copy_to_backend: 0.00s) --- model_loader.cpp:1451
+  |======>                                           | 1/8 -   4.79s/it - ETA 00:33[K  |============>                                     | 2/8 -   1.51s/it - ETA 00:18[K  |==================>                               | 3/8 -   1.53s/it - ETA 00:13[K  |=========================>                        | 4/8 -   1.51s/it - ETA 00:09[K  |===============================>                  | 5/8 -   1.48s/it - ETA 00:06[K  |=====================================>            | 6/8 -   1.48s/it - ETA 00:04[K  |===========================================>      | 7/8 -   1.48s/it - ETA 00:01[K  |==================================================| 8/8 -   1.47s/it[K
+[I] sampling completed, taking 15.25s --- sampling.cpp:99
+[I] loading 128/238 tensors from /home/dzj/big_model/big_model/qwen_image_turbo/qwen_image_2.1_vae_bf16.safetensors --- model_loader.cpp:1181
+  |#######                                           |  16/128 -  12.09MB/s[K  |####################                              |  50/128 -  57.07MB/s[K  |###########################                       |  69/128 - 596.76MB/s[K  |##################################################| 128/128 - 803.15MB/s[K
+[I] loading tensors completed, taking 0.60s (read: 0.14s, memcpy: 0.00s, convert: 0.19s, copy_to_backend: 0.10s) --- model_loader.cpp:1451
+[I] computing vae decode graph completed, taking 2.88s --- vae.hpp:372
+[I] save result image 0 to '/tmp/sd-probe/q/qpreview-out-000.png' (success) --- main.cpp:451
+[I] 1/1 images saved --- main.cpp:484

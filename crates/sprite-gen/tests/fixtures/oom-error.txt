@@ -1,0 +1,1 @@
+[E] generate failed: line 60, column 14: qwen_image_2_1 segment 3/34 (qwen_image_2_1.transformer_blocks.1) failed during weight preparation: execution engine cannot make enough memory available on CUDA0: need 1450.36 MB device / 1003.09 MB budget, available 1393.86 MB device / unlimited budget --- main.cpp:815

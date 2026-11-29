@@ -1,0 +1,105 @@
+[V] version: stable-diffusion.cpp version master-1127-79dc7ca-3-g82c19c8, commit 82c19c8 --- main.cpp:602
+[V] System Info: 
+   SSE3 = 1 |    SSSE3 = 1 |    AVX = 1 |    AVX_VNNI = 1 |    AVX2 = 1 |    F16C = 1 |    FMA = 1 |    BMI2 = 1 |    OPENMP = 1 |    REPACK = 1 |  --- main.cpp:603
+[V] parse '/home/dzj/comfyui-models/checkpoints/v1-5-pruned-emaonly.safetensors' using safetensors format, prefix = '' --- model_loader.cpp:230
+[I] Detected model family: SD 1.x (v1-5-pruned-emaonly.safetensors) --- generation.cpp:124
+[V] parse '/home/dzj/comfyui-models/checkpoints/v1-5-pruned-emaonly.safetensors' using safetensors format, prefix = '' --- model_loader.cpp:230
+[V] Initializing backend: CUDA0 --- ggml_extend_backend.cpp:421
+[I] loading 1/1145 tensors from /home/dzj/comfyui-models/checkpoints/v1-5-pruned-emaonly.safetensors --- model_loader.cpp:1181
+  |##################################################| 1/1 -   0.38MB/s[K
+[I] loading tensors completed, taking 0.01s (read: 0.00s, memcpy: 0.00s, convert: 0.00s, copy_to_backend: 0.00s) --- model_loader.cpp:1451
+[V] loaded alphas_cumprod from model file --- dit.cpp:125
+[V] unet: in_channels = 4, out_channels = 4, model_channels = 320, time_embed_dim = 1280, context_dim = 768, adm_in_channels = 2816, num_res_blocks = 2, tiny_unet = false --- unet.hpp:132
+[I] flash attention auto: CUDA0 -> on (CUDA MMA) --- flash_attn.cpp:74
+[I] conv2d direct auto: CUDA0 -> on (implicit GEMM) --- conv_direct.cpp:87
+[I] conv3d direct auto: CUDA0 -> on (implicit GEMM) --- conv_direct.cpp:87
+[I] Diffusion model weights: 2155.33 MiB --- model_runtime.cpp:483
+[V] parse '/home/dzj/comfyui-models/checkpoints/v1-5-pruned-emaonly.safetensors' using safetensors format, prefix = '' --- model_loader.cpp:230
+[I] Conditioner model weights: 469.44 MiB --- model_runtime.cpp:483
+[V] parse '/home/dzj/comfyui-models/checkpoints/v1-5-pruned-emaonly.safetensors' using safetensors format, prefix = '' --- model_loader.cpp:230
+[I] using VAE for encoding / decoding --- component_builders.cpp:187
+[V] vae decoder: ch = 128 --- auto_encoder_kl.hpp:529
+[I] VAE weights: 159.68 MiB --- model_runtime.cpp:483
+[V] auto-fit plan: 3 models, 4 phases --- run_plan.cpp:73
+[V]   CUDA0: available weight/compute budget 5907.50 MiB --- run_plan.cpp:75
+[V]   load_unet: 2155.33 MiB params -> CUDA0 --- run_plan.cpp:77
+[V]   load_text_encoder: 469.44 MiB params -> CUDA0 --- run_plan.cpp:77
+[V]   load_vae: 159.68 MiB params -> CUDA0 --- run_plan.cpp:77
+[V]   phase encode_prompt: load_text_encoder --- run_plan.cpp:91
+[V]   phase encode_prompt: load_text_encoder --- run_plan.cpp:91
+[V]   phase sample: load_unet --- run_plan.cpp:91
+[V]   phase vae_decode: load_vae --- run_plan.cpp:91
+[V] parse 'a pixel art red apple, 16-bit video game sprite, white background' to [['a pixel art red apple, 16-bit video game sprite, white background', 1], ] --- conditioner.hpp:405
+[V] split prompt "a pixel art red apple, 16-bit video game sprite, white background" to 16 tokens ["a</w>", "pixel</w>", "art</w>", "red</w>", "apple</w>", ",</w>", "1</w>", "6</w>", "-</w>", "bit</w>", "video</w>", "game</w>", "sprite</w>", ",</w>", "white</w>", "background</w>", ] --- bpe_tokenizer.cpp:245
+[V] clip build cached graph cut plan done (taking 0 ms) --- ggml_graph_cut.cpp:1032
+[I] loading 196/1145 tensors from /home/dzj/comfyui-models/checkpoints/v1-5-pruned-emaonly.safetensors --- model_loader.cpp:1181
+  |######                                            |  22/196 - 257.81MB/s[K  |##################################################| 196/196 -   1.84GB/s[K
+[I] loading tensors completed, taking 0.25s (read: 0.12s, memcpy: 0.00s, convert: 0.00s, copy_to_backend: 0.03s) --- model_loader.cpp:1451
+[V] model manager prepared params backend buffers (469.44 MB, 196 tensors, 1 blocks, VRAM) on CUDA0 --- model_manager.cpp:691
+[V] clip compute buffer size: 1.42 MB(VRAM) on CUDA0 (peak across 1 segment) --- execution_engine.cpp:753
+[V] clip compute buffer size: 0.02 MB(RAM) on CPU (peak across 1 segment) --- execution_engine.cpp:753
+[V] computing condition graph completed, taking 340 ms --- conditioner.hpp:547
+[V] conditioning cache stored (1/4) --- conditioning_cache.h:129
+[V] free compute buffer: 1.42 MB(VRAM) on CUDA0 --- compute_workspace.cpp:314
+[V] free compute buffer: 0.02 MB(RAM) on CPU --- compute_workspace.cpp:314
+[V] parse '' to [['', 1], ] --- conditioner.hpp:405
+[V] split prompt "" to 0 tokens [] --- bpe_tokenizer.cpp:245
+[V] clip compute buffer size: 1.42 MB(VRAM) on CUDA0 (peak across 1 segment) --- execution_engine.cpp:753
+[V] clip compute buffer size: 0.02 MB(RAM) on CPU (peak across 1 segment) --- execution_engine.cpp:753
+[V] computing condition graph completed, taking 8 ms --- conditioner.hpp:547
+[V] conditioning cache stored (2/4) --- conditioning_cache.h:129
+[V] free compute buffer: 1.42 MB(VRAM) on CUDA0 --- compute_workspace.cpp:314
+[V] free compute buffer: 0.02 MB(RAM) on CPU --- compute_workspace.cpp:314
+[I] running in eps-prediction mode --- denoising_parameterization.cpp:55
+[I] get_sigmas with discrete scheduler --- denoiser.hpp:1132
+[I] sampling started: method=euler, steps=8 --- sampling.cpp:60
+[V] batching compatible positive and negative UNet branches --- predictor.cpp:543
+[V] unet build cached graph cut plan done (taking 3 ms) --- ggml_graph_cut.cpp:1032
+[I] loading 686/1145 tensors from /home/dzj/comfyui-models/checkpoints/v1-5-pruned-emaonly.safetensors --- model_loader.cpp:1181
+  |##                                                |  18/686 -   6.10MB/s[K  |#################                                 | 230/686 -   1.33GB/s[K  |####################                              | 273/686 -   1.59GB/s[K  |############################                      | 371/686 -   1.89GB/s[K  |##################################                | 462/686 -   1.90GB/s[K  |#####################################             | 505/686 -   1.84GB/s[K  |##########################################        | 568/686 -   1.82GB/s[K  |################################################  | 649/686 -   1.98GB/s[K  |##################################################| 686/686 -   2.00GB/s[K
+[I] loading tensors completed, taking 1.60s (read: 1.10s, memcpy: 0.00s, convert: 0.09s, copy_to_backend: 0.14s) --- model_loader.cpp:1451
+[V] model manager prepared params backend buffers (2155.33 MB, 686 tensors, 3 blocks, VRAM) on CUDA0 --- model_manager.cpp:691
+[V] unet compute buffer size: 188.58 MB(VRAM) on CUDA0 (peak across 1 segment) --- execution_engine.cpp:753
+[V] unet compute buffer size: 0.58 MB(RAM) on CPU (peak across 1 segment) --- execution_engine.cpp:753
+  |======>                                           | 1/8 -   1.80s/it[K  |============>                                     | 2/8 -   7.62it/s[K  |==================>                               | 3/8 -   7.79it/s[K  |=========================>                        | 4/8 -   7.77it/s[K  |===============================>                  | 5/8 -   7.64it/s[K  |=====================================>            | 6/8 -   7.53it/s[K  |===========================================>      | 7/8 -   7.47it/s[K  |==================================================| 8/8 -   7.40it/s[K
+[I] sampling completed, taking 2.72s --- sampling.cpp:99
+[V] free compute buffer: 188.58 MB(VRAM) on CUDA0 --- compute_workspace.cpp:314
+[V] free compute buffer: 0.58 MB(RAM) on CPU --- compute_workspace.cpp:314
+[V] vae build cached graph cut plan done (taking 0 ms) --- ggml_graph_cut.cpp:1032
+[I] loading 140/1145 tensors from /home/dzj/comfyui-models/checkpoints/v1-5-pruned-emaonly.safetensors --- model_loader.cpp:1181
+  |#######                                           |  18/140 -  87.41MB/s[K  |##################################################| 140/140 - 939.25MB/s[K
+[I] loading tensors completed, taking 0.20s (read: 0.06s, memcpy: 0.00s, convert: 0.01s, copy_to_backend: 0.00s) --- model_loader.cpp:1451
+[V] model manager prepared params backend buffers ( 94.47 MB, 140 tensors, 1 blocks, VRAM) on CUDA0 --- model_manager.cpp:691
+[V] vae compute buffer size: 704.00 MB(VRAM) on CUDA0 (peak across 1 segment) --- execution_engine.cpp:753
+[V] vae compute buffer size: 0.06 MB(RAM) on CPU (peak across 1 segment) --- execution_engine.cpp:753
+[V] free compute buffer: 704.00 MB(VRAM) on CUDA0 --- compute_workspace.cpp:314
+[V] free compute buffer: 0.06 MB(RAM) on CPU --- compute_workspace.cpp:314
+[I] computing vae decode graph completed, taking 0.44s --- vae.hpp:372
+[V] auto-fit plan: 3 models, 4 phases --- run_plan.cpp:73
+[V]   CUDA0: available weight/compute budget 5708.05 MiB --- run_plan.cpp:75
+[V]   load_unet: 2155.33 MiB params -> CUDA0 --- run_plan.cpp:77
+[V]   load_text_encoder: 469.44 MiB params -> CUDA0 --- run_plan.cpp:77
+[V]   load_vae: 159.68 MiB params -> CUDA0 --- run_plan.cpp:77
+[V]   phase encode_prompt: load_text_encoder --- run_plan.cpp:91
+[V]   phase encode_prompt: load_text_encoder --- run_plan.cpp:91
+[V]   phase sample: load_unet --- run_plan.cpp:91
+[V]   phase vae_decode: load_vae --- run_plan.cpp:91
+[I] conditioning cache hit --- conditioning_cache.h:119
+[I] conditioning cache hit --- conditioning_cache.h:119
+[I] get_sigmas with discrete scheduler --- denoiser.hpp:1132
+[I] sampling started: method=euler, steps=8 --- sampling.cpp:60
+[V] batching compatible positive and negative UNet branches --- predictor.cpp:543
+[V] unet compute buffer size: 188.58 MB(VRAM) on CUDA0 (peak across 1 segment) --- execution_engine.cpp:753
+[V] unet compute buffer size: 0.58 MB(RAM) on CPU (peak across 1 segment) --- execution_engine.cpp:753
+  |======>                                           | 1/8 -   7.44it/s[K  |============>                                     | 2/8 -   7.42it/s[K  |==================>                               | 3/8 -   7.30it/s[K  |=========================>                        | 4/8 -   7.62it/s[K  |===============================>                  | 5/8 -   7.64it/s[K  |=====================================>            | 6/8 -   7.51it/s[K  |===========================================>      | 7/8 -   7.54it/s[K  |==================================================| 8/8 -   7.44it/s[K
+[I] sampling completed, taking 1.07s --- sampling.cpp:99
+[V] free compute buffer: 188.58 MB(VRAM) on CUDA0 --- compute_workspace.cpp:314
+[V] free compute buffer: 0.58 MB(RAM) on CPU --- compute_workspace.cpp:314
+[V] vae compute buffer size: 704.00 MB(VRAM) on CUDA0 (peak across 1 segment) --- execution_engine.cpp:753
+[V] vae compute buffer size: 0.06 MB(RAM) on CPU (peak across 1 segment) --- execution_engine.cpp:753
+[V] free compute buffer: 704.00 MB(VRAM) on CUDA0 --- compute_workspace.cpp:314
+[V] free compute buffer: 0.06 MB(RAM) on CPU --- compute_workspace.cpp:314
+[I] computing vae decode graph completed, taking 0.23s --- vae.hpp:372
+[I] save result image 0 to '/tmp/sd-probe/p/out-000.png' (success) --- main.cpp:451
+[I] save result image 1 to '/tmp/sd-probe/p/out-001.png' (success) --- main.cpp:451
+[I] 2/2 images saved --- main.cpp:484

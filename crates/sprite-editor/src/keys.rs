@@ -9,20 +9,21 @@ actions!(
         NudgeDownFar, NudgeLeftFar, NudgeRightFar, CarryUp, CarryDown, CarryLeft, CarryRight, CarryUpFar,
         CarryDownFar, CarryLeftFar, CarryRightFar, NextSlice, PrevSlice, Deselect, ZoomIn, ZoomOut,
         ZoomActual, ZoomFit, ToolPencil, ToolEraser, ToolFill, ToolLine, ToolRectangle, ToolEllipse,
-        ToolMarquee, ToolMove, ToolEyedropper, TogglePlay
+        ToolMarquee, ToolMove, ToolEyedropper, TogglePlay, Generate
     ]
 );
 
 /// The key context of the canvas: its keys work only while it has focus, so typing in a field never zooms or nudges.
 pub const CONTEXT: &str = "SpriteCanvas";
 
-/// Binds the keys. Open, Export, Save and SaveAs work anywhere in the window; the rest need the canvas.
+/// Binds the keys. Open, Export, Save, SaveAs and Generate work anywhere in the window; the rest need the canvas.
 pub fn bind(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(ely_core::secondary!("o"), Open, None),
         KeyBinding::new(ely_core::secondary!("e"), Export, None),
         KeyBinding::new(ely_core::secondary!("s"), Save, None),
         KeyBinding::new(ely_core::secondary!("shift-s"), SaveAs, None),
+        KeyBinding::new(ely_core::secondary!("g"), Generate, None),
     ]);
     bind_canvas(cx);
 }

@@ -96,7 +96,7 @@ fn main() {
                 }
             };
             #[cfg(target_os = "linux")]
-            if args.shot.is_some() || args.perf.is_some() {
+            if args.shot.is_some() || args.perf.is_some() || args.generate {
                 sprite_editor::shot::run(window, args.clone(), cx);
             }
             cx.activate(true);

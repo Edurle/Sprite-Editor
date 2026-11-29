@@ -5481,7 +5481,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sprite-core",
+ "sprite-gen",
  "x11rb",
+]
+
+[[package]]
+name = "sprite-gen"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "serde",
+ "serde_json",
+ "sprite-core",
 ]
 
 [[package]]

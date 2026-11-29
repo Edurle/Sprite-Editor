@@ -55,11 +55,20 @@ pub struct Args {
     /// stays; with `shot`, the picture is of the question, which has to be on screen. The question is then
     /// put away without an answer: for the checks on leaving what is not saved.
     pub ask: bool,
+    /// Make a frame of the first slice, open the generating view over it and ask `sd-cli` for a picture from a
+    /// fixed seed; make a frame of what comes and show it: for the checks on generating. With `shot`, the picture
+    /// of the window is of the view with what came on show, and what came is written beside it.
+    pub generate: bool,
+    /// With `--generate`: where `sd-cli` is. Without it the stand-in `sd-cli-fake` beside the editor is asked.
+    pub gen_cli: Option<PathBuf>,
+    /// With `--generate`: a file saying a model as the settings do, to ask with. Without it a made-up model is
+    /// asked for, which only the stand-in takes for one.
+    pub gen_models: Option<PathBuf>,
 }
 
 impl Args {
     /// How to call the editor.
-    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH] [--ask]";
+    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR] | --generate [--gen-cli FILE] [--gen-models FILE]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH] [--ask]";
 
     /// Reads arguments from `words`.
     pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
@@ -112,6 +121,11 @@ impl Args {
                 }
                 "--png" => args.png = Some(PathBuf::from(value("--png")?)),
                 "--ask" => args.ask = true,
+                "--generate" => args.generate = true,
+                "--gen-cli" => args.gen_cli = Some(PathBuf::from(value("--gen-cli")?)),
+                "--gen-models" => {
+                    args.gen_models = Some(PathBuf::from(value("--gen-models")?))
+                }
                 option if option.starts_with('-') => bail!("unknown option {option}"),
                 sheet => args.path = Some(PathBuf::from(sheet)),
             }
@@ -122,14 +136,19 @@ impl Args {
         if (args.paint || args.palette || args.project) && args.scale.is_none() {
             bail!("--paint, --palette and --project show a frame at a --scale; give both, as in --scale 4");
         }
-        // The checks on a frame, on an animation, on a palette and on a project each take the canvas.
+        // The checks on a frame, on an animation, on a palette, on a project and on generating each take the
+        // canvas.
         if usize::from(args.paint)
             + usize::from(args.animate)
             + usize::from(args.palette)
             + usize::from(args.project)
+            + usize::from(args.generate)
             > 1
         {
-            bail!("--paint, --animate, --palette and --project each take the canvas; give one of them");
+            bail!("--paint, --animate, --palette, --project and --generate each take the canvas; give one of them");
+        }
+        if (args.gen_cli.is_some() || args.gen_models.is_some()) && !args.generate {
+            bail!("--gen-cli and --gen-models are of generating; give --generate too");
         }
         if (args.onion || args.gif.is_some()) && !args.animate {
             bail!("--onion and --gif are of an animation; give --animate too");
@@ -148,6 +167,9 @@ impl Args {
         }
         if args.ask && args.verify {
             bail!("--ask draws its question over the canvas, and --verify would hold the picture against what is under it; give one of them");
+        }
+        if args.ask && args.generate {
+            bail!("--ask and --generate each take the window in turn and keep their own picture of it; give one of them");
         }
         Ok(args)
     }

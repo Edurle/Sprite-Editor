@@ -1,0 +1,4 @@
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 7704 MiB):
+  Device 0: NVIDIA GeForce RTX 5060, compute capability 12.0, VMM: yes, VRAM: 7704 MiB
+[E] cannot inspect model source '/nonexistent/model.safetensors': No such file or directory --- model_loader_files.cpp:32
+[E] generate failed: cannot read model family from '/nonexistent/model.safetensors' --- main.cpp:815

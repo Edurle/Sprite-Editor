@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sprite-core", "crates/sprite-editor"]
+members = ["crates/sprite-core", "crates/sprite-editor", "crates/sprite-gen"]
 
 [workspace.package]
 edition = "2024"
@@ -21,6 +21,7 @@ image = { version = "0.25", default-features = false }
 gif = "0.14"
 
 sprite-core = { path = "crates/sprite-core" }
+sprite-gen = { path = "crates/sprite-gen" }
 anyhow = "1"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }

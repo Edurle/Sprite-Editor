@@ -17,10 +17,14 @@ use crate::{
     app::{Editor, Opened},
     args::Args,
     canvas::{PerfReport, Verify},
+    settings::Profile,
 };
 
 /// How long to wait for the sheet to come on screen.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// How long a model may take with a picture: it loads some gigabytes before it says anything.
+const MODEL: Duration = Duration::from_secs(600);
 
 /// Why a window can be long about coming on screen, when it is nothing the editor did.
 const COVERED: &str = "Another window may be covering this one: the compositor sends a covered window a \
@@ -229,6 +233,21 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
         if let Some(path) = &args.png {
             code |= indexed_png(&window, path, cx).await;
         }
+        // A picture is asked of sd-cli from the generating view, made a frame and shown. With a picture asked
+        // for, it is of the view with what came on show, kept by the check itself, and what came is held against
+        // the window.
+        let generated = args.generate;
+        if generated {
+            code |= generating(
+                &window,
+                args.shot.as_deref(),
+                args.verify,
+                args.gen_cli.as_deref(),
+                args.gen_models.as_deref(),
+                cx,
+            )
+            .await;
+        }
         // Something is changed and the window is asked to close: whether to save first is asked, and the
         // window stays for the answer. With a picture asked for, it is of the question, once on screen.
         if args.ask {
@@ -236,6 +255,7 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
         }
         if let Some(path) = &args.shot
             && !args.ask
+            && !generated
         {
             // An animation is held against each of its moments in turn, a palette against the batch operation
             // previewed and done, and a project against each moment of the animation opened again; anything
@@ -513,6 +533,324 @@ async fn screenshot(
         if flat && close && entire { "PASS" } else { "FAIL" }
     );
     i32::from(!(flat && close && entire))
+}
+
+/// For the checks on generating. A frame of the first slice is made and the generating view opened over it;
+/// `sd-cli` at `cli` (the stand-in beside the editor when `None`) is asked for a picture from the seed 7 as the
+/// model in `models` says, a file as the settings are written (a made-up model when `None`, which only the
+/// stand-in takes for one, with the frame as the reference). What comes is written beside the picture of the
+/// window as `sd-cli` wrote it; with the view on show, the window is held against the picture when the picture is
+/// whole on the screen at a whole scale, and said not held when it is not. The picture is made a frame, and the
+/// frame's pixels held against it; undone, the frame is gone. The status is 0 when all of this holds.
+async fn generating(
+    window: &WindowHandle<Editor>,
+    shot: Option<&Path>,
+    verify: bool,
+    cli: Option<&Path>,
+    models: Option<&Path>,
+    cx: &mut gpui::AsyncApp,
+) -> i32 {
+    let model = match models {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<Profile>(&text) {
+                Ok(model) => Some(model),
+                Err(error) => {
+                    eprintln!("generate: {} does not say a model as the settings do: {error}", path.display());
+                    return 1;
+                }
+            },
+            Err(error) => {
+                eprintln!("generate: {} cannot be read: {error}", path.display());
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let said = cli.map_or_else(|| "the stand-in beside the editor".to_string(), |cli| cli.display().to_string());
+    let opened = window.update(cx, |editor, window, cx| {
+        editor.generate_check(cli.map(Path::to_path_buf), window, cx)
+    });
+    let (studio, cli) = match opened {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(error)) => {
+            eprintln!("generate: {error:#}");
+            return 1;
+        }
+        Err(error) => {
+            eprintln!("generate: the window is gone: {error}");
+            return 1;
+        }
+    };
+    // Set up and asked in an update of the view's own: asking keeps the settings in the editor, which is not
+    // updated from within an update of its own.
+    let asked = cx.update(|cx| studio.update(cx, |view, cx| view.check_setup(cli, model, cx)));
+    let (width, height) = match asked {
+        Ok(size) => size,
+        Err(error) => {
+            // The view is gone, or the canvas has no size.
+            eprintln!("generate: {error:#}");
+            return 1;
+        }
+    };
+    println!("generate: asked {said} for a picture {width} x {height} from the seed 7");
+    // The end is waited for by the clock, not by frames: a model loads for seconds before it says a word. The
+    // graphics card running out while decoding is sd-cli's own doing, some times in ten on a card that is nearly
+    // full: the view asks again at once, with the decoding in tiles, and that is said below.
+    let deadline = Instant::now() + MODEL;
+    loop {
+        let busy = window.update(cx, |editor, _, cx| {
+            let Some(view) = editor.studio() else {
+                return false;
+            };
+            view.read(cx).generating()
+        });
+        match busy {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(error) => {
+                eprintln!("generate: the window is gone: {error}");
+                return 1;
+            }
+        }
+        if Instant::now() >= deadline {
+            eprintln!("generate: it did not end in ten minutes");
+            return 1;
+        }
+        let _ = cx.background_executor().timer(Duration::from_millis(200)).await;
+    }
+    // What came, as the view holds it.
+    let came = window
+        .update(cx, |editor, _, cx| {
+            let view = editor.studio()?.read(cx);
+            Some((
+                view.results_len(),
+                view.problem(),
+                view.asked_again(),
+                view.reached(),
+                view.result_png(0),
+                view.result(0),
+            ))
+        })
+        .ok()
+        .flatten();
+    let Some((results, problem, asked_again, reached, png, picture)) = came else {
+        eprintln!("generate: the view is gone");
+        return 1;
+    };
+    if asked_again {
+        println!("generate: the graphics card ran out; the view asked again with the decoding in tiles");
+    }
+    if let Some(problem) = problem {
+        eprintln!("generate: FAIL: {problem}");
+        // What a failed generation left for looking into stays after the check does.
+        let kept = window
+            .update(cx, |editor, _, cx| {
+                editor.studio().and_then(|view| view.read(cx).failed().map(PathBuf::from))
+            })
+            .ok()
+            .flatten();
+        if let Some(kept) = kept {
+            eprintln!("generate: what it wrote is kept in {}", kept.display());
+        }
+        return 1;
+    }
+    if results == 0 {
+        eprintln!("generate: FAIL: no picture came");
+        return 1;
+    }
+    let (Some(png), Some(picture)) = (png, picture) else {
+        eprintln!("generate: FAIL: no picture is held");
+        return 1;
+    };
+    let steps = reached.map_or_else(|| "none was read".to_string(), |(done, total)| format!("{done} of {total} were read"));
+    println!("generate: {results} picture came, {} x {}; the steps said: {steps}", picture.w, picture.h);
+    let mut code = 0;
+    if let Some(shot) = shot {
+        let path = beside(shot, "generated");
+        match std::fs::write(&path, &png) {
+            Ok(()) => println!("generate: the picture as it came written to {}", path.display()),
+            Err(error) => {
+                eprintln!("generate: {} cannot be written: {error}", path.display());
+                code |= 1;
+            }
+        }
+    }
+    // Whether the picture is whole on the screen at a whole scale: only then is a capture of the window a
+    // picture of it, pixel for pixel.
+    let whole = window
+        .update(cx, |editor, _, cx| whole_on_screen(editor, picture.w, picture.h, cx))
+        .unwrap_or(false);
+    if !repainted(window, cx).await {
+        eprintln!("generate: the view did not come on screen in time. {COVERED}");
+        return code | 1;
+    }
+    if let Some(shot) = shot {
+        match still_capture(window, cx).await {
+            Some((width, height, bgrx)) => match write_png(shot, width, height, &bgrx) {
+                Ok(()) => println!("shot: {width}x{height} written to {}", shot.display()),
+                Err(error) => {
+                    eprintln!("shot: {error}");
+                    code |= 1;
+                }
+            },
+            None => code |= 1,
+        }
+    }
+    if verify {
+        code |= held(window, &picture, "the picture as it came, the view on show", whole, cx).await;
+    }
+    // Made a frame: its pixels are the picture's, to the byte, and it is on show with the view closed. Asked of
+    // the view in an update of its own, as its button asks it: from there the editor is asked, and neither looks
+    // the other up while the other is being updated.
+    let before = window.update(cx, |editor, _, cx| editor.doc().read(cx).frames.len());
+    cx.update(|cx| studio.update(cx, |view, cx| view.make_frame(cx)));
+    // The canvas shows the new frame from its next painting on: that is waited for before it is asked.
+    if !repainted(window, cx).await {
+        eprintln!("generate: the frame did not come on screen in time. {COVERED}");
+        code |= 1;
+    }
+    let stood = window.update(cx, |editor, _, cx| {
+        let doc = editor.doc().read(cx);
+        let frame = doc.frames.last()?;
+        Some((
+            doc.frames.len(),
+            frame.w == picture.w && frame.h == picture.h && frame.top()?.bgra == picture.bgra,
+            editor.studio_open(),
+            editor.canvas().read(cx).shows_frame(),
+            editor.studio().and_then(|view| view.read(cx).problem()),
+        ))
+    });
+    let mut made = 0;
+    let mut frames_before = None;
+    match (before, stood) {
+        (Ok(before), Ok(Some((after, same, open, shown, None)))) => {
+            println!(
+                "generate: a frame made of the picture, {} the picture's pixels to the byte; the view {}, the frame on show {}",
+                if same { "with" } else { "WITHOUT" },
+                if open { "still open" } else { "closed" },
+                if shown == Some(after - 1) { "as it should be" } else { "is not" }
+            );
+            if after != before + 1 || !same || open || shown != Some(after - 1) {
+                made = 1;
+            }
+            frames_before = Some(before);
+        }
+        (_, Ok(Some((.., Some(problem))))) => {
+            eprintln!("generate: FAIL: the frame could not be made: {problem}");
+            made = 1;
+        }
+        (before, after) => {
+            eprintln!(
+                "generate: FAIL: the frame could not be made: before {}, after {}",
+                match before { Ok(before) => before.to_string(), Err(error) => format!("the window is gone: {error}") },
+                match after { Ok(Some((after, ..))) => format!("{after} frames"), Ok(None) => "no frame".to_string(), Err(error) => format!("the window is gone: {error}") },
+            );
+            made = 1;
+        }
+    }
+    code |= made;
+    if verify && code == 0 {
+        // The frame is shown as large as it stands; it is held against the picture when whole on the screen.
+        let whole = window
+            .update(cx, |editor, _, cx| whole_on_screen(editor, picture.w, picture.h, cx))
+            .unwrap_or(false);
+        if !repainted(window, cx).await {
+            eprintln!("generate: the frame did not come on screen in time. {COVERED}");
+            return code | 1;
+        }
+        code |= held(window, &picture, "the picture made a frame, the frame on show", whole, cx).await;
+    }
+    // Undone, the frame is gone, as nothing had been generated: the frame of the first slice stands alone.
+    let undone = window.update(cx, |editor, _, cx| {
+        editor.undo(cx);
+        Some(editor.doc().read(cx).frames.len())
+    });
+    match (undone, frames_before) {
+        (Ok(Some(frames)), Some(before)) if frames == before => {
+            println!("generate: undone, {frames} frame stands, as before the picture was made a frame");
+        }
+        _ => {
+            eprintln!("generate: FAIL: the frame made of the picture was not undone");
+            code |= 1;
+        }
+    }
+    println!("generate: {}", if code == 0 { "PASS" } else { "FAIL" });
+    code
+}
+
+/// Whether the picture `w x h` on the canvas is whole on the screen, at a whole number of device pixels to a
+/// pixel: only then does a capture of the window show each of its pixels as a block of one colour.
+fn whole_on_screen(editor: &Editor, w: i32, h: i32, cx: &gpui::App) -> bool {
+    let canvas = editor.canvas().read(cx);
+    let viewport = canvas.viewport();
+    let shown = canvas.image().map(|image| (image.w, image.h));
+    let (view_w, view_h) = canvas.view_size();
+    // The picture's corner on a device pixel, its scale a whole number, and its far corner inside the canvas.
+    shown == Some((w, h))
+        && viewport.scale >= 1.0
+        && viewport.scale.fract() == 0.0
+        && viewport.x.fract() == 0.0
+        && viewport.y.fract() == 0.0
+        && viewport.x >= 0.0
+        && viewport.y >= 0.0
+        && viewport.x + w as f32 * viewport.scale <= view_w
+        && viewport.y + h as f32 * viewport.scale <= view_h
+}
+
+/// Brings the canvas to draw again until two frames more than now have been painted, so that what is read
+/// afterwards is the change and not what stood before, however slowly the compositor takes the window. `false`
+/// when that takes too long.
+async fn repainted(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) -> bool {
+    let first = window
+        .update(cx, |editor, _, cx| {
+            editor.canvas().update(cx, |_, cx| cx.notify());
+            editor.paints(cx)
+        })
+        .ok();
+    let Some(first) = first else {
+        return false;
+    };
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let painted = window
+            .update(cx, |editor, _, cx| {
+                editor.canvas().update(cx, |_, cx| cx.notify());
+                editor.paints(cx)
+            })
+            .ok();
+        if painted.is_some_and(|painted| painted >= first + 2) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let _ = cx.background_executor().timer(Duration::from_millis(20)).await;
+    }
+}
+
+/// Holds the still window against `picture`; when it cannot be held whole, that is said and nothing is held.
+/// The status is 0 when it was held and held, or said not held.
+async fn held(
+    window: &WindowHandle<Editor>,
+    picture: &SheetImage,
+    what: &str,
+    whole: bool,
+    cx: &mut gpui::AsyncApp,
+) -> i32 {
+    if !whole {
+        println!("verify: {what}: not held against the window; the picture is not whole on the screen at a whole scale");
+        return 0;
+    }
+    match hold(window, picture, what, cx).await {
+        Some((Verify { pixels, blocks, mixed_blocks, max_diff }, opaque)) => {
+            let flat = mixed_blocks == 0 && pixels > 0;
+            let close = max_diff <= 1;
+            let entire = blocks == opaque;
+            println!("verify: {what}: {}", if flat && close && entire { "PASS" } else { "FAIL" });
+            i32::from(!(flat && close && entire))
+        }
+        None => 1,
+    }
 }
 
 /// For the checks on leaving what is not saved. Something in what is open is changed, and the window is asked
