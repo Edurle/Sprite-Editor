@@ -43,6 +43,9 @@ pub mod param {
     pub const CUE_COLOUR: &str = "cue_colour";
     /// How wide the ring about a region is, in pixels of the picture sent.
     pub const CUE_WIDTH: &str = "cue_width";
+    /// That a region is to be painted into the picture the model is shown though the model takes one as its own:
+    /// `paint`. A model does not see its own mask, and a thing ringed for it to keep must be shown the ring.
+    pub const REGION_WAY: &str = "region_way";
 }
 
 /// What is to be done.

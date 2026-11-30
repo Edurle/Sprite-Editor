@@ -19,19 +19,25 @@ pub fn stacked(layers: &[&SheetImage]) -> SheetImage {
     let Some(first) = layers.first() else {
         return SheetImage::new(0, 0);
     };
-    // One layer alone is its own composite, pixel for pixel.
-    if let [only] = layers {
-        return (*only).clone();
-    }
     let (w, h) = (first.w, first.h);
-    let mut out = SheetImage::new(w, h);
     let rows: Vec<&[u8]> = layers
         .iter()
         .filter(|layer| (layer.w, layer.h) == (w, h))
         .map(|layer| layer.bgra.as_slice())
         .collect();
+    stacked_rows(&rows, w, h)
+}
+
+/// The layers whose pixels are `rows`, the lowest first and each `w x h` pixels, laid over one another as
+/// [`stacked`] lays layers; nothing at all is a picture of nothing.
+pub fn stacked_rows(rows: &[&[u8]], w: i32, h: i32) -> SheetImage {
+    let mut out = SheetImage::new(w, h);
     // From the top layer down, each laid over what was gathered of the layers above it, until what shows is
-    // opaque and nothing under it can show.
+    // opaque and nothing under it can show. One layer alone is itself, pixel for pixel.
+    if let [only] = rows {
+        out.bgra.copy_from_slice(only);
+        return out;
+    }
     for (at, shown) in out.bgra.chunks_exact_mut(4).enumerate() {
         let mut pixel = [0u8; 4];
         for row in rows.iter().rev() {
@@ -45,6 +51,28 @@ pub fn stacked(layers: &[&SheetImage]) -> SheetImage {
             }
         }
         shown.copy_from_slice(&pixel);
+    }
+    out
+}
+
+/// A copy of `picture` showing `share` of 255 as much: every pixel that much less opaque, and nothing else
+/// changed. A shadow of it under something else.
+pub fn faded(picture: &SheetImage, share: u8) -> SheetImage {
+    let mut out = picture.clone();
+    for pixel in out.bgra.chunks_exact_mut(4) {
+        pixel[3] = ((u16::from(pixel[3]) * u16::from(share)) / 255) as u8;
+    }
+    out
+}
+
+/// A copy of `picture` over white, whole: a pixel that shows nothing is white, and one that shows partly is
+/// white with that much of it over. What a model that draws nothing into a clear place is shown.
+pub fn over_white(picture: &SheetImage) -> SheetImage {
+    let white = [255u8, 255, 255, 255];
+    let mut out = picture.clone();
+    for pixel in out.bgra.chunks_exact_mut(4) {
+        let under: [u8; 4] = pixel.try_into().expect("a pixel");
+        pixel.copy_from_slice(&over(white, under));
     }
     out
 }
@@ -342,6 +370,28 @@ mod tests {
         // One layer alone is itself: a transparent pixel keeps the colour it stores.
         let keeps = picture(2, 1, &[bgra(1, 2, 3, 0), bgra(9, 8, 7, 255)]);
         assert_eq!(stacked(&[&keeps]).bgra, keeps.bgra);
+    }
+
+    #[test]
+    fn a_picture_is_faded_and_laid_over_white() {
+        let picture = picture(3, 1, &[bgra(1, 1, 1, 255), bgra(2, 2, 2, 128), bgra(3, 3, 3, 0)]);
+        let faint = faded(&picture, 128);
+        assert_eq!(
+            (0..3).map(|x| faint.pixel(x, 0)).collect::<Vec<_>>(),
+            vec![Some(bgra(1, 1, 1, 128)), Some(bgra(2, 2, 2, 64)), Some(bgra(3, 3, 3, 0))],
+            "half as opaque, the colours kept"
+        );
+        let on_white = over_white(&picture);
+        assert_eq!(on_white.pixel(0, 0), Some(bgra(1, 1, 1, 255)));
+        assert_eq!(on_white.pixel(1, 0), Some(bgra(128, 128, 128, 255)), "half of it over white");
+        assert_eq!(on_white.pixel(2, 0), Some(bgra(255, 255, 255, 255)), "nothing over white is white");
+        assert_eq!(picture.pixel(1, 0), Some(bgra(2, 2, 2, 128)), "the picture itself as it was");
+        // Rows as layers, and one row alone.
+        let rows = [picture.bgra.as_slice(), picture.bgra.as_slice()];
+        assert_eq!(stacked_rows(&rows, 3, 1).pixel(1, 0), Some(bgra(2, 2, 2, 191)), "half over half");
+        assert_eq!(stacked_rows(&rows[..1], 3, 1).bgra, picture.bgra);
+        assert_eq!(stacked_rows(&[], 2, 2).rect(), Rect::new(0, 0, 2, 2));
+        assert!(stacked_rows(&[], 2, 2).bgra.iter().all(|byte| *byte == 0));
     }
 
     #[test]

@@ -190,9 +190,14 @@ fn ready(job: &Job, catalog: &Catalog, model: &Model, root: &Path) -> Result<(Se
     }
     // The region: the model's own where it takes one, else painted into the picture it is shown. That a model
     // which takes neither was refused by the check.
+    // A model that sees rings and not masks is shown the ring, though it takes a mask, when the one asking says
+    // so: a thing ringed to be kept is not a region drawn again.
+    let shown = words(&job.params, param::REGION_WAY) == Some("paint");
     let (region, passed) = match &job.region {
         None => (None, Passed::None),
-        Some(region) if model.region.contains(&Way::Native) => (Some(there_region(region, &fit)?), Passed::Native),
+        Some(region) if model.region.contains(&Way::Native) && !shown => {
+            (Some(there_region(region, &fit)?), Passed::Native)
+        }
         Some(region) => {
             let sent_region = there_region(region, &fit)?;
             let (colour, width, outline) = cue(&job.params);
@@ -401,6 +406,41 @@ mod tests {
         assert_eq!(came.pixel(2, 2), Some(PAPER), "outside it: the base picture's");
         // Nothing is left behind of the run: the mask went with it and went with its folder.
         let _ = std::fs::read_dir(root());
+    }
+
+    #[test]
+    fn a_region_said_to_be_painted_is_shown_to_a_model_that_takes_masks_as_a_ring() {
+        let cli = stand_in("ok");
+        let catalog = testkit::catalog(vec![local("Qwen", cli.to_str())], &[]);
+        let model = catalog.model("Qwen").expect("the model").clone();
+        let mut job = testkit::job(&catalog, "Qwen", Task::Inpaint);
+        job.params.insert(param::REGION_WAY.to_owned(), "paint".into());
+        job.params.insert(param::CUE_STYLE.to_owned(), "outline".into());
+        let (sent, passed, _, _) = super::ready(&job, &catalog, &model, &root()).expect("made ready");
+        assert!(sent.region.is_none(), "no mask goes to sd-cli: the model does not see it, and the ring is shown");
+        let super::Passed::Painted { kept } = passed else {
+            panic!("{passed:?}")
+        };
+        let region = job.region.clone().expect("the region");
+        assert_eq!(
+            kept,
+            Some(region.eroded(super::CUE_WIDTH / 2 + 1)),
+            "cut to the ring's inside half and a pixel more"
+        );
+        let base = job.base().expect("the base").clone();
+        let Input::Base(shown) = &sent.images[0] else {
+            panic!("the base picture");
+        };
+        assert_eq!(
+            shown.bgra,
+            region.outlined(&base, super::CUE, super::CUE_WIDTH).expect("the sizes agree").bgra,
+            "the ring painted into the picture the model is shown"
+        );
+        // Without the say, the model's own mask, and the picture as it was.
+        let job = testkit::job(&catalog, "Qwen", Task::Inpaint);
+        let (sent, passed, _, _) = super::ready(&job, &catalog, &model, &root()).expect("made ready");
+        assert!(sent.region.is_some() && matches!(passed, super::Passed::Native));
+        assert_eq!(sent.images[0].image().bgra, job.images[0].image().bgra);
     }
 
     #[test]

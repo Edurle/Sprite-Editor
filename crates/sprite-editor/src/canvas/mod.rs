@@ -70,6 +70,27 @@ pub enum CanvasEvent {
     FrameGone,
     /// Escape, with a picture over the frame on show: the picture goes first, and the editor knows what it is.
     LeaveBatch,
+    /// The pointer on a picture the view draws on ([`Options::drawn`]): where it went down, moved to while down,
+    /// or was let go, in the picture's pixels, brought back onto the picture when it is off it. `erase` is the
+    /// right button, which takes away where the left adds.
+    Draw(Draw),
+}
+
+/// What the pointer did on a picture the view draws on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Draw {
+    Down {
+        at: (i32, i32),
+        erase: bool,
+    },
+    Move {
+        at: (i32, i32),
+        erase: bool,
+    },
+    Up {
+        at: (i32, i32),
+        erase: bool,
+    },
 }
 
 /// A sheet pixel and its colour.
@@ -263,6 +284,11 @@ pub struct Options {
     /// The picture on show is only looked at: a press pans, the right button and the keys do nothing, and no slice
     /// is read under the pointer. For a picture the editor lays over what it shows, as in the generating view.
     pub locked: bool,
+    /// The picture on show is drawn on by the view: a press, its drag and its letting go are told to the view in
+    /// the picture's pixels, and no tool of the canvas works; the space bar and the middle button still pan, and
+    /// the zoom and the steps back and forth still work. For a picture the view lays over what it shows and
+    /// composes itself, as in the parts view.
+    pub drawn: bool,
 }
 
 impl Default for Options {
@@ -278,6 +304,7 @@ impl Default for Options {
             overlay: true,
             stage: None,
             locked: false,
+            drawn: false,
         }
     }
 }
@@ -406,6 +433,10 @@ pub enum Press {
     Carry {
         from: (i32, i32),
         corner: (i32, i32),
+    },
+    /// Draw on the picture from where the pointer went down; `erase` is the right button.
+    Drawn {
+        erase: bool,
     },
 }
 
@@ -1625,6 +1656,11 @@ impl Canvas {
             _ if self.space => Some(Press::Pan { last: at }),
             // A picture that is only looked at: a press pans and nothing else.
             _ if self.options.locked => Some(Press::Pan { last: at }),
+            // A picture the view draws on: where the press is, is told to the view.
+            _ if self.options.drawn => self.sheet_pixel_near(at).map(|at| {
+                cx.emit(CanvasEvent::Draw(Draw::Down { at, erase: false }));
+                Press::Drawn { erase: false }
+            }),
             // While a picture is over the frame only the selection works: the eyedropper reads nothing off it.
             _ if self.over.is_some() && self.options.tool != Tool::Marquee => None,
             Tool::Eyedropper => Some(Press::Pick { key: false }),
@@ -1763,6 +1799,16 @@ impl Canvas {
         if self.options.locked {
             return;
         }
+        // A picture the view draws on: the right button draws too, and takes away.
+        if self.options.drawn {
+            if let Some(at) = self.sheet_pixel_near(event.position) {
+                self.pointer = Some(event.position);
+                self.press = Some(Press::Drawn { erase: true });
+                cx.emit(CanvasEvent::Draw(Draw::Down { at, erase: true }));
+                cx.notify();
+            }
+            return;
+        }
         if self.options.tool == Tool::Eyedropper {
             // On the sheet the right button reads the key colour; on a frame there is one colour to read.
             self.pick(event.position, self.shown.is_none(), cx);
@@ -1826,6 +1872,11 @@ impl Canvas {
                         }
                         cx.notify();
                     });
+                }
+            }
+            Press::Drawn { erase } => {
+                if let Some(at) = self.sheet_pixel_near(event.position) {
+                    cx.emit(CanvasEvent::Draw(Draw::Up { at, erase }));
                 }
             }
             Press::Pick { key } => self.pick(event.position, key, cx),
@@ -1992,6 +2043,13 @@ impl Canvas {
                     tool,
                 }
             }
+            press @ Press::Drawn { erase } => {
+                let Some(at) = self.sheet_pixel_near(at) else {
+                    return;
+                };
+                cx.emit(CanvasEvent::Draw(Draw::Move { at, erase }));
+                press
+            }
             press @ Press::Shape { from, tool } => {
                 let Some(to) = self.sheet_pixel_near(at) else {
                     return;
@@ -2067,7 +2125,9 @@ impl Canvas {
 
     /// Takes the selection away: the slices on the sheet, the pixels inside the selection on a frame.
     fn delete(&mut self, cx: &mut Context<Self>) {
-        if self.over.is_some() {
+        if self.over.is_some() || self.options.drawn {
+            // On a picture the view draws on, the key is the view's, if it is anyone's.
+            cx.propagate();
             return;
         }
         let inside = self.shown.zip(self.marquee);
@@ -2085,7 +2145,7 @@ impl Canvas {
     /// Moves the selection by (`dx`, `dy`) pixels; `far` makes it ten of them. On the sheet the selected slices
     /// go; on a frame the pixels inside the selection, and the selection with them.
     fn nudge(&mut self, dx: i32, dy: i32, far: bool, cx: &mut Context<Self>) {
-        if self.over.is_some() {
+        if self.over.is_some() || self.options.drawn {
             return;
         }
         let times = if far { 10 } else { 1 };
@@ -2116,6 +2176,11 @@ impl Canvas {
     /// Selects the next slice round the list, or the one before. With nothing selected the key goes on to move
     /// the focus, so that the keyboard is not held by the canvas.
     fn step_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.options.drawn {
+            // The key goes on to move the focus: the view's list may take it.
+            cx.propagate();
+            return;
+        }
         // On a frame, Tab goes on to the next frame and back: the editor knows them.
         if self.shown.is_some() {
             cx.emit(CanvasEvent::StepFrame(forward));
@@ -2137,6 +2202,11 @@ impl Canvas {
     /// Escape: on the sheet the slices are unselected; on a frame the selection goes, and with none there the
     /// editor may leave the frame.
     fn deselect(&mut self, cx: &mut Context<Self>) {
+        if self.options.drawn {
+            // On a picture the view draws on, Escape is the view's.
+            cx.propagate();
+            return;
+        }
         if self.over.is_some() {
             // The picture over the frame goes first, before the selection; the editor knows what it is.
             cx.emit(CanvasEvent::LeaveBatch);

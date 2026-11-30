@@ -6,6 +6,7 @@ pub mod canvas;
 pub mod i18n;
 pub mod keys;
 pub mod pack;
+pub mod parts;
 pub mod panels;
 pub mod settings;
 pub mod studio;

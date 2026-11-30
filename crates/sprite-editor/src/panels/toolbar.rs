@@ -42,6 +42,8 @@ pub struct Bar {
     pub right: bool,
     /// Whether the generating view stands in place of the sheet and the columns.
     pub studio: bool,
+    /// Whether the parts view stands in place of the sheet and the columns.
+    pub parts: bool,
     /// The zoom, in percent.
     pub zoom: SharedString,
 }
@@ -80,6 +82,19 @@ pub fn view(bar: &Bar, window: &mut Window, cx: &mut Context<Editor>) -> impl In
                 .size(ControlSize::Sm)
                 .disabled(!sheet)
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_studio(window, cx))),
+        )
+        .child(
+            // Marked while the parts view is the one on show, as a tool in hand is.
+            Button::new("toolbar-split", i18n::text(cx, "toolbar.split"))
+                .icon(IconName::Layers)
+                .variant(if bar.parts {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .size(ControlSize::Sm)
+                .disabled(!sheet)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_parts(window, cx))),
         )
         .child(ToolbarSeparator)
         .child(

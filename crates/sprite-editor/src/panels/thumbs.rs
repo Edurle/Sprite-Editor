@@ -139,7 +139,7 @@ fn blank() -> Arc<RenderImage> {
 }
 
 /// Frees an image nobody shows any more, or it stays in gpui's atlas.
-fn release(image: &Arc<RenderImage>, window: &mut Window) {
+pub(crate) fn release(image: &Arc<RenderImage>, window: &mut Window) {
     if let Err(error) = window.drop_image(image.clone()) {
         log::error!("thumbnails: one stayed in the atlas: {error}");
     }

@@ -1109,7 +1109,7 @@ impl Studio {
     // Asking.
 
     /// The model's files as `sd-cli` is given them.
-    fn models_of(profile: &Profile) -> sprite_gen::Models {
+    pub(crate) fn models_of(profile: &Profile) -> sprite_gen::Models {
         let flag = |encoder: Encoder| match encoder {
             Encoder::ClipL => sprite_gen::Encoder::ClipL,
             Encoder::ClipG => sprite_gen::Encoder::ClipG,
@@ -1875,7 +1875,7 @@ impl Drop for Studio {
 }
 
 /// Takes away the folder a failed generation left for looking into; one already gone is nothing.
-fn take_away(dir: &std::path::Path) {
+pub(crate) fn take_away(dir: &std::path::Path) {
     if let Err(error) = std::fs::remove_dir_all(dir)
         && error.kind() != std::io::ErrorKind::NotFound
     {
@@ -1885,20 +1885,20 @@ fn take_away(dir: &std::path::Path) {
 
 /// A value behind a lock that only this view reads and writes, from a few threads; a panic while it is held is
 /// not one of this view's, so the lock is taken back rather than given up on.
-struct Shared<T>(Mutex<T>);
+pub(crate) struct Shared<T>(Mutex<T>);
 
 impl<T> Shared<T> {
-    fn new(value: T) -> Arc<Self> {
+    pub(crate) fn new(value: T) -> Arc<Self> {
         Arc::new(Self(Mutex::new(value)))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, T> {
         self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
 /// A service's name as the view says it: by its id in the catalogue when the view has no name for it.
-fn provider_shown(provider: &str, cx: &App) -> String {
+pub(crate) fn provider_shown(provider: &str, cx: &App) -> String {
     match provider {
         "bailian" => i18n::text(cx, "ai.provider_bailian"),
         "volcengine" => i18n::text(cx, "ai.provider_volcengine"),
@@ -1909,7 +1909,7 @@ fn provider_shown(provider: &str, cx: &App) -> String {
 }
 
 /// What keeps a model from being asked now, as a line for the list and for the place a failure is said.
-fn lacking_of(missing: &Missing, cx: &App) -> SharedString {
+pub(crate) fn lacking_of(missing: &Missing, cx: &App) -> SharedString {
     match missing {
         Missing::Cli => i18n::text(cx, "ai.lacks_cli"),
         Missing::Key { variable: Some(name), .. } => i18n::text_with(cx, "ai.lacks_key", &[("name", name)]),
@@ -1921,7 +1921,7 @@ fn lacking_of(missing: &Missing, cx: &App) -> SharedString {
 
 /// Why an online run failed, as a line for the view: whose fault, in the view's words; then what the service
 /// said of it, cut short if it went on; then its mark of the request.
-fn said_of(failure: &sprite_ai::Failure, cx: &App) -> SharedString {
+pub(crate) fn said_of(failure: &sprite_ai::Failure, cx: &App) -> SharedString {
     let line = match failure.kind {
         Blame::Invalid => "ai.kind_invalid",
         Blame::Unavailable => "ai.kind_unavailable",
@@ -1957,7 +1957,7 @@ fn multiple_of(pixels: f64, multiple: i32, largest: i32) -> i32 {
 }
 
 /// A list of numbers, as `sd-cli` takes its sigmas; a preset's name stays a name, and is `None` here.
-fn parse_sigmas(sigmas: &str) -> Option<Vec<f32>> {
+pub(crate) fn parse_sigmas(sigmas: &str) -> Option<Vec<f32>> {
     let numbers: Vec<f32> = sigmas
         .split(',')
         .map(str::trim)
