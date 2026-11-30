@@ -45,14 +45,17 @@ fn layer_entry(frame: usize, layer: usize) -> String {
     format!("frame-{frame}-{layer}.png")
 }
 
-/// A frame as the file holds it: what it is called, how large it is, and the pixels of each of its layers, the
-/// lowest first. It carries no number saying whether it changed, so two are alike when every byte of them is.
+/// A frame as the file holds it: what it is called, how large it is, and the pixels and the name of each of its
+/// layers, the lowest first. It carries no number saying whether it changed, so two are alike when every byte of
+/// them is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Kept {
     name: String,
     w: i32,
     h: i32,
     layers: Vec<Vec<u8>>,
+    /// What each layer is called, when it is called anything.
+    names: Vec<Option<String>>,
 }
 
 impl Kept {
@@ -62,6 +65,7 @@ impl Kept {
             w: frame.w,
             h: frame.h,
             layers: frame.layers.iter().map(|layer| layer.bgra.clone()).collect(),
+            names: frame.layers.iter().map(|layer| layer.name.clone()).collect(),
         }
     }
 }
@@ -206,6 +210,9 @@ impl Plan {
             layers: (0..frame.layers.len())
                 .map(|layer| layer_entry(index, layer))
                 .collect(),
+            // What the layers are called is said only when one of them is; a file written before they could be
+            // has no word of it, and reads as layers called nothing.
+            names: frame.names.iter().any(Option::is_some).then(|| frame.names.clone()),
         });
         let described = Saved {
             format: FORMAT,
@@ -445,6 +452,7 @@ pub fn read(bytes: &[u8]) -> Result<Opened> {
             }
             layers.push(Layer {
                 bgra: image.bgra,
+                name: held.names.as_ref().and_then(|names| names.get(layer)).cloned().flatten(),
             });
         }
         frames.push(Frame {
@@ -650,12 +658,15 @@ struct One {
     name: Option<String>,
 }
 
-/// One frame: what it is called, how large it is, and the entry holding each of its layers.
+/// One frame: what it is called, how large it is, and the entry holding each of its layers; and what each layer
+/// is called, in a file written since layers could be called anything.
 #[derive(Debug, Serialize, Deserialize)]
 struct Layers {
     name: String,
     size: [i32; 2],
     layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    names: Option<Vec<Option<String>>>,
 }
 
 /// One animation.
@@ -1124,9 +1135,7 @@ mod tests {
             document.add_frame(frame);
         }
         let mut upper = Frame::new(6, 4, "over").expect("a frame");
-        upper.layers.push(Layer {
-            bgra: solid(6, 4, INK),
-        });
+        upper.layers.push(Layer::of(solid(6, 4, INK)));
         document.add_frame(upper);
         // A stroke on the first frame, so that it no longer shows what its slice does.
         document.line(0, (1, 1), (4, 1), Colour::rgb(0xFF, 0x00, 0x00), None);
@@ -1695,4 +1704,45 @@ mod tests {
         assert!(why.contains("compressed by method 8"), "{why}");
     }
 
+    #[test]
+    fn the_file_says_what_each_layer_is_called_and_one_written_before_it_does_not() {
+        let mut doc = everything();
+        let mut upper = Frame::new(6, 4, "over").expect("a frame");
+        upper.layers.push(Layer::of(solid(6, 4, INK)));
+        upper.layers.push(Layer {
+            bgra: solid(6, 4, INK),
+            name: Some("staff".to_owned()),
+        });
+        doc.add_frame(upper);
+        let over = doc.frames.len() - 1;
+        doc.checkpoint();
+        doc.rename_layer(over, 0, Some("source")).expect("a name");
+        doc.checkpoint();
+        doc.saved();
+        let (_, bytes) = saved(&doc);
+        let back = read(&bytes).expect("read back").document;
+        let names = |frames: &[Frame]| {
+            frames[over]
+                .layers
+                .iter()
+                .map(|layer| layer.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&back.frames),
+            vec![Some("source".to_owned()), None, Some("staff".to_owned())],
+            "a layer called nothing between two that are"
+        );
+        assert_eq!(back.frames[over].layers, doc.frames[over].layers, "pixels and names, all three");
+        // A file written before layers could be called anything says no word of it, and reads as layers called
+        // nothing.
+        let plain = described_so(&plan(&doc), |said| {
+            said["frames"][over].as_object_mut().expect("a frame").remove("names");
+        });
+        let back = read(&plain).expect("read back").document;
+        assert!(back.frames[over].layers.iter().all(|layer| layer.name.is_none()));
+        // And what the plan says of two documents is alike only when the names are.
+        let apart = plan(&doc).apart(&plan(&back));
+        assert_eq!(apart, vec!["the frames"], "pixels alike, names apart");
+    }
 }

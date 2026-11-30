@@ -17,6 +17,7 @@ pub mod mask;
 pub mod palette;
 pub mod pack;
 pub mod paint;
+pub mod parts;
 pub mod pixelate;
 pub mod project;
 pub mod reel;

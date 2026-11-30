@@ -17,7 +17,7 @@ use crate::{
     background::Background,
     colour::Colour,
     export,
-    frame::Frame,
+    frame::{Frame, Layer},
     paint::{self, Surface},
     palette::{self, Palette, Source},
     rect::Rect,
@@ -121,8 +121,37 @@ enum Change {
         frame: usize,
         before: String,
     },
+    /// Layers put in at one place of a frame, taken out of it or changed there: what stood at `at` before and
+    /// what stands after, one of them nothing. The layers after them move a place each way. The same change read
+    /// the other way round takes the step again. Only the layers that moved are kept, never the whole frame.
+    Layers {
+        frame: usize,
+        at: usize,
+        before: Vec<Layer>,
+        after: Vec<Layer>,
+    },
+    /// What a layer of a frame was called.
+    LayerName {
+        frame: usize,
+        layer: usize,
+        before: Option<String>,
+    },
     /// How the animations stood. Only names, places and times, so the whole of them is kept.
     Animations(Vec<Animation>),
+}
+
+impl Change {
+    /// Whether it is of the pixels or the layers of the frame at `frame`, whose place among the frames it does
+    /// not move.
+    fn is_of_frame(&self, frame: usize) -> bool {
+        match self {
+            Change::Pixels { frame: at, .. }
+            | Change::Layers { frame: at, .. }
+            | Change::LayerName { frame: at, .. }
+            | Change::Name { frame: at, .. } => *at == frame,
+            Change::Frame { .. } | Change::Table(_) | Change::Animations(_) => false,
+        }
+    }
 }
 
 /// A block of a layer's pixels as they stood: BGRA, a row at a time, at (`x`, `y`) of the frame.
@@ -160,8 +189,13 @@ impl Step {
         self.changes
             .iter()
             .map(|change| match change {
-                Change::Table(_) | Change::Name { .. } | Change::Animations(_) => 0,
+                Change::Table(_) | Change::Name { .. } | Change::LayerName { .. } | Change::Animations(_) => 0,
                 Change::Pixels { blocks, .. } => blocks.iter().map(Block::bytes).sum(),
+                Change::Layers { before, after, .. } => [before.as_slice(), after.as_slice()]
+                    .into_iter()
+                    .flatten()
+                    .map(|layer| layer.bgra.len())
+                    .sum(),
                 Change::Frame { before, after, .. } => [before.as_deref(), after.as_deref()]
                     .into_iter()
                     .flatten()
@@ -179,8 +213,12 @@ struct Pending {
     frames: Vec<FrameChange>,
     /// Each frame whose name it changed, and what it was called.
     names: Vec<(usize, String)>,
-    /// Each layer it wrote pixels in.
+    /// Each layer it wrote pixels in and has not noted among `ordered` yet.
     touches: Vec<Touch>,
+    /// The pixels it wrote, the layers it put in, took out, changed or moved, and what it called them, each as it
+    /// happened: the pixels of a frame are noted here before anything else is done to the frame's layers, so that
+    /// every place in here is a place that stood when it was noted, and the step is undone from the end.
+    ordered: Vec<Change>,
     /// How the animations stood when it began.
     animations: Vec<Animation>,
 }
@@ -223,6 +261,29 @@ impl Pending {
                             read(&layer.bgra, touch.w, block.rect()) != block.before
                         })
                     })
+            })
+            || self.ordered.iter().any(|change| match change {
+                Change::Pixels { frame, layer, blocks } => document
+                    .frames
+                    .get(*frame)
+                    .is_some_and(|frame| {
+                        frame
+                            .layers
+                            .get(*layer)
+                            .is_some_and(|layer| blocks.iter().any(|block| read(&layer.bgra, frame.w, block.rect()) != block.before))
+                    }),
+                // The layers the step left there are still the ones it left, and not what stood before.
+                Change::Layers { frame, at, before, after } => before != after
+                    && document
+                        .frames
+                        .get(*frame)
+                        .is_some_and(|frame| frame.layers.get(*at..).is_some_and(|stand| stand.len() >= after.len() && &stand[..after.len()] == after.as_slice())),
+                Change::LayerName { frame, layer, before } => document
+                    .frames
+                    .get(*frame)
+                    .and_then(|frame| frame.layers.get(*layer))
+                    .is_some_and(|layer| layer.name != *before),
+                _ => false,
             })
             || self.animations != document.animations
     }
@@ -320,6 +381,21 @@ impl Touch {
             .filter_map(|at| self.blocks[at].is_some().then(|| self.place(at)))
             .reduce(|around, rect| around.union(rect))
             .unwrap_or_default()
+    }
+
+    /// What the step keeps of the pixels written in this layer, over what the layer of `frame` stands now; `None`
+    /// when nothing written in it is different from before.
+    fn noted(&self, frame: &Frame) -> Option<Change> {
+        let layer = frame.layers.get(self.layer)?;
+        let blocks: Vec<Block> = self
+            .kept()
+            .filter(|block| read(&layer.bgra, self.w, block.rect()) != block.before)
+            .collect();
+        (!blocks.is_empty()).then_some(Change::Pixels {
+            frame: self.frame,
+            layer: self.layer,
+            blocks,
+        })
     }
 }
 
@@ -512,6 +588,7 @@ impl Document {
             frames: Vec::new(),
             names: Vec::new(),
             touches: Vec::new(),
+            ordered: Vec::new(),
             animations: self.animations.clone(),
         });
     }
@@ -526,6 +603,7 @@ impl Document {
             frames,
             names,
             touches,
+            mut ordered,
             animations,
         } = pending;
         let mut changes = Vec::new();
@@ -556,27 +634,16 @@ impl Document {
         if animations != self.animations {
             changes.push(Change::Animations(animations));
         }
-        // Of the blocks the step wrote in, only those it left different from before are a change.
+        // Of the blocks the step wrote in last, only those it left different from before are a change, and they
+        // come after everything it noted as it went.
         for touch in touches {
-            let Some(layer) = self
-                .frames
-                .get(touch.frame)
-                .and_then(|frame| frame.layers.get(touch.layer))
-            else {
-                continue;
-            };
-            let blocks: Vec<Block> = touch
-                .kept()
-                .filter(|block| read(&layer.bgra, touch.w, block.rect()) != block.before)
-                .collect();
-            if !blocks.is_empty() {
-                changes.push(Change::Pixels {
-                    frame: touch.frame,
-                    layer: touch.layer,
-                    blocks,
-                });
+            if let Some(frame) = self.frames.get(touch.frame)
+                && let Some(change) = touch.noted(frame)
+            {
+                ordered.push(change);
             }
         }
+        changes.extend(ordered);
         // A step that changed nothing leaves what there is to bring back.
         if changes.is_empty() {
             return;
@@ -633,11 +700,12 @@ impl Document {
     /// Carries out `step`, backwards to undo it or forwards to take it again, and says what that changed: the
     /// step the other way.
     ///
-    /// The changes are carried out by kind, each in the order it was noted: first the pixels and the names,
-    /// whose frames are where they stand now; then the frames made and taken, in their order when the step is
-    /// taken again and backwards when it is undone, since each of them moves the place of the frames after it;
-    /// then the slices and the animations, which stand apart from the places of the frames. The way back is
-    /// noted in the same order, so that it reads the same.
+    /// The changes are carried out by kind, each in the order it was noted: first the pixels of the layers, the
+    /// layers put in and taken and their names, whose places are where they stand now, from the last noted when the
+    /// step is undone, since each of them moves the place of those after it; then the frames made and taken, in
+    /// their order when the step is taken again and backwards when it is undone; then the slices and the
+    /// animations, which stand apart from the places of the frames. The way back is noted in the same order, so
+    /// that it reads the same.
     fn apply(&mut self, step: Step, backwards: bool) -> Step {
         let Step { number, changes } = step;
         let (mut back, mut back_frames, mut back_apart) = (Vec::new(), Vec::new(), Vec::new());
@@ -646,13 +714,17 @@ impl Document {
         let (mut pixels, mut frames, mut apart) = (Vec::new(), Vec::new(), Vec::new());
         for change in changes {
             match change {
-                Change::Pixels { .. } | Change::Name { .. } => pixels.push(change),
+                Change::Pixels { .. }
+                | Change::Name { .. }
+                | Change::Layers { .. }
+                | Change::LayerName { .. } => pixels.push(change),
                 Change::Frame { .. } => frames.push(change),
                 Change::Table(_) | Change::Animations(_) => apart.push(change),
             }
         }
         if backwards {
             frames.reverse();
+            pixels.reverse();
         }
         for change in pixels.into_iter().chain(frames).chain(apart) {
             match change {
@@ -689,6 +761,57 @@ impl Document {
                         layer,
                         blocks: now,
                     });
+                }
+                Change::Layers {
+                    frame,
+                    at,
+                    before,
+                    after,
+                } => {
+                    let Some(frame_now) = self.frames.get_mut(frame) else {
+                        continue;
+                    };
+                    // The step turned `before` into `after`; this takes it the other way: what stands there is
+                    // the one it left, and the other goes in its place. The layers after them move a place each
+                    // way, as they did for the step.
+                    let (put, stood) = if backwards {
+                        (before, after.len())
+                    } else {
+                        (after, before.len())
+                    };
+                    let end = at + stood;
+                    if at > frame_now.layers.len() || end > frame_now.layers.len() {
+                        continue;
+                    }
+                    let now = put.clone();
+                    let was: Vec<Layer> = frame_now.layers.splice(at..end, put).collect();
+                    frame_now.version = fresh_version();
+                    dirty = dirty.union(frame_now.rect());
+                    // What stood and what stands: the step the other way round.
+                    let (before, after) = if backwards { (now, was) } else { (was, now) };
+                    back.push(Change::Layers {
+                        frame,
+                        at,
+                        before,
+                        after,
+                    });
+                }
+                Change::LayerName {
+                    frame,
+                    layer,
+                    before,
+                } => {
+                    if let Some(named) = self
+                        .frames
+                        .get_mut(frame)
+                        .and_then(|frame| frame.layers.get_mut(layer))
+                    {
+                        back.push(Change::LayerName {
+                            frame,
+                            layer,
+                            before: std::mem::replace(&mut named.name, before),
+                        });
+                    }
                 }
                 Change::Frame {
                     index,
@@ -755,8 +878,10 @@ impl Document {
                 }
             }
         }
-        // Undone, the frames went from the last made to the first. The way back is read from the first.
+        // Undone, the frames went from the last made to the first, and the pixels and the layers from the last
+        // noted to the first. The way back is read from the first.
         if backwards {
+            back.reverse();
             back_frames.reverse();
         }
         back.extend(back_frames);
@@ -809,7 +934,8 @@ impl Document {
     }
 
     /// Notes for the step under way that the frame at `index` is about to change as a whole or to go: what
-    /// stands there is kept, whole. Pixels of it the step wrote already count as it stood before the step.
+    /// stands there is kept, whole. Pixels of it the step wrote, and the layers it put in, took or renamed, count
+    /// as it stood before the step.
     fn frame_changing(&mut self, index: usize) {
         let Some(pending) = self.pending.as_mut() else {
             return;
@@ -827,8 +953,49 @@ impl Document {
                     write(&mut layer.bgra, before.w, block.rect(), &block.before);
                 }
             }
+            // What was noted of the frame's layers as the step went is taken back on the copy, from the last, so
+            // that the copy is the frame as it stood when the step began.
+            for change in pending.ordered.iter().rev() {
+                match change {
+                    Change::Pixels {
+                        frame,
+                        layer,
+                        blocks,
+                    } if *frame == index => {
+                        if let Some(layer) = before.layers.get_mut(*layer) {
+                            for block in blocks {
+                                write(&mut layer.bgra, before.w, block.rect(), &block.before);
+                            }
+                        }
+                    }
+                    Change::Layers {
+                        frame,
+                        at,
+                        before: stood,
+                        after,
+                    } if *frame == index => {
+                        let end = (*at + after.len()).min(before.layers.len());
+                        if *at <= end {
+                            before.layers.splice(*at..end, stood.clone());
+                        }
+                    }
+                    Change::LayerName {
+                        frame,
+                        layer,
+                        before: name,
+                    } if *frame == index => {
+                        if let Some(layer) = before.layers.get_mut(*layer) {
+                            layer.name = name.clone();
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         pending.touches.retain(|touch| touch.frame != index);
+        pending
+            .ordered
+            .retain(|change| !change.is_of_frame(index));
         pending.frames.push(FrameChange {
             index,
             before: before.map(Box::new),
@@ -860,6 +1027,13 @@ impl Document {
     ///
     /// The part of the frame it wrote in; empty when there is no such frame or it wrote nothing.
     fn edit(&mut self, index: usize, edit: impl FnOnce(&mut Edit<'_>)) -> Rect {
+        let top = self.frames.get(index).map_or(0, |frame| frame.layers.len().saturating_sub(1));
+        self.edit_layer(index, top, edit)
+    }
+
+    /// Lends the layer at `layer` of the frame at `index` to `edit`, as [`Self::edit`] lends the top one. In the
+    /// indexed mode what was written shows the palette's colours, as there.
+    pub fn edit_layer(&mut self, index: usize, layer: usize, edit: impl FnOnce(&mut Edit<'_>)) -> Rect {
         let Document {
             frames,
             pending,
@@ -873,15 +1047,15 @@ impl Document {
             return Rect::default();
         };
         let (w, h) = (frame.w, frame.h);
-        let Some(top) = frame.layers.len().checked_sub(1) else {
+        if frame.layers.get(layer).is_none() {
             *dirty = Rect::default();
             return Rect::default();
-        };
-        let touched = pending.as_mut().and_then(|pending| pending.touch(index, top, w, h));
+        }
+        let touched = pending.as_mut().and_then(|pending| pending.touch(index, layer, w, h));
         let mut edit_of = Edit {
             w,
             h,
-            bgra: &mut frame.layers[top].bgra,
+            bgra: &mut frame.layers[layer].bgra,
             touch: touched,
         };
         edit(&mut edit_of);
@@ -899,7 +1073,7 @@ impl Document {
             let mut edit_of = Edit {
                 w,
                 h,
-                bgra: &mut frame.layers[top].bgra,
+                bgra: &mut frame.layers[layer].bgra,
                 touch: None,
             };
             match kept {
@@ -914,6 +1088,59 @@ impl Document {
             }
         }
         touched
+    }
+
+    /// Notes among the step's changes, in their order, the pixels the step wrote so far in the frame at `index`:
+    /// what is noted of the frame next stands after them. Nothing is noted while there is no step under way.
+    fn flush(&mut self, index: usize) {
+        let Document {
+            frames,
+            pending,
+            ..
+        } = self;
+        let Some(pending) = pending.as_mut() else {
+            return;
+        };
+        let (mine, rest): (Vec<Touch>, Vec<Touch>) =
+            std::mem::take(&mut pending.touches).into_iter().partition(|touch| touch.frame == index);
+        pending.touches = rest;
+        let Some(frame) = frames.get(index) else {
+            return;
+        };
+        for touch in mine {
+            if let Some(change) = touch.noted(frame) {
+                pending.ordered.push(change);
+            }
+        }
+    }
+
+    /// Puts `after` in place of the `before` layers at `at` of the frame at `index`, as one step's work: the
+    /// layers that were there are said back. `None` when there is no such frame or no such layers there.
+    fn splice(&mut self, index: usize, at: usize, before: usize, after: Vec<Layer>) -> Option<Vec<Layer>> {
+        // The pixels the step wrote in the frame stand at places that move with this: they are noted first.
+        self.flush(index);
+        let Some(frame) = self.frames.get_mut(index) else {
+            self.dirty = Rect::default();
+            return None;
+        };
+        let end = at + before;
+        if at > frame.layers.len() || end > frame.layers.len() {
+            self.dirty = Rect::default();
+            return None;
+        }
+        let rect = frame.rect();
+        let was: Vec<Layer> = frame.layers.splice(at..end, after.clone()).collect();
+        frame.version = fresh_version();
+        self.dirty = rect;
+        if let Some(pending) = self.pending.as_mut() {
+            pending.ordered.push(Change::Layers {
+                frame: index,
+                at,
+                before: was.clone(),
+                after,
+            });
+        }
+        Some(was)
     }
 
     /// The slice at `index`, if there is one.
@@ -1314,6 +1541,129 @@ impl Document {
     /// The frame at `index` as it shows, whole; `None` when there is no such frame.
     pub fn frame_picture(&self, index: usize) -> Option<export::Picture> {
         self.frames.get(index).map(Frame::picture)
+    }
+
+    // Layers. The lowest layer of a frame is what the frame was made of; the ones above it are laid over it, a
+    // part each. What is kept to undo is the layer that moved, never the whole frame.
+
+    /// The layers of the frame at `index`, the lowest first; empty when there is no such frame.
+    pub fn layers(&self, index: usize) -> &[Layer] {
+        self.frames.get(index).map_or(&[], |frame| frame.layers.as_slice())
+    }
+
+    /// The layer at `at` of the frame at `index`; `None` when there is no such frame or layer.
+    pub fn layer(&self, index: usize, at: usize) -> Option<&Layer> {
+        self.frames.get(index).and_then(|frame| frame.layers.get(at))
+    }
+
+    /// Puts `layer` into the frame at `index` at `at`, the layers from there up moving a place up; `at` past the
+    /// top puts it on top. In the indexed mode the layer shows the palette's colours from the first. The place it
+    /// took; `None` when there is no such frame.
+    pub fn add_layer(&mut self, index: usize, at: usize, mut layer: Layer) -> Option<usize> {
+        let frame = self.frames.get(index)?;
+        let at = at.min(frame.layers.len());
+        if self.indexed && let Some(palette) = self.palette.as_ref() {
+            let (w, h) = (frame.w, frame.h);
+            palette::snap(
+                &mut Edit {
+                    w,
+                    h,
+                    bgra: &mut layer.bgra,
+                    touch: None,
+                },
+                Rect::new(0, 0, w, h),
+                palette,
+            );
+        }
+        self.splice(index, at, 0, vec![layer]).map(|_| at)
+    }
+
+    /// Takes the layer at `at` out of the frame at `index`. The last layer stays: a frame has one at the least.
+    /// Whether there was one to take.
+    pub fn remove_layer(&mut self, index: usize, at: usize) -> bool {
+        let there = self
+            .frames
+            .get(index)
+            .is_some_and(|frame| frame.layers.len() > 1 && at < frame.layers.len());
+        there && self.splice(index, at, 1, Vec::new()).is_some()
+    }
+
+    /// Puts `layer`, which must hold as many pixels as the frame, in place of the layer at `at` of the frame at
+    /// `index`. In the indexed mode it shows the palette's colours from the first. Whether it did.
+    pub fn replace_layer(&mut self, index: usize, at: usize, mut layer: Layer) -> bool {
+        let Some(frame) = self.frames.get(index) else {
+            self.dirty = Rect::default();
+            return false;
+        };
+        if layer.bgra.len() != (frame.w * frame.h * 4) as usize || at >= frame.layers.len() {
+            self.dirty = Rect::default();
+            return false;
+        }
+        if self.indexed && let Some(palette) = self.palette.as_ref() {
+            let (w, h) = (frame.w, frame.h);
+            palette::snap(
+                &mut Edit {
+                    w,
+                    h,
+                    bgra: &mut layer.bgra,
+                    touch: None,
+                },
+                Rect::new(0, 0, w, h),
+                palette,
+            );
+        }
+        self.splice(index, at, 1, vec![layer]).is_some()
+    }
+
+    /// Carries the layer at `from` of the frame at `index` to stand at `to` among the frame's layers, the layers
+    /// between moving a place each way. Whether it moved.
+    pub fn move_layer(&mut self, index: usize, from: usize, to: usize) -> bool {
+        let Some(frame) = self.frames.get(index) else {
+            self.dirty = Rect::default();
+            return false;
+        };
+        if from >= frame.layers.len() {
+            self.dirty = Rect::default();
+            return false;
+        }
+        let to = to.min(frame.layers.len() - 1);
+        if from == to {
+            self.dirty = Rect::default();
+            return false;
+        }
+        let Some(took) = self.splice(index, from, 1, Vec::new()) else {
+            return false;
+        };
+        let [layer] = <Vec<Layer> as TryInto<[Layer; 1]>>::try_into(took).expect("one layer was taken");
+        self.splice(index, to, 0, vec![layer]).is_some()
+    }
+
+    /// Calls the layer at `at` of the frame at `index` `name`, unless that is no name for a file; `None` calls it
+    /// nothing.
+    pub fn rename_layer(&mut self, index: usize, at: usize, name: Option<&str>) -> Result<()> {
+        let name = name.map(str::trim).filter(|name| !name.is_empty());
+        if let Some(name) = name
+            && !export::is_file_name(name)
+        {
+            bail!("{name:?} is no name for a file");
+        }
+        let layer = self
+            .frames
+            .get_mut(index)
+            .and_then(|frame| frame.layers.get_mut(at))
+            .context("there is no layer at this place in the frame")?;
+        if layer.name.as_deref() != name {
+            if let Some(pending) = self.pending.as_mut() {
+                pending.ordered.push(Change::LayerName {
+                    frame: index,
+                    layer: at,
+                    before: layer.name.clone(),
+                });
+            }
+            layer.name = name.map(str::to_owned);
+        }
+        self.dirty = Rect::default();
+        Ok(())
     }
 
     // Pixels. An edit belongs to the step under way however many times it is called in it, so a stroke is many
@@ -1847,7 +2197,7 @@ impl Snapshot {
 mod tests {
     use std::sync::Arc;
 
-    use super::Document;
+    use super::{Change, Document, Layer, Step};
     use crate::{
         SheetImage,
         animation::{Animation, Moment, Skin},
@@ -3480,5 +3830,344 @@ mod tests {
         assert_eq!(document.undo.len(), steps + 1);
         assert!(document.undo());
         assert!(!document.indexed, "the mode came on as a step, and goes off with it");
+    }
+
+    // The layers of a frame.
+
+    const RED_PX: [u8; 4] = [0, 0, 255, 255];
+    const GREEN_PX: [u8; 4] = [0, 255, 0, 255];
+    const BLUE_PX: [u8; 4] = [255, 0, 0, 255];
+    const YELLOW_PX: [u8; 4] = [0, 255, 255, 255];
+
+    /// A layer of `w x h` pixels, each `colour`, called `name` when that is something.
+    fn solid(w: i32, h: i32, colour: [u8; 4], name: &str) -> Layer {
+        Layer {
+            bgra: colour.iter().copied().cycle().take((w * h * 4) as usize).collect(),
+            name: (!name.is_empty()).then(|| name.to_owned()),
+        }
+    }
+
+    /// A document of one frame, 4 x 3, one layer of paper called nothing.
+    fn floored() -> Document {
+        let mut document = Document::empty();
+        document
+            .frames
+            .push(Frame::from_bgra(4, 3, PAPER.0.repeat(12), "ground").expect("a frame"));
+        document
+    }
+
+    /// The layers of frame 0, one line each: what it is called, or `-`, and the colour of its first pixel as
+    /// blue, green, red, alpha.
+    fn layers_shown(document: &Document) -> Vec<String> {
+        document.frames[0]
+            .layers
+            .iter()
+            .map(|layer| {
+                let [blue, green, red, alpha] = layer.bgra[..4].try_into().expect("a pixel");
+                format!("{}:{blue:02x}{green:02x}{red:02x}{alpha:02x}", layer.name.as_deref().unwrap_or("-"))
+            })
+            .collect()
+    }
+
+    /// `colour` as the lines of `layers_shown` end.
+    fn px(colour: [u8; 4]) -> String {
+        let [blue, green, red, alpha] = colour;
+        format!("{blue:02x}{green:02x}{red:02x}{alpha:02x}")
+    }
+
+    /// How many bytes of pixels the steps to undo keep.
+    fn kept_bytes(document: &Document) -> usize {
+        document.undo.iter().map(Step::bytes).sum()
+    }
+
+    #[test]
+    fn a_layer_put_in_is_one_step_that_keeps_the_layer_alone() {
+        let mut document = floored();
+        document.checkpoint();
+        assert_eq!(document.add_layer(0, 0, solid(4, 3, RED_PX, "red")), Some(0), "under the paper");
+        document.checkpoint();
+        assert_eq!(document.add_layer(0, 7, solid(4, 3, BLUE_PX, "blue")), Some(2), "past the top is on top");
+        document.checkpoint();
+        assert_eq!(
+            layers_shown(&document),
+            [format!("red:{}", px(RED_PX)), format!("-:{}", px(PAPER.0)), format!("blue:{}", px(BLUE_PX))]
+        );
+        // Two steps, each keeping one layer's pixels: 4 x 3 x 4 bytes, and not the whole frame both ways.
+        assert_eq!(kept_bytes(&document), 2 * 48);
+        assert!(document.undo());
+        assert_eq!(layers_shown(&document), [format!("red:{}", px(RED_PX)), format!("-:{}", px(PAPER.0))]);
+        assert!(document.undo());
+        assert_eq!(layers_shown(&document), [format!("-:{}", px(PAPER.0))]);
+        assert!(!document.undo());
+        assert!(document.redo());
+        assert!(document.redo());
+        assert_eq!(document.frames[0].layers.len(), 3);
+        // No frame, nothing put in, and nothing to undo.
+        document = forgettable(document);
+        document.checkpoint();
+        assert_eq!(document.add_layer(3, 0, solid(4, 3, RED_PX, "red")), None);
+        document.checkpoint();
+        assert!(!document.undo());
+    }
+
+    #[test]
+    fn a_layer_taken_out_and_one_changed_in_place_are_one_step_each() {
+        let paper = format!("-:{}", px(PAPER.0));
+        // The last layer stays.
+        let mut document = floored();
+        document.checkpoint();
+        assert!(!document.remove_layer(0, 0), "one layer, and it stays");
+        document.checkpoint();
+        assert!(!document.undo());
+        let mut document = floored();
+        document.add_layer(0, 1, solid(4, 3, RED_PX, "red"));
+        document.add_layer(0, 2, solid(4, 3, BLUE_PX, "blue"));
+        document = forgettable(document);
+        document.checkpoint();
+        assert!(!document.remove_layer(0, 7));
+        document.checkpoint();
+        assert!(!document.undo(), "nothing there to take");
+        document.checkpoint();
+        assert!(document.remove_layer(0, 1));
+        document.checkpoint();
+        assert_eq!(layers_shown(&document), [paper.clone(), format!("blue:{}", px(BLUE_PX))]);
+        assert_eq!(kept_bytes(&document), 48, "the step that took the layer out keeps that layer alone");
+        assert!(document.undo());
+        assert_eq!(
+            layers_shown(&document),
+            [paper.clone(), format!("red:{}", px(RED_PX)), format!("blue:{}", px(BLUE_PX))]
+        );
+        assert!(document.redo());
+        assert_eq!(layers_shown(&document), [paper.clone(), format!("blue:{}", px(BLUE_PX))]);
+        document.checkpoint();
+        // Changed in place: the one that stood is what the step keeps, and the frame shows the new one.
+        assert!(document.replace_layer(0, 1, solid(4, 3, GREEN_PX, "green")));
+        document.checkpoint();
+        assert_eq!(layers_shown(&document), [paper.clone(), format!("green:{}", px(GREEN_PX))]);
+        assert_eq!(kept_bytes(&document), 48 + 96, "the one that stood and the one that stands");
+        assert!(document.undo());
+        assert_eq!(layers_shown(&document), [paper.clone(), format!("blue:{}", px(BLUE_PX))]);
+        assert!(document.redo());
+        assert_eq!(layers_shown(&document)[1], format!("green:{}", px(GREEN_PX)));
+        // A layer of another size than the frame is not put in place of one, and nothing is noted.
+        document.checkpoint();
+        assert!(!document.replace_layer(0, 1, solid(3, 3, GREEN_PX, "green")));
+        assert!(!document.replace_layer(0, 9, solid(4, 3, GREEN_PX, "green")));
+        document.checkpoint();
+        assert_eq!(document.undo.len(), 2, "the refusals made no step");
+        // The lowest layer goes too when another is under it to stay: it is one of the frame's layers like the rest.
+        assert!(document.remove_layer(0, 0));
+        document.checkpoint();
+        assert_eq!(layers_shown(&document), [format!("green:{}", px(GREEN_PX))]);
+    }
+
+    #[test]
+    fn a_layer_carried_to_another_place_goes_back_whence_it_came() {
+        let mut document = floored();
+        document.add_layer(0, 1, solid(4, 3, RED_PX, "red"));
+        document.add_layer(0, 2, solid(4, 3, BLUE_PX, "blue"));
+        document.add_layer(0, 3, solid(4, 3, GREEN_PX, "green"));
+        document = forgettable(document);
+        let stood = layers_shown(&document);
+        assert_eq!(stood.len(), 4);
+        document.checkpoint();
+        assert!(document.move_layer(0, 0, 2), "the paper under the blue");
+        assert_eq!(
+            layers_shown(&document),
+            [
+                format!("red:{}", px(RED_PX)),
+                format!("blue:{}", px(BLUE_PX)),
+                format!("-:{}", px(PAPER.0)),
+                format!("green:{}", px(GREEN_PX))
+            ]
+        );
+        assert_eq!(document.dirty, Rect::new(0, 0, 4, 3), "the whole frame shows otherwise");
+        document.checkpoint();
+        // Carrying is taking out and putting in: the step keeps the layer twice over, once each way.
+        assert_eq!(kept_bytes(&document), 2 * 48);
+        assert!(document.undo());
+        assert_eq!(layers_shown(&document), stood, "back whence it came");
+        assert!(document.redo());
+        assert_eq!(layers_shown(&document)[2], format!("-:{}", px(PAPER.0)));
+        document.checkpoint();
+        assert!(document.move_layer(0, 3, 0), "the top one under all");
+        assert_eq!(layers_shown(&document)[0], format!("green:{}", px(GREEN_PX)));
+        document.checkpoint();
+        assert!(document.undo());
+        assert!(document.undo());
+        assert_eq!(layers_shown(&document), stood);
+        // Whence to the same place is no step, nor a layer there is not.
+        document.checkpoint();
+        assert!(!document.move_layer(0, 1, 1));
+        assert!(!document.move_layer(0, 9, 0));
+        assert!(!document.move_layer(4, 0, 1));
+        document.checkpoint();
+        assert!(!document.undo());
+    }
+
+    #[test]
+    fn what_a_layer_is_called_is_a_step_and_no_name_for_a_file_is_refused() {
+        let mut document = floored();
+        document.add_layer(0, 1, solid(4, 3, RED_PX, "red"));
+        document = forgettable(document);
+        document.checkpoint();
+        document.rename_layer(0, 1, Some("  staff ")).expect("a name");
+        document.checkpoint();
+        assert_eq!(document.frames[0].layers[1].name.as_deref(), Some("staff"), "trimmed");
+        assert_eq!(kept_bytes(&document), 0, "a name keeps no pixels");
+        assert!(document.undo());
+        assert_eq!(document.frames[0].layers[1].name.as_deref(), Some("red"));
+        assert!(document.redo());
+        assert_eq!(document.frames[0].layers[1].name.as_deref(), Some("staff"));
+        document.checkpoint();
+        document.rename_layer(0, 1, None).expect("called nothing");
+        document.checkpoint();
+        assert_eq!(document.frames[0].layers[1].name, None);
+        assert!(document.undo());
+        assert_eq!(document.frames[0].layers[1].name.as_deref(), Some("staff"));
+        let steps = document.undo.len();
+        document.checkpoint();
+        // Called what it is already is no step, and nor are the refusals.
+        document.rename_layer(0, 1, Some("staff")).expect("the same name");
+        for refused in [".", "..", "a/b"] {
+            assert!(document.rename_layer(0, 1, Some(refused)).is_err(), "{refused:?}");
+        }
+        assert!(document.rename_layer(0, 9, Some("x")).is_err(), "no layer there");
+        document.checkpoint();
+        assert_eq!(document.undo.len(), steps, "the refusals and the name it already had noted nothing");
+        // Nothing said is no name, which is what it takes to call a layer nothing.
+        document.checkpoint();
+        document.rename_layer(0, 1, Some("  ")).expect("nothing said");
+        document.checkpoint();
+        assert_eq!(document.frames[0].layers[1].name, None);
+        assert!(document.undo());
+        assert_eq!(document.frames[0].layers[1].name.as_deref(), Some("staff"));
+    }
+
+    #[test]
+    fn pixels_written_in_a_layer_below_the_top_leave_the_top_as_it_was() {
+        let mut document = floored();
+        document.add_layer(0, 1, solid(4, 3, RED_PX, "red"));
+        document = forgettable(document);
+        document.checkpoint();
+        let written = document.edit_layer(0, 0, |edit| {
+            paint::line(edit, (0, 0), (3, 2), BLUE_PX, None);
+        });
+        document.checkpoint();
+        assert_eq!(written, Rect::new(0, 0, 4, 3));
+        assert_eq!(layers_shown(&document)[0], format!("-:{}", px(BLUE_PX)), "the paper's layer, where the line begins");
+        assert_eq!(layers_shown(&document)[1], format!("red:{}", px(RED_PX)), "the top layer as it was");
+        // Only the blocks written in are kept: the frame is smaller than one block, so the one block of the
+        // layer written in, once.
+        assert_eq!(kept_bytes(&document), 4 * 3 * 4, "the blocks of the one layer written in");
+        assert!(document.undo());
+        assert_eq!(layers_shown(&document)[0], format!("-:{}", px(PAPER.0)));
+        assert!(document.redo());
+        assert_eq!(layers_shown(&document)[0], format!("-:{}", px(BLUE_PX)));
+        // No such layer: nothing is written and nothing kept.
+        document.checkpoint();
+        assert!(document
+            .edit_layer(0, 5, |edit| {
+                paint::line(edit, (0, 0), (3, 2), BLUE_PX, None);
+            })
+            .is_empty());
+        document.checkpoint();
+        assert_eq!(document.undo.len(), 1);
+    }
+
+    #[test]
+    fn a_step_that_writes_in_a_layer_and_puts_one_in_under_it_is_undone_from_the_end() {
+        let mut document = floored();
+        document.add_layer(0, 1, solid(4, 3, RED_PX, "red"));
+        document = forgettable(document);
+        document.checkpoint();
+        document.edit_layer(0, 1, |edit| {
+            paint::line(edit, (0, 0), (0, 0), BLUE_PX, None);
+        });
+        // Two layers go in under the layer written in, which moves up two places.
+        document.splice(0, 0, 0, vec![solid(4, 3, YELLOW_PX, "yellow"), solid(4, 3, GREEN_PX, "green")]);
+        document.checkpoint();
+        assert_eq!(
+            layers_shown(&document),
+            [
+                format!("yellow:{}", px(YELLOW_PX)),
+                format!("green:{}", px(GREEN_PX)),
+                format!("-:{}", px(PAPER.0)),
+                format!("red:{}", px(BLUE_PX)),
+            ],
+            "the red layer, written in at its corner, two places up"
+        );
+        assert!(document.undo());
+        assert_eq!(
+            layers_shown(&document),
+            [format!("-:{}", px(PAPER.0)), format!("red:{}", px(RED_PX))],
+            "the layers that came in go first, then the pixel that was written stands as it did"
+        );
+        assert!(document.redo());
+        assert_eq!(document.frames[0].layers[3].bgra[..4], BLUE_PX, "the red layer, written in at its corner");
+    }
+
+    #[test]
+    fn a_step_that_renames_a_layer_and_carries_it_is_undone_the_other_way_round() {
+        let mut document = floored();
+        document.add_layer(0, 1, solid(4, 3, RED_PX, "red"));
+        document.add_layer(0, 2, solid(4, 3, BLUE_PX, "blue"));
+        document = forgettable(document);
+        document.checkpoint();
+        document.rename_layer(0, 2, Some("sky")).expect("a name");
+        assert!(document.move_layer(0, 2, 1));
+        document.checkpoint();
+        assert_eq!(
+            layers_shown(&document),
+            [
+                format!("-:{}", px(PAPER.0)),
+                format!("sky:{}", px(BLUE_PX)),
+                format!("red:{}", px(RED_PX))
+            ]
+        );
+        assert!(document.undo());
+        assert_eq!(
+            layers_shown(&document),
+            [
+                format!("-:{}", px(PAPER.0)),
+                format!("red:{}", px(RED_PX)),
+                format!("blue:{}", px(BLUE_PX))
+            ],
+            "carried back first, so that the name is given back to the layer that had it"
+        );
+        assert!(document.redo());
+        assert_eq!(layers_shown(&document)[1], format!("sky:{}", px(BLUE_PX)));
+    }
+
+    #[test]
+    fn a_frame_changed_whole_after_its_layers_moved_keeps_the_frame_as_it_stood_before_the_step() {
+        let mut document = floored();
+        document.add_layer(0, 1, solid(4, 3, RED_PX, "red"));
+        document = forgettable(document);
+        let stood = document.frames[0].clone();
+        document.checkpoint();
+        assert!(document.remove_layer(0, 1));
+        document.rename_layer(0, 0, Some("ground")).expect("a name");
+        // Turned: the whole frame is kept, as it stood when the step began, and what was noted of its layers
+        // on the way is folded into that.
+        document.rotate(0, 1);
+        document.checkpoint();
+        assert_eq!(document.undo.len(), 1, "one step");
+        let step = &document.undo[0];
+        assert!(
+            step.changes.iter().all(|change| matches!(change, Change::Frame { .. })),
+            "the whole frame alone: {step:?}"
+        );
+        assert_eq!((document.frames[0].w, document.frames[0].h), (3, 4));
+        assert!(document.undo());
+        assert_eq!(
+            (document.frames[0].w, document.frames[0].h, document.frames[0].layers.clone(), document.frames[0].name.clone()),
+            (stood.w, stood.h, stood.layers.clone(), stood.name.clone()),
+            "as it stood, its number apart"
+        );
+        assert!(document.redo());
+        assert_eq!((document.frames[0].w, document.frames[0].h), (3, 4));
+        assert_eq!(document.frames[0].layers.len(), 1);
+        assert_eq!(document.frames[0].layers[0].name.as_deref(), Some("ground"));
     }
 }

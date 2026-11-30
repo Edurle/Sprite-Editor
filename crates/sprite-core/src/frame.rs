@@ -7,10 +7,19 @@ use anyhow::{Context as _, Result, bail};
 
 use crate::{SheetImage, export, rect::Rect};
 
-/// One layer of a frame: its pixels, blue, green, red, alpha, a row at a time.
+/// One layer of a frame: its pixels, blue, green, red, alpha, a row at a time, and what it is called when it is
+/// called anything: a part's name, as the files of its parts are named by it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layer {
     pub bgra: Vec<u8>,
+    pub name: Option<String>,
+}
+
+impl Layer {
+    /// The layer of `bgra`, called nothing.
+    pub fn of(bgra: Vec<u8>) -> Self {
+        Self { bgra, name: None }
+    }
 }
 
 /// A frame: `w x h` pixels in one or more layers, and the name its picture is written by.
@@ -43,7 +52,7 @@ impl Frame {
         Ok(Self {
             w,
             h,
-            layers: vec![Layer { bgra }],
+            layers: vec![Layer::of(bgra)],
             name: name.into(),
             version: 0,
         })
@@ -184,7 +193,10 @@ impl Frame {
                     bgra[to..to + 4].copy_from_slice(&layer.bgra[from..from + 4]);
                 }
             }
-            layers.push(Layer { bgra });
+            layers.push(Layer {
+                bgra,
+                name: layer.name.clone(),
+            });
         }
         Self {
             w: size.0,
@@ -311,15 +323,15 @@ mod tests {
             w: 3,
             h: 1,
             layers: vec![
-                Layer { bgra: red.repeat(3) },
-                Layer {
-                    bgra: [
+                Layer::of(red.repeat(3)),
+                Layer::of(
+                    [
                         255, 0, 0, 128, //
                         10, 20, 30, 0, //
                         0, 255, 0, 255,
                     ]
                     .to_vec(),
-                },
+                ),
             ],
             name: "two".into(),
             version: 0,
@@ -438,7 +450,7 @@ mod tests {
         let frame = Frame {
             w: 2,
             h: 2,
-            layers: vec![Layer { bgra: square(1) }, Layer { bgra: square(5) }],
+            layers: vec![Layer::of(square(1)), Layer::of(square(5))],
             name: "two".into(),
             version: 0,
         };

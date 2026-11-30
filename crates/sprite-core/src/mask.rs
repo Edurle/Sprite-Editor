@@ -1,9 +1,11 @@
 //! A region of a canvas: the pixels something is to be done to.
 //!
 //! A [`Mask`] is as large as the picture it is over and holds a byte a pixel: [`SOLID`] inside the region and 0
-//! outside. Whatever fills it in, a box or a lasso or a layer's outline, is no business of its own. What is done
-//! with it is: taken from a layer's outline, written as the picture `sd-cli` takes for a mask, painted into the
-//! picture a model is shown, or kept to once the picture comes back.
+//! outside, and less than [`SOLID`] at an edge softened by [`Mask::feathered`]. It is a [`Surface`](paint::Surface),
+//! so the pencil's lines and the shapes draw on it as on a picture; [`alike`] is the magic wand and [`polygon`]
+//! the lasso. Whatever fills it in is no business of its own. What is done with it is: taken from a layer's
+//! outline, written as the picture `sd-cli` takes for a mask, painted into the picture a model is shown, kept to
+//! once the picture comes back, or laid over a layer to keep or to take out of it.
 
 use anyhow::{Result, bail};
 use opencv::{
@@ -12,10 +14,27 @@ use opencv::{
     prelude::VectorToVec,
 };
 
-use crate::{SheetImage, rect::Rect};
+use crate::{
+    SheetImage,
+    colour::{Colour, Matcher},
+    paint,
+    rect::Rect,
+};
 
 /// What a pixel inside the region holds; a byte at or above it counts as inside.
 pub const SOLID: u8 = 128;
+
+/// How much of a pixel a byte of the region says is inside, of 255: [`SOLID`] is the whole of it, and less is
+/// that share of it, as a feathered edge has.
+pub const fn amount(cover: u8) -> u8 {
+    let full = (cover as u16 * 255) / SOLID as u16;
+    if full > 255 { 255 } else { full as u8 }
+}
+
+/// The byte of the region that says this much of the pixel, of 255, is inside.
+const fn cover_of(amount: u8) -> u8 {
+    (amount as u16 * SOLID as u16 / 255) as u8
+}
 
 /// A region over a `w x h` picture: one byte a pixel, rows from top to bottom, [`SOLID`] inside and 0 outside.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +42,116 @@ pub struct Mask {
     pub w: i32,
     pub h: i32,
     pub cover: Vec<u8>,
+}
+
+impl paint::Surface for Mask {
+    fn size(&self) -> (i32, i32) {
+        (self.w, self.h)
+    }
+
+    /// The pixel as a surface shows it: nothing but how much of it is inside, as the alpha.
+    fn get(&self, x: i32, y: i32) -> Option<[u8; 4]> {
+        (self.rect().contains(x, y)).then(|| [0, 0, 0, self.cover[(y * self.w + x) as usize]])
+    }
+
+    /// Makes the pixel as much inside as the colour's alpha says of it; a colour that shows whole is [`SOLID`].
+    fn set(&mut self, x: i32, y: i32, bgra: [u8; 4]) {
+        if self.rect().contains(x, y) {
+            self.cover[(y * self.w + x) as usize] = cover_of(bgra[3]);
+        }
+    }
+}
+
+/// The pixels of `image` joined to (`x`, `y`) edge to edge, each within `tolerance` of the colour there, every
+/// channel from its own: what the magic wand takes.
+pub fn alike(image: &SheetImage, at: (i32, i32), tolerance: u8) -> Mask {
+    let mut mask = Mask::new(image.w, image.h);
+    let bounds = image.rect();
+    let Some(seed) = image.pixel(at.0, at.1) else {
+        return mask;
+    };
+    let within = Matcher::new(Colour(seed), tolerance);
+    // A pixel not taken yet, on the picture and of the seed's colour within the tolerance.
+    let alike = |image: &SheetImage, mask: &Mask, x: i32, y: i32| {
+        bounds.contains(x, y)
+            && mask.cover[(y * mask.w + x) as usize] == 0
+            && image
+                .pixel(x, y)
+                .is_some_and(|pixel| within.matches(pixel))
+    };
+    // A pixel still to take: back to the left end of its run, then along it, marking where the runs above and
+    // below begin, as the fill does; what is taken is no longer alike, its byte being set.
+    let mut stack = vec![at];
+    while let Some((x, y)) = stack.pop() {
+        if !alike(image, &mask, x, y) {
+            continue;
+        }
+        let mut left = x;
+        while left > bounds.x && alike(image, &mask, left - 1, y) {
+            left -= 1;
+        }
+        let mut x = left;
+        while x < bounds.right() && alike(image, &mask, x, y) {
+            mask.cover[(y * mask.w + x) as usize] = SOLID;
+            if y > bounds.y && alike(image, &mask, x, y - 1) {
+                stack.push((x, y - 1));
+            }
+            if y + 1 < bounds.bottom() && alike(image, &mask, x, y + 1) {
+                stack.push((x, y + 1));
+            }
+            x += 1;
+        }
+    }
+    mask
+}
+
+/// Fills into `mask` the polygon whose corners are `points` in order, the last joined to the first: the lines
+/// between them and everything they enclose, by the centres of the pixels. What the lines and the inside cover
+/// as a box; empty when there is nothing to enclose.
+pub fn polygon(mask: &mut Mask, points: &[(i32, i32)]) -> Rect {
+    let (w, h) = (mask.w.max(0), mask.h.max(0));
+    let mut changed = Rect::default();
+    if w == 0 || h == 0 || points.len() < 2 {
+        return changed;
+    }
+    let whole = [0u8, 0, 0, 255];
+    // The lines: one pixel a step, as the pencil draws them.
+    for pair in points.windows(2) {
+        changed = changed.union(paint::line(mask, pair[0], pair[1], whole, None));
+    }
+    if points.len() >= 3 {
+        changed = changed.union(paint::line(mask, points[points.len() - 1], points[0], whole, None));
+        // The inside, a row at a time: where the edges cross the line through the middle of the row, taken in
+        // pairs from the left.
+        let edges = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(a, b)| (f64::from(a.1), f64::from(b.1), f64::from(a.0), f64::from(b.0)))
+            .collect::<Vec<_>>();
+        for y in 0..h {
+            let (low, high) = (f64::from(y), f64::from(y + 1));
+            let line = (low + high) / 2.0;
+            let mut crossings: Vec<f64> = edges
+                .iter()
+                .filter(|&&(y0, y1, _, _)| line >= y0.min(y1) && line < y0.max(y1))
+                .map(|&(y0, y1, x0, x1)| x0 + (x1 - x0) * (line - y0) / (y1 - y0))
+                .collect();
+            crossings.sort_by(f64::total_cmp);
+            for pair in crossings.chunks_exact(2) {
+                // From the pixel the first crossing lies in to the one the second lies in: a pixel an edge passes
+                // through is inside, so that the line drawn along the edge and the fill meet with no gap.
+                let (first, last) = (pair[0].floor() as i32, pair[1].floor() as i32);
+                for x in first.max(0)..=last.min(w - 1) {
+                    let at = (y * w + x) as usize;
+                    if mask.cover[at] < SOLID {
+                        mask.cover[at] = SOLID;
+                        changed = changed.union(Rect::new(x, y, 1, 1));
+                    }
+                }
+            }
+        }
+    }
+    changed
 }
 
 impl Mask {
@@ -207,6 +336,111 @@ impl Mask {
         out
     }
 
+    /// The region apart from this one: what was outside it, and nothing of it.
+    pub fn inverted(&self) -> Mask {
+        let mut out = self.clone();
+        for byte in &mut out.cover {
+            *byte = SOLID.saturating_sub(*byte);
+        }
+        out
+    }
+
+    /// The region grown by `by` pixels every way: every pixel with one of the region within `by` of it in its
+    /// row or in its column, along the rows and then down the columns. The edge of the picture is no edge of the
+    /// region: nothing grows past it, and nothing near it is held back.
+    pub fn dilated(&self, by: i32) -> Mask {
+        if by <= 0 {
+            return self.clone();
+        }
+        let (w, h) = (self.w.max(0), self.h.max(0));
+        let mut out = Mask::new(self.w, self.h);
+        if w == 0 || h == 0 {
+            return out;
+        }
+        let by = by.min(w.max(h));
+        // Along the rows, of the region: the most within `by` of the pixel in its row.
+        let mut rows = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                rows[(y * w + x) as usize] = (x - by..=x + by)
+                    .filter(|column| (0..w).contains(column))
+                    .map(|column| self.cover[(y * w + column) as usize])
+                    .max()
+                    .unwrap_or(0);
+            }
+        }
+        // Down the columns, of what the rows left.
+        for y in 0..h {
+            for x in 0..w {
+                out.cover[(y * w + x) as usize] = (y - by..=y + by)
+                    .filter(|row| (0..h).contains(row))
+                    .map(|row| rows[(row * w + x) as usize])
+                    .max()
+                    .unwrap_or(0);
+            }
+        }
+        out
+    }
+
+    /// The region with its edge softened over `by` pixels: each pixel as much inside as the pixels about it are,
+    /// on average over a square `by` wide each way and the pixel itself. Beyond the picture there is nothing
+    /// inside, so an edge of the picture fades as any other; what the region holds is shared out whole, to a
+    /// rounding.
+    pub fn feathered(&self, by: i32) -> Mask {
+        if by <= 0 {
+            return self.clone();
+        }
+        let (w, h) = (self.w.max(0), self.h.max(0));
+        let mut out = Mask::new(self.w, self.h);
+        if w == 0 || h == 0 {
+            return out;
+        }
+        let by = by.min(w.max(h));
+        let square = u64::try_from((2 * by + 1) * (2 * by + 1)).unwrap_or(u64::MAX);
+        // Each pixel the sum of its row within `by`, kept whole; then the sum of that down the columns, divided
+        // by the square's pixels. Whole sums on the way, so that nothing is lost to rounding but once.
+        let mut rows = vec![0u16; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                rows[(y * w + x) as usize] = (x - by..=x + by)
+                    .filter(|column| (0..w).contains(column))
+                    .map(|column| u16::from(self.cover[(y * w + column) as usize]))
+                    .sum();
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let sum: u64 = (y - by..=y + by)
+                    .filter(|row| (0..h).contains(row))
+                    .map(|row| u64::from(rows[(row * w + x) as usize]))
+                    .sum();
+                out.cover[(y * w + x) as usize] = ((sum + square / 2) / square) as u8;
+            }
+        }
+        out
+    }
+
+    /// Takes `other` in: a pixel is inside where either says it is, and as much as the larger says.
+    pub fn union_with(&mut self, other: &Mask) {
+        if (other.w, other.h) != (self.w, self.h) {
+            return;
+        }
+        for (mine, theirs) in self.cover.iter_mut().zip(&other.cover) {
+            *mine = (*mine).max(*theirs);
+        }
+    }
+
+    /// Takes `other` out: a pixel is outside where either says so, and as much inside as the smaller says.
+    pub fn except_with(&mut self, other: &Mask) {
+        if (other.w, other.h) != (self.w, self.h) {
+            return;
+        }
+        let outside = other.inverted();
+        for (mine, theirs) in self.cover.iter_mut().zip(&outside.cover) {
+            *mine = (*mine).min(*theirs);
+        }
+    }
+
     /// The region at `w x h`: each byte the one at the centre of what it covers, so that a region grows in whole
     /// pixels and shrinks to a pixel that stands for what it covers.
     pub fn resized(&self, w: i32, h: i32) -> Mask {
@@ -328,15 +562,18 @@ fn along(f: &[f64]) -> Vec<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mask, SOLID};
+    use super::{Mask, SOLID, alike, amount, polygon};
     use crate::{
-        SheetImage,
+        Colour, SheetImage,
+        paint::{self, Surface},
         rect::Rect,
         testkit::{self, INK, KEY, PAPER},
     };
 
     /// Blue, green, red, alpha: a pure red that shows whole.
     const RED: [u8; 4] = [0, 0, 255, 255];
+    /// Nothing showing.
+    const CLEAR: [u8; 4] = [0, 0, 0, 0];
 
     /// A `w x h` region from rows of `#` (inside) and `.` (outside).
     fn drawn(rows: &[&str]) -> Mask {
@@ -722,5 +959,192 @@ mod tests {
                 .png()
                 .is_ok_and(|png| png.starts_with(&[0x89, b'P', b'N', b'G']))
         );
+    }
+
+    #[test]
+    fn a_region_is_a_surface_the_pencil_and_the_shapes_draw_on() {
+        // A line, a rectangle and an ellipse drawn on an empty region, as on a picture: a colour that shows whole
+        // is solid inside, and the eraser's colour is outside.
+        let mut mask = Mask::new(8, 6);
+        paint::line(&mut mask, (0, 0), (7, 0), RED, None);
+        paint::rectangle(&mut mask, Rect::new(1, 1, 3, 2), RED, false, None);
+        paint::ellipse(&mut mask, Rect::new(5, 2, 3, 3), RED, true, None);
+        assert_eq!(
+            shown(&mask),
+            [
+                "########", //
+                ".###....", //
+                ".###.###", //
+                ".....###", //
+                ".....###", //
+                "........",
+            ],
+            "a rectangle two rows high is both its edges, the ellipse filled, beside a line"
+        );
+        assert_eq!(mask.get(0, 0), Some([0, 0, 0, SOLID]), "a pixel as the surface shows it: its cover as the alpha");
+        assert_eq!(mask.get(8, 0), None, "off the region");
+        // The eraser takes out, and a colour half showing is half inside.
+        paint::line(&mut mask, (0, 0), (7, 0), paint::CLEAR, None);
+        assert_eq!(mask.cover[0], 0);
+        assert_eq!(mask.cover[7], 0);
+        mask.set(3, 4, [0, 0, 0, 255]);
+        mask.set(4, 4, [9, 9, 9, 128]);
+        mask.set(5, 4, [0, 0, 0, 1]);
+        assert_eq!((mask.cover[4 * 8 + 3], mask.cover[4 * 8 + 4], mask.cover[4 * 8 + 5]), (SOLID, SOLID / 2, 0), "whole, half, and one of 255 is nothing");
+        assert_eq!((amount(SOLID), amount(SOLID / 2), amount(0)), (255, 127, 0));
+        mask.set(-1, 4, RED);
+        mask.set(3, 6, RED);
+        assert_eq!((mask.cover[4 * 8 + 3], mask.cover.len()), (SOLID, 48), "off the region nothing changes");
+        // A fill on a region fills the cover: the empty half of a region is one colour to the fill.
+        let mut half = drawn(&["####", "####", "....", "...."]);
+        paint::fill(&mut half, (1, 2), KEY.0, None);
+        assert_eq!(shown(&half), vec!["####", "####", "####", "####"]);
+    }
+
+    #[test]
+    fn the_magic_wand_takes_the_pixels_alike_joined_to_the_one_pointed_at() {
+        // A red block and a blue one on paper, the red one touching the blue one; a faint fringe of red at 7.
+        let mut image = testkit::sheet(8, 5, PAPER);
+        testkit::fill(&mut image, Rect::new(1, 1, 3, 3), Colour(RED));
+        testkit::fill(&mut image, Rect::new(4, 1, 2, 2), Colour([255, 0, 0, 255]));
+        image.bgra[(4 * 8 + 6) * 4 + 3] = 7;
+        let red = alike(&image, (2, 2), 0);
+        assert_eq!(shown(&red), vec!["........", ".###....", ".###....", ".###....", "........"], "exactly the red block, the blue beside it not");
+        let blue = alike(&image, (4, 1), 0);
+        assert_eq!(blue.bounds(), Some(Rect::new(4, 1, 2, 2)));
+        let paper = alike(&image, (0, 0), 0);
+        assert_eq!(paper.count(), 26, "the paper round them, joined; the faint pixel at (6, 4) is not paper, its alpha being 7");
+        // Within a tolerance every channel is held: red and blue are 255 apart in two channels, so one under
+        // takes the red block alone from the paper too, 255 apart in green; 255 takes all.
+        assert_eq!(alike(&image, (2, 2), 254).count(), 9);
+        assert_eq!(alike(&image, (2, 2), 255).count(), 40);
+        // Off the picture: nothing.
+        assert_eq!(alike(&image, (9, 0), 0).count(), 0);
+        // On a transparent picture, the wand takes the hole: the clear pixels joined together.
+        let mut layer = SheetImage::new(6, 4);
+        testkit::fill(&mut layer, Rect::new(0, 0, 6, 4), INK);
+        testkit::fill(&mut layer, Rect::new(2, 1, 2, 2), Colour(CLEAR));
+        assert_eq!(shown(&alike(&layer, (2, 1), 0)), vec!["......", "..##..", "..##..", "......"]);
+    }
+
+    #[test]
+    fn a_polygon_is_its_lines_and_what_they_enclose_by_the_centres_of_the_pixels() {
+        // A square from (1, 1) to (4, 4): its lines and the two pixels within.
+        let mut mask = Mask::new(7, 6);
+        let changed = polygon(&mut mask, &[(1, 1), (4, 1), (4, 4), (1, 4)]);
+        assert_eq!(
+            shown(&mask),
+            [
+                ".......", //
+                ".####..", //
+                ".####..", //
+                ".####..", //
+                ".####..", //
+                ".......",
+            ]
+        );
+        assert_eq!(changed, Rect::new(1, 1, 4, 4));
+        // A triangle: the line from the top to the bottom right slopes, and the inside is what the rows cross.
+        let mut mask = Mask::new(7, 6);
+        polygon(&mut mask, &[(0, 0), (6, 0), (0, 5)]);
+        let triangle = shown(&mask);
+        eprintln!("triangle: {triangle:?}");
+        assert_eq!(triangle[0], "#######", "the top edge whole");
+        for (row, line) in triangle.iter().enumerate() {
+            let inside = line.chars().filter(|&c| c == '#').count();
+            assert!(
+                line.chars().take(inside).all(|c| c == '#'),
+                "row {row}: {line:?}, what is inside is one run from the left edge, the fill and the line meeting"
+            );
+            assert!(inside >= 7 - row - 1, "row {row}: {line:?}, the triangle narrows by about a pixel a row");
+        }
+        assert_eq!(triangle[5], "#......", "the bottom corner alone");
+        for (x, y) in [(0, 0), (1, 1), (2, 1), (1, 2), (1, 3), (0, 4), (6, 0)] {
+            assert!(mask.inside(x, y), "({x}, {y}) is in the triangle or on its line");
+        }
+        for (x, y) in [(5, 5), (4, 4), (5, 3), (6, 2)] {
+            assert!(!mask.inside(x, y), "({x}, {y}) is well outside");
+        }
+        // Two points are a line and nothing more; one is nothing.
+        let mut mask = Mask::new(4, 2);
+        assert_eq!(polygon(&mut mask, &[(0, 0), (3, 1)]), Rect::new(0, 0, 4, 2));
+        assert_eq!(shown(&mask), ["##..", "..##"]);
+        let mut mask = Mask::new(4, 2);
+        assert_eq!(polygon(&mut mask, &[(1, 1)]), Rect::default());
+        assert_eq!(polygon(&mut mask, &[]), Rect::default());
+        assert_eq!(polygon(&mut Mask::new(0, 2), &[(0, 0), (1, 1), (1, 0)]), Rect::default());
+        // A polygon laid over what is there takes more in and leaves the rest.
+        let mut mask = drawn(&["....", ".##.", "....", "...."]);
+        polygon(&mut mask, &[(2, 2), (3, 2), (3, 3)]);
+        assert_eq!(shown(&mask), vec!["....", ".##.", "..##", "...#"]);
+    }
+
+    #[test]
+    fn a_region_is_inverted_grown_and_softened() {
+        let block = drawn(&["....", ".##.", ".##.", "...."]);
+        assert_eq!(shown(&block.inverted()), vec!["####", "#..#", "#..#", "####"]);
+        assert_eq!(block.inverted().inverted(), block);
+        // Grown by one: every pixel with the block within one of it, along the rows and down the columns. The
+        // 4 x 4 region is all grown over, and the edge of the picture holds nothing back.
+        assert_eq!(shown(&block.dilated(1)), vec!["####", "####", "####", "####"]);
+        let wide = drawn(&["......", "......", "..##..", "..##..", "......", "......"]);
+        assert_eq!(
+            shown(&wide.dilated(1)),
+            vec!["......", ".####.", ".####.", ".####.", ".####.", "......"]
+        );
+        let edge = drawn(&["#...", "#...", "....", "...."]);
+        assert_eq!(shown(&edge.dilated(1)), vec!["##..", "##..", "##..", "...."], "grown to the edge and not past it");
+        assert_eq!(wide.dilated(0), wide);
+        assert_eq!(wide.dilated(-1), wide);
+        assert_eq!(Mask::new(0, 3).dilated(2), Mask::new(0, 3));
+        let big = drawn(&["......", ".####.", ".####.", ".####.", ".####.", "......"]);
+        assert_eq!(big.eroded(1).dilated(2).count(), 36, "taken in one, grown two: all of it");
+        // Softened by one: each pixel the share of its 3 x 3 square that was the block, out of nine.
+        let soft = wide.feathered(1);
+        let rows = |rows: [[u8; 6]; 6]| rows.iter().flat_map(|row| row.iter().copied()).collect::<Vec<u8>>();
+        assert_eq!(
+            soft.cover,
+            rows([
+                [0, 0, 0, 0, 0, 0], //
+                [0, 14, 28, 28, 14, 0],
+                [0, 28, 57, 57, 28, 0],
+                [0, 28, 57, 57, 28, 0],
+                [0, 14, 28, 28, 14, 0],
+                [0, 0, 0, 0, 0, 0],
+            ]),
+            "a pixel beside the block a ninth or two of it, a pixel of the block four ninths"
+        );
+        assert_eq!(soft.count(), 0, "nothing is whole inside, a block this small being mostly edge");
+        // What was inside is shared out whole, to a rounding.
+        let before: u64 = wide.cover.iter().map(|&b| u64::from(b)).sum();
+        let after: u64 = soft.cover.iter().map(|&b| u64::from(b)).sum();
+        assert!(before.abs_diff(after) <= 8, "{before} against {after}");
+        // A block with room about it keeps its middle whole.
+        let kept = big.feathered(1);
+        assert_eq!(shown(&kept), vec!["......", "......", "..##..", "..##..", "......", "......"]);
+        assert_eq!(wide.feathered(0), wide);
+        assert_eq!(Mask::new(0, 3).feathered(2), Mask::new(0, 3));
+    }
+
+    #[test]
+    fn one_region_takes_another_in_and_takes_it_out() {
+        let mut mask = drawn(&["##..", "##.."]);
+        mask.union_with(&drawn(&[".##.", ".##."]));
+        assert_eq!(shown(&mask), vec!["###.", "###."]);
+        mask.except_with(&drawn(&["..#.", "...."]));
+        assert_eq!(shown(&mask), vec!["##..", "###."]);
+        // A region of another size changes nothing.
+        mask.union_with(&Mask::new(1, 1));
+        mask.except_with(&Mask::new(9, 9));
+        assert_eq!(shown(&mask), vec!["##..", "###."]);
+        // What is partly inside is taken in as the larger and out as the smaller.
+        let mut soft = Mask::new(2, 1);
+        soft.cover[0] = SOLID / 2;
+        let mut solid = drawn(&["#."]);
+        solid.union_with(&soft);
+        assert_eq!(solid.cover[0], SOLID);
+        let mut faint = soft.clone();
+        faint.except_with(&drawn(&["#."]));
+        assert_eq!(faint.cover[0], 0);
     }
 }

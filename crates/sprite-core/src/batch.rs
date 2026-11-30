@@ -385,14 +385,14 @@ mod tests {
 
     /// A layer of `w x h` pixels, each `pixel`.
     fn layer(w: i32, h: i32, pixel: [u8; 4]) -> Layer {
-        Layer {
-            bgra: pixel
+        Layer::of(
+            pixel
                 .iter()
                 .copied()
                 .cycle()
                 .take((w * h * 4) as usize)
                 .collect(),
-        }
+        )
     }
 
     #[test]

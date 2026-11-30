@@ -447,9 +447,7 @@ mod tests {
         }
         // A frame of two layers, 6 x 4, showing a red square two in from its top-left corner and nothing else.
         let mut frame = Frame::new(6, 4, "corner").expect("a frame");
-        frame.layers.push(Layer {
-            bgra: frame.layers[0].bgra.clone(),
-        });
+        frame.layers.push(Layer::of(frame.layers[0].bgra.clone()));
         for y in 1..3 {
             for x in 2..4 {
                 let at = ((y * 6 + x) * 4) as usize;
