@@ -1,12 +1,13 @@
-//! The generating view: pictures asked of `sd-cli` from a prompt, shown on the canvas in place of the document,
-//! and made into frames of it. The editor only says whether the view is open and hands the canvas what is to show;
-//! everything asked and answered is here.
+//! The generating view: pictures asked of a model from a prompt, on this machine or online, shown on the canvas in
+//! place of the document, and made into frames of it. The editor only says whether the view is open and hands the
+//! canvas what is to show; everything asked and answered is here, and the model layer does the asking.
 
 pub mod left;
 pub mod pictures;
 pub mod right;
 
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -21,12 +22,15 @@ use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, SharedString, Task, WeakEntity, Window,
 };
 use sprite_core::{Document, SheetImage, pixelate::{self, Pixelate, Resample}};
-use sprite_gen::{Cancel, Event, Outcome, Picture, Stage};
+use sprite_ai::{
+    Cancel, Event, Input, Job, Kind as Blame, Missing, Outcome, Picture, Stage,
+    job::{Task as Doing, param},
+};
 
 use crate::{
     app::Editor,
     i18n,
-    settings::{Edit, Encoder, Generator, Kind, Profile},
+    settings::{Edit, Encoder, Generator, Kind, Profile, Source},
 };
 
 /// The sizes the canvas can be asked for as they stand.
@@ -99,13 +103,15 @@ pub enum Tool {
 /// editor to take one into the document.
 pub struct Studio {
     doc: Entity<Document>,
-    /// The editor, which shows the canvas and keeps the settings; held weakly.
+    /// The editor, which shows the canvas and keeps the settings and the keys; held weakly.
     editor: WeakEntity<Editor>,
     prompt: Entity<TextInput>,
     negative: Entity<TextInput>,
-    /// Where `sd-cli` is and what else is remembered, as the settings have it.
+    /// Where the key of a service is typed: the key itself, or the name of an environment variable that holds it.
+    key: Entity<TextInput>,
+    /// Where `sd-cli` is and the models of this machine, as the settings have them.
     pub(super) generator: Generator,
-    /// The model whose files and defaults stand in the view.
+    /// The model of this machine whose files and defaults stand in the view.
     pub(super) profile: Profile,
     /// Whether the model's files are laid out.
     pub(super) files: bool,
@@ -130,8 +136,8 @@ pub struct Studio {
     /// What the canvas shows over what it showed before: the result on show or the last preview.
     over: Option<Arc<SheetImage>>,
     pub(super) pixelate: Pixelate,
-    /// The task that follows what `sd-cli` says until it has ended, and holds the one that waits for it; let go
-    /// of, and the generation is not followed any more.
+    /// The task that follows what the model layer says until the run has ended, and holds the one that waits
+    /// for it; let go of, and the generation is not followed any more.
     working: Option<Task<()>>,
     /// How the generation under way is asked to stop.
     stopping: Option<Cancel>,
@@ -141,14 +147,23 @@ pub struct Studio {
     pub(super) problem: Option<SharedString>,
     /// The folder of the generation that failed, kept for looking into.
     failed: Option<PathBuf>,
-    /// What the generation under way, or the one that ended last, was asked: kept so that it can be asked again
-    /// as it was.
-    asked: Option<(sprite_gen::Request, sprite_gen::Models)>,
-    /// Whether the generation under way, or the one that ended last, was asked again with the decoding in tiles,
-    /// the card having run out.
-    again_tiled: bool,
+    /// The model asked of, by its id in the catalogue.
+    pub(super) model_id: String,
+    /// The values of the model's own parameters, those the catalogue declares, by name.
+    pub(super) values: serde_json::Map<String, serde_json::Value>,
+    /// The models there are, as the settings, the configuration folder and the keys said have them.
+    pub(super) catalog: sprite_ai::Catalog,
+    /// What the configuration folder says that the view cannot know by itself.
+    source: Source,
+    /// What was wrong in the folder's models file, a line each, said at the top of the view.
+    pub(super) faults: Vec<String>,
+    /// The generation under way, or the one that ended last, was asked again with the decoding in tiles, the
+    /// card having run out.
+    again: bool,
     /// Something said of the generation that is no failure: that it is asked again, or how the pictures came.
     note: Option<SharedString>,
+    /// What the run said of what came, in its own words.
+    pub(super) notes: Vec<String>,
     /// The family `sd-cli` reported the model to be of.
     pub(super) family: Option<String>,
     /// How far the generation that ended last was read to have come: the last step it said and those there are.
@@ -162,12 +177,38 @@ pub struct Studio {
     frame: Option<(usize, (i32, i32))>,
 }
 
+/// What the panel of parameters holds: what is the model asked of to be asked with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parameters {
+    /// How a picture is changed and how much of the base picture is drawn again, the steps and the guidance,
+    /// and what is left to others of the graphics card: `sd-cli`'s alone.
+    pub of_this_machine: bool,
+    /// A seed, when the model makes the same picture again from one.
+    pub seed: bool,
+    /// How many pictures at once at most; one, and nothing is asked.
+    pub most_at_once: u32,
+    /// The model's own parameters, as the catalogue declares them.
+    pub own: Vec<sprite_ai::catalog::Param>,
+}
+
+/// A model as the list of them shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offered {
+    /// Its id in the catalogue, and what a job names it by.
+    pub id: String,
+    /// Its name, with what answers for it: this machine, or the service.
+    pub name: SharedString,
+    /// What keeps it from being asked now; `None` when nothing does.
+    pub lacking: Option<SharedString>,
+}
+
 impl Studio {
-    /// A view over `doc`, asking the models `generator` has. `window` is for the text fields.
+    /// A view over `doc`, asking the models the settings and `source` have. `window` is for the text fields.
     pub fn new(
         doc: Entity<Document>,
         editor: WeakEntity<Editor>,
         generator: Generator,
+        source: Source,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -188,11 +229,20 @@ impl Studio {
             }
         })
         .detach();
+        // The key is typed where it is not shown, and taken as soon as it is said.
+        let key = cx.new(|cx| TextInput::new(window, cx).masked().placeholder_key("ai.key_placeholder"));
+        cx.subscribe_in(&key, window, |this, _, event: &InputEvent, _window, cx| {
+            if matches!(event, InputEvent::Submit | InputEvent::Blur) {
+                this.key_said(cx);
+            }
+        })
+        .detach();
         let mut studio = Self {
             doc,
             editor,
             prompt,
             negative,
+            key,
             generator,
             profile: Profile::default(),
             files: false,
@@ -216,9 +266,14 @@ impl Studio {
             tool: Tool::Asking,
             problem: None,
             failed: None,
-            asked: None,
-            again_tiled: false,
+            model_id: String::new(),
+            values: serde_json::Map::new(),
+            catalog: sprite_ai::Catalog::new(sprite_ai::built_in(), None, Vec::new(), BTreeMap::new()).0,
+            source,
+            faults: Vec::new(),
+            again: false,
             note: None,
+            notes: Vec::new(),
             family: None,
             reached: None,
             thumbs: pictures::Thumbs::default(),
@@ -227,6 +282,9 @@ impl Studio {
         };
         // Nothing is kept: the view is made while the editor is being updated, and the settings have it as it is.
         studio.profile_called(None, cx);
+        // The settings' model asked last is the one asked of.
+        studio.model_id = studio.profile.name.clone();
+        studio.catalogue_again();
         studio.look_for_tool(cx);
         studio
     }
@@ -303,7 +361,7 @@ impl Studio {
     /// Whether the generation under way, or the one that ended last, was asked again with the decoding in tiles,
     /// the card having run out.
     pub fn asked_again(&self) -> bool {
-        self.again_tiled
+        self.again
     }
 
     /// How far the generation that ended last was read to have come: the last step it said and those there are.
@@ -337,6 +395,216 @@ impl Studio {
             }
         })
         .detach();
+    }
+
+    // The models there are.
+
+    /// What the configuration folder says, as it stands now: the models file as text, and the keys said in the
+    /// view.
+    pub fn source(&mut self, source: Source, cx: &mut Context<Self>) {
+        self.source = source;
+        self.catalogue_again();
+        cx.notify();
+    }
+
+    /// What was wrong in the folder's models file, a line each. What was wrong was left out of the catalogue,
+    /// and what was right stands.
+    pub fn faults(&self) -> &[String] {
+        &self.faults
+    }
+
+    /// The models there are, over the settings' models, the folder's file and the keys said. A model asked of
+    /// that is gone gives way to the settings' model asked last, else to the first there is.
+    fn catalogue_again(&mut self) {
+        let locals = self
+            .generator
+            .profiles
+            .iter()
+            .map(|profile| sprite_ai::Local {
+                profile: profile.name.clone(),
+                cli: self.generator.cli.clone(),
+                models: Self::models_of(profile),
+            })
+            .collect();
+        let (catalog, faults) = sprite_ai::Catalog::new(
+            sprite_ai::built_in(),
+            self.source.models.as_deref(),
+            locals,
+            self.source.keys.clone(),
+        );
+        self.catalog = catalog;
+        self.faults = faults;
+        if self.model().is_none() {
+            self.model_id = self
+                .catalog
+                .model(&self.profile.name)
+                .or_else(|| self.catalog.models().next())
+                .map_or_else(String::new, |model| model.id.clone());
+            self.values.clear();
+        }
+    }
+
+    /// The model asked of, when it is there to be asked.
+    pub fn model(&self) -> Option<&sprite_ai::Model> {
+        self.catalog.model(&self.model_id)
+    }
+
+    /// The model asked of, switched off or gone though it be.
+    fn asked_of(&self) -> Option<&sprite_ai::Model> {
+        self.catalog.any(&self.model_id)
+    }
+
+    /// The model asked of, by its id in the catalogue.
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    /// Whether the model asked of is answered by a service, and not by `sd-cli` on this machine.
+    pub fn is_online(&self) -> bool {
+        self.asked_of().is_some_and(|model| !model.is_local())
+    }
+
+    /// Every model that is not switched off, as the list has them: those of the settings by their names, then
+    /// those online, each with what keeps it from being asked now, when something does.
+    pub fn offered(&self, cx: &App) -> Vec<Offered> {
+        self.catalog
+            .models()
+            .map(|model| {
+                let name: SharedString = match model.provider.as_deref() {
+                    Some(provider) => i18n::text_with(
+                        cx,
+                        "ai.online_model",
+                        &[("name", model.name.as_str()), ("provider", &provider_shown(provider, cx))],
+                    ),
+                    None if model.is_local() => {
+                        i18n::text_with(cx, "ai.local_model", &[("name", model.name.as_str())])
+                    }
+                    None => model.name.clone().into(),
+                };
+                Offered {
+                    id: model.id.clone(),
+                    name,
+                    lacking: self.catalog.missing(model).map(|missing| lacking_of(&missing, cx)),
+                }
+            })
+            .collect()
+    }
+
+    /// Asks with the model called `id` from now on. A local one has its files stand in the view, and is kept as
+    /// the settings' model asked last.
+    pub fn choose_model(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.model_id == id || self.catalog.model(id).is_none() {
+            return;
+        }
+        self.model_id = id.to_owned();
+        // The family was `sd-cli`'s word of the model asked before, and the values were that one's.
+        self.family = None;
+        self.values.clear();
+        self.count = self.count.min(self.most_at_once());
+        if let Some(model) = self.asked_of()
+            && model.is_local()
+        {
+            self.profile_called(Some(id), cx);
+            self.keep(cx);
+        }
+        cx.notify();
+    }
+
+    // The key.
+
+    /// Where the key of the model's service is typed.
+    pub fn key_input(&self) -> &Entity<TextInput> {
+        &self.key
+    }
+
+    /// What is said of the key of the model's service, as a line: where it comes from, or that there is none.
+    /// `None` for a model of this machine, which needs none.
+    pub fn key_state(&self, cx: &App) -> Option<SharedString> {
+        let model = self.model()?;
+        let provider = model.provider.as_deref()?;
+        let said = provider_shown(provider, cx);
+        Some(
+            match (self.source.keys.contains_key(provider), self.catalog.key(provider).is_some()) {
+                (true, _) => i18n::text_with(cx, "ai.key_from_view", &[("provider", &said)]),
+                (false, true) => match self.catalog.variable_of(provider) {
+                    Some(name) => i18n::text_with(cx, "ai.key_from_env", &[("name", name)]),
+                    None => i18n::text_with(cx, "ai.key_from_file", &[("provider", &said)]),
+                },
+                (false, false) => lacking_of(
+                    &Missing::Key {
+                        provider: provider.to_owned(),
+                        variable: self.catalog.variable_of(provider).map(str::to_owned),
+                    },
+                    cx,
+                ),
+            },
+        )
+    }
+
+    /// Takes the key as it was typed: the key itself, or the name of an environment variable that holds it;
+    /// nothing typed takes what was said away. The editor keeps it, and the field is cleared as soon as it is.
+    pub fn key_said(&mut self, cx: &mut Context<Self>) {
+        let Some(provider) = self.model().and_then(|model| model.provider.clone()) else {
+            return;
+        };
+        let typed = self.key.read(cx).text().trim().to_owned();
+        if typed.is_empty() {
+            self.source.keys.remove(&provider);
+        } else {
+            self.source.keys.insert(provider.clone(), typed.clone());
+        }
+        // Not left on show, masked or not.
+        self.key.update(cx, |input, cx| input.set_text("", cx));
+        let said = (!typed.is_empty()).then_some(typed);
+        if let Some(editor) = self.editor.upgrade() {
+            editor.update(cx, |editor, cx| editor.key_kept(&provider, said.as_deref(), cx));
+        }
+        self.catalogue_again();
+        self.problem = None;
+        cx.notify();
+    }
+
+    /// The key said for the model's service, as [`Self::key_said`] takes it from the field.
+    pub fn set_key(&mut self, said: &str, cx: &mut Context<Self>) {
+        self.key.update(cx, |input, cx| input.set_text(said.to_owned(), cx));
+        self.key_said(cx);
+    }
+
+    // The model's own parameters.
+
+    /// The value of the model's parameter `name` as the view has it, or its default.
+    pub fn value(&self, name: &str) -> Option<serde_json::Value> {
+        let param = self.model()?.param(name)?;
+        Some(self.values.get(name).cloned().unwrap_or_else(|| param.default.clone()))
+    }
+
+    /// Says the model's parameter `name`.
+    pub fn set_value(&mut self, name: &str, value: serde_json::Value, cx: &mut Context<Self>) {
+        self.values.insert(name.to_owned(), value);
+        cx.notify();
+    }
+
+    /// What the run said of what came, in its own words.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// What the panel of parameters holds for the model asked of.
+    pub fn parameters(&self) -> Parameters {
+        match self.model() {
+            Some(model) => Parameters {
+                of_this_machine: model.is_local(),
+                seed: model.seed,
+                most_at_once: model.count.1.max(1),
+                own: model.params.clone(),
+            },
+            None => Parameters {
+                of_this_machine: true,
+                seed: true,
+                most_at_once: 4,
+                own: Vec::new(),
+            },
+        }
     }
 
     // The model.
@@ -546,16 +814,22 @@ impl Studio {
         self.size
     }
 
-    /// Says how wide the canvas is, when it is said by hand: rounded to the multiple `sd-cli` wants.
+    /// Says how wide the canvas is, when it is said by hand: rounded to the multiple the model wants.
     pub fn set_width(&mut self, width: f64, cx: &mut Context<Self>) {
-        self.size.0 = multiple_of(width, LARGEST);
+        self.size.0 = multiple_of(width, self.multiple(), LARGEST);
         cx.notify();
     }
 
-    /// Says how high the canvas is, when it is said by hand: rounded to the multiple `sd-cli` wants.
+    /// Says how high the canvas is, when it is said by hand: rounded to the multiple the model wants.
     pub fn set_height(&mut self, height: f64, cx: &mut Context<Self>) {
-        self.size.1 = multiple_of(height, LARGEST);
+        self.size.1 = multiple_of(height, self.multiple(), LARGEST);
         cx.notify();
+    }
+
+    /// What the model asked of wants a side of the canvas to be a multiple of: 32 for `sd-cli`, nothing for a
+    /// service.
+    pub fn multiple(&self) -> i32 {
+        self.asked_of().map_or(MULTIPLE, |model| model.size.multiple).max(1)
     }
 
     /// Says how many times the frame's size the canvas is.
@@ -628,10 +902,15 @@ impl Studio {
         self.count
     }
 
-    /// Says how many pictures come of one generation.
+    /// Says how many pictures come of one generation; no more than the model makes at once.
     pub fn set_count(&mut self, count: f64, cx: &mut Context<Self>) {
-        self.count = (count.round() as u32).clamp(1, 4);
+        self.count = (count.round() as u32).clamp(1, self.most_at_once());
         cx.notify();
+    }
+
+    /// How many pictures the model makes at once at most; four for `sd-cli`, as the view has always asked.
+    pub fn most_at_once(&self) -> u32 {
+        self.model().map_or(4, |model| model.count.1.max(1))
     }
 
     /// The size of the canvas as it is asked for now, when there is one to ask for.
@@ -677,16 +956,17 @@ impl Studio {
         self.frame.is_some()
     }
 
-    /// How many times the frame's size the canvas can be: only such that both sides are multiples `sd-cli`
+    /// How many times the frame's size the canvas can be: only such that both sides are multiples the model
     /// wants, and neither past [`LARGEST`].
     pub fn scales(&self) -> Vec<u32> {
         let Some((w, h)) = self.frame_size() else {
             return Vec::new();
         };
+        let multiple = self.multiple();
         (1u32..=32)
             .filter(|scale| {
                 let (w, h) = (w * *scale as i32, h * *scale as i32);
-                w % MULTIPLE == 0 && h % MULTIPLE == 0 && w <= LARGEST && h <= LARGEST
+                w % multiple == 0 && h % multiple == 0 && w <= LARGEST && h <= LARGEST
             })
             .collect()
     }
@@ -818,9 +1098,33 @@ impl Studio {
 
     // Asking.
 
-    /// What is asked of `sd-cli` as the view stands; what keeps it from being asked, as a line for the view.
-    fn request(&self, cx: &gpui::App) -> Result<(sprite_gen::Request, sprite_gen::Models), SharedString> {
-        if !self.profile.whole() {
+    /// The model's files as `sd-cli` is given them.
+    fn models_of(profile: &Profile) -> sprite_gen::Models {
+        let flag = |encoder: Encoder| match encoder {
+            Encoder::ClipL => sprite_gen::Encoder::ClipL,
+            Encoder::ClipG => sprite_gen::Encoder::ClipG,
+            Encoder::T5Xxl => sprite_gen::Encoder::T5Xxl,
+            Encoder::Llm => sprite_gen::Encoder::Llm,
+        };
+        sprite_gen::Models {
+            kind: match profile.kind {
+                Kind::Checkpoint => sprite_gen::Kind::Checkpoint,
+                Kind::Diffusion => sprite_gen::Kind::Diffusion,
+            },
+            diffusion: profile.diffusion.clone(),
+            vae: profile.vae.clone(),
+            text: profile.text.iter().map(|(encoder, path)| (flag(*encoder), path.clone())).collect(),
+            vision: profile.vision.clone(),
+        }
+    }
+
+    /// What is asked of the model as the view stands; what keeps it from being asked, as a line for the view.
+    fn job(&self, cx: &gpui::App) -> Result<Job, SharedString> {
+        let Some(model) = self.model() else {
+            return Err(i18n::text(cx, "ai.no_model"));
+        };
+        let local = model.is_local();
+        if local && !self.profile.whole() {
             return Err(i18n::text(cx, "gen.needs_model"));
         }
         let prompt = self.prompt.read(cx).text().trim().to_string();
@@ -830,68 +1134,79 @@ impl Studio {
         let Some(size) = self.canvas_size() else {
             return Err(i18n::text(cx, "gen.needs_size"));
         };
-        let profile = &self.profile;
-        let models = sprite_gen::Models {
-            kind: match profile.kind {
-                Kind::Checkpoint => sprite_gen::Kind::Checkpoint,
-                Kind::Diffusion => sprite_gen::Kind::Diffusion,
-            },
-            diffusion: profile.diffusion.clone(),
-            vae: profile.vae.clone(),
-            text: profile
-                .text
-                .iter()
-                .map(|(encoder, path)| {
-                    let flag = match encoder {
-                        Encoder::ClipL => sprite_gen::Encoder::ClipL,
-                        Encoder::ClipG => sprite_gen::Encoder::ClipG,
-                        Encoder::T5Xxl => sprite_gen::Encoder::T5Xxl,
-                        Encoder::Llm => sprite_gen::Encoder::Llm,
-                    };
-                    (flag, path.clone())
-                })
-                .collect(),
-            vision: profile.vision.clone(),
+        // A shape the model takes not is said here in the view's words, and not by the model layer in its own.
+        if !model.size.within_ratio(size.0, size.1).is_ok() {
+            return Err(i18n::text_with(cx, "ai.shape_refused", &[("most", &model.size.ratio.to_string())]));
+        }
+        let pictures: Vec<SheetImage> = self.references.iter().map(|(_, image)| (**image).clone()).collect();
+        // What is done: a picture from words alone; else, by a local model asked to change a base picture, the
+        // first picture is the one changed from and the rest are not asked of; else every picture is one the
+        // model is shown.
+        let (task, images) = if pictures.is_empty() {
+            (Doing::Generate, Vec::new())
+        } else if local && self.profile.edit == Edit::Img2Img {
+            let base = pictures.into_iter().next().expect("a picture is shown");
+            (Doing::Edit, vec![Input::Base(base)])
+        } else {
+            (
+                Doing::Edit,
+                pictures.into_iter().map(Input::Reference).collect(),
+            )
         };
-        let pictures: Vec<SheetImage> = self
-            .references
-            .iter()
-            .map(|(_, image)| (**image).clone())
-            .collect();
-        let (refs, init) = match self.profile.edit {
-            Edit::Reference => (pictures, None),
-            // Only the first picture is the base; the rest are not asked of.
-            Edit::Img2Img => match pictures.into_iter().next() {
-                Some(base) => (Vec::new(), Some((base, self.strength))),
-                None => (Vec::new(), None),
-            },
-        };
-        let request = sprite_gen::Request {
-            prompt,
-            negative: self.negative.read(cx).text().to_string(),
-            size,
-            seed: self
-                .seed
-                .map_or(sprite_gen::Seed::Random, sprite_gen::Seed::Fixed),
-            steps: self.steps,
-            cfg: self.cfg,
-            method: self.profile.method.clone(),
-            scheduler: None,
-            sigmas: self.profile.sigmas.as_deref().and_then(parse_sigmas),
-            preset: self
+        let mut params = serde_json::Map::new();
+        if local {
+            let sigmas = self.profile.sigmas.as_deref().and_then(parse_sigmas);
+            params.insert(param::STEPS.to_owned(), serde_json::json!(self.steps));
+            params.insert(param::CFG.to_owned(), serde_json::json!(self.cfg));
+            params.insert(param::METHOD.to_owned(), serde_json::json!(self.profile.method));
+            if let Some(sigmas) = sigmas {
+                params.insert(param::SIGMAS.to_owned(), serde_json::json!(sigmas));
+            }
+            if let Some(preset) = self
                 .profile
                 .sigmas
                 .as_deref()
                 .filter(|sigmas| parse_sigmas(sigmas).is_none())
-                .map(str::to_owned),
+            {
+                params.insert(param::SIGMAS_PRESET.to_owned(), serde_json::json!(preset));
+            }
+            if self.profile.edit == Edit::Img2Img {
+                params.insert(param::STRENGTH.to_owned(), serde_json::json!(self.strength));
+            }
+            if self.generator.reserve > 0.0 {
+                params.insert(param::RESERVE.to_owned(), serde_json::json!(self.generator.reserve));
+            }
+            if self.generator.vae_tiling {
+                params.insert(param::TILING.to_owned(), serde_json::json!(true));
+            }
+            let loras: Vec<serde_json::Value> = self
+                .profile
+                .loras
+                .iter()
+                .map(|(path, strength)| serde_json::json!([path.to_string_lossy(), strength]))
+                .collect();
+            params.insert(param::LORAS.to_owned(), serde_json::Value::Array(loras));
+        }
+        // The model's own parameters, as the view has them or as their defaults have them.
+        for parameter in &model.params {
+            if let Some(value) = self.value(&parameter.name) {
+                params.insert(parameter.name.clone(), value);
+            }
+        }
+        Ok(Job {
+            model: self.model_id.clone(),
+            task,
+            prompt,
+            // What the model takes not is not sent, whatever the field holds.
+            negative: model.negative.then(|| self.negative.read(cx).text().to_string()),
+            images,
+            region: None,
+            size: Some(size),
             count: self.count,
-            refs,
-            init,
-            reserve: (self.generator.reserve > 0.0).then_some(self.generator.reserve),
-            vae_tiling: self.generator.vae_tiling,
-            loras: self.profile.loras.clone(),
-        };
-        Ok((request, models))
+            seed: model.seed.then_some(self.seed).flatten(),
+            transparent: false,
+            params,
+        })
     }
 
     /// For the screenshot check: the view set to ask `cli` for a picture from the seed 7 as `model` says, its size
@@ -929,47 +1244,58 @@ impl Studio {
         Ok(size)
     }
 
-    /// Asks `sd-cli` for pictures as the view stands. Nothing comes of it while a generation is under way.
+    /// Asks the model for pictures as the view stands. Nothing comes of it while a generation is under way.
     pub fn generate(&mut self, cx: &mut Context<Self>) {
         if self.working.is_some() {
             return;
         }
         self.problem = None;
         self.note = None;
-        self.again_tiled = false;
+        self.notes.clear();
+        self.again = false;
         // What the failure before left for looking into goes now that it is asked again.
         if let Some(dir) = self.failed.take() {
             take_away(&dir);
         }
-        let Some(cli) = self.generator.cli.clone() else {
-            self.problem = Some(i18n::text(cx, "gen.no_cli"));
+        let Some(model) = self.model() else {
+            self.problem = Some(i18n::text(cx, "ai.no_model"));
             cx.notify();
             return;
         };
-        let (request, models) = match self.request(cx) {
-            Ok(asked) => asked,
+        // No `sd-cli` said, or no key for the service: said before anything is asked.
+        if let Some(missing) = self.catalog.missing(model) {
+            self.problem = Some(match missing {
+                // As it has always been said, with the way to say where `sd-cli` is.
+                Missing::Cli => i18n::text(cx, "gen.no_cli"),
+                missing => lacking_of(&missing, cx),
+            });
+            cx.notify();
+            return;
+        }
+        let job = match self.job(cx) {
+            Ok(job) => job,
             Err(problem) => {
                 self.problem = Some(problem);
                 cx.notify();
                 return;
             }
         };
-        self.ask(cli, request, models, cx);
+        // What does not hold together is refused here, before anything is sent.
+        if let Err(error) = self.catalog.check(&job) {
+            self.problem = Some(format!("{error:#}").into());
+            cx.notify();
+            return;
+        }
+        self.ask(job, cx);
     }
 
-    /// Asks `cli` for `request`, and follows it to its end.
-    fn ask(
-        &mut self,
-        cli: PathBuf,
-        request: sprite_gen::Request,
-        models: sprite_gen::Models,
-        cx: &mut Context<Self>,
-    ) {
-        let size = request.size;
-        self.asked = Some((request.clone(), models.clone()));
+    /// Asks the model for `job`, and follows the run to its end.
+    fn ask(&mut self, job: Job, cx: &mut Context<Self>) {
+        // The size the canvas is asked for; a preview is stretched to it.
+        let size = self.canvas_size().unwrap_or((512, 512));
         let cancel = Cancel::default();
         let stopping = cancel.clone();
-        // What sd-cli says is put here by the thread that waits for it, and taken by the one that follows.
+        // What the model layer says is put here by the thread that waits for it, and taken by the one that follows.
         let events: Arc<Shared<Vec<Event>>> = Shared::new(Vec::new());
         let ended = Arc::new(AtomicBool::new(false));
         let worked = cx.background_spawn({
@@ -979,9 +1305,10 @@ impl Studio {
                 events.clone(),
                 ended.clone(),
             );
+            let (catalog, job) = (self.catalog.clone(), job.clone());
             async move {
                 let mut sink = |event: Event| events.lock().push(event);
-                let came = sprite_gen::run(&cli, &request, &models, &root, &mut sink, cancel);
+                let came = sprite_ai::run(&job, &catalog, &root, &mut sink, cancel);
                 ended.store(true, Ordering::Release);
                 came
             }
@@ -1003,7 +1330,7 @@ impl Studio {
                 }
                 cx.background_executor().timer(FOLLOWED).await;
             }
-            // The end of it, once sd-cli has ended.
+            // The end of it, once the model layer has ended.
             let came = worked.await;
             let _ = this.update(cx, |studio, cx| studio.ended(came, cx));
         });
@@ -1035,22 +1362,16 @@ impl Studio {
         self.working.is_some()
     }
 
-    /// The end of the generation: what came, or why nothing did. When the card has run out at the decoding, of
-    /// which the decoding in tiles makes room, the same pictures are asked for again at once, in tiles, and it is
-    /// said; once, for the asking again may fail too.
+    /// The end of the generation: what came, or why nothing did. That the card ran out and the model layer asked
+    /// again in tiles is said with what came, or with what did not.
     fn ended(&mut self, came: anyhow::Result<Outcome>, cx: &mut Context<Self>) {
         self.working = None;
         self.stopping = None;
         self.progress = None;
         self.note = None;
-        let asked = self.asked.take();
-        // Whether the decoding was already in tiles: by the settings, or by an asking again.
-        let tiled = self.again_tiled || asked.as_ref().is_some_and(|(request, _)| request.vae_tiling);
+        let online = self.is_online();
         match came {
-            Ok(Outcome::Done { pictures, family, .. }) => {
-                if let Some(family) = family {
-                    self.family = Some(family);
-                }
+            Ok(Outcome::Done { pictures, notes, again, .. }) => {
                 // A preview stood for the picture on the canvas; the pictures stand in their place.
                 self.over = None;
                 let first = self.made.len();
@@ -1062,41 +1383,39 @@ impl Studio {
                     self.pixelate_again(cx);
                     self.show_made_at(self.made.len() - 1, cx);
                     // Pictures asked for again are not quite those the first asking would have made.
-                    if self.again_tiled {
+                    if again {
                         self.note = Some(i18n::text(cx, "gen.came_tiled"));
                     }
+                    // What the run said of what came: that the service rewrote the words, or left a picture out.
+                    self.notes = notes;
                 } else {
-                    self.problem = Some(i18n::text(cx, "gen.came_nothing"));
+                    self.problem = Some(i18n::text(cx, if online { "ai.nothing_came" } else { "gen.came_nothing" }));
                 }
             }
-            Ok(Outcome::Stopped) => self.problem = Some(i18n::text(cx, "gen.stopped")),
-            Ok(Outcome::Failed { message, dir }) => {
-                if !tiled
-                    && sprite_gen::ran_out(&message)
-                    && let (Some(cli), Some((mut request, models))) =
-                        (self.generator.cli.clone(), asked)
-                {
-                    // What the failure left goes, as at any asking again.
-                    take_away(&dir);
-                    request.vae_tiling = true;
-                    self.again_tiled = true;
-                    self.note = Some(i18n::text(cx, "gen.again_tiled"));
-                    self.ask(cli, request, models, cx);
-                    cx.notify();
-                    return;
-                }
-                // The card having run out is the one failure the view can say what to do about.
-                self.problem = Some(
-                    if !sprite_gen::ran_out(&message) {
-                        message
-                    } else if tiled {
-                        i18n::text_with(cx, "gen.card_full_tiled", &[("message", &message)]).to_string()
-                    } else {
-                        i18n::text_with(cx, "gen.card_full", &[("message", &message)]).to_string()
-                    }
-                    .into(),
-                );
-                self.failed = Some(dir);
+            Ok(Outcome::Stopped) => {
+                // Stopped online is only that the waiting stopped: the service was asked, and answers to the last.
+                self.problem = Some(i18n::text(cx, if online { "ai.stopped_online" } else { "gen.stopped" }));
+            }
+            Ok(Outcome::Failed(failure)) => {
+                // A run of `sd-cli` that failed left its folder for looking into.
+                self.failed = failure.dir.clone();
+                // Whether the decoding was already in tiles: by the settings, or by an asking again.
+                let tiled = self.again || failure.again || self.generator.vae_tiling;
+                self.problem = Some(if failure.kind == Blame::OutOfMemory {
+                    // The card having run out is the one failure the view can say what to do about.
+                    i18n::text_with(
+                        cx,
+                        if tiled { "gen.card_full_tiled" } else { "gen.card_full" },
+                        &[("message", &failure.message)],
+                    )
+                    .to_string()
+                    .into()
+                } else if online {
+                    said_of(&failure, cx)
+                } else {
+                    // What `sd-cli` said of it, in its own words, as it is the only one that knows.
+                    failure.message.clone().into()
+                });
             }
             Err(error) => self.problem = Some(format!("{error:#}").into()),
         }
@@ -1104,7 +1423,7 @@ impl Studio {
         cx.notify();
     }
 
-    /// One thing `sd-cli` said.
+    /// One thing the model layer said.
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Stage(stage) => {
@@ -1126,7 +1445,12 @@ impl Studio {
                 }
             }
             Event::Family(family) => self.family = Some(family),
-            Event::Saved(_) | Event::LoraApplied(_) | Event::LoraMissing(_) => {}
+            Event::Note(said) => self.notes.push(said),
+            Event::Again => {
+                self.again = true;
+                self.note = Some(i18n::text(cx, "gen.again_tiled"));
+            }
+            Event::Picture { .. } | Event::Piece { .. } => {}
         }
         self.tell(cx);
         cx.notify();
@@ -1443,6 +1767,8 @@ impl Studio {
             None => profiles.push(kept),
         }
         self.generator.chosen = Some(self.profile.name.clone());
+        // The settings' models are the catalogue's models of this machine.
+        self.catalogue_again();
         if let Some(editor) = self.editor.upgrade() {
             let generator = self.generator.clone();
             editor.update(cx, |editor, cx| editor.generator_kept(generator, cx));
@@ -1561,10 +1887,63 @@ impl<T> Shared<T> {
     }
 }
 
-/// A number of pixels rounded to the multiple `sd-cli` wants a side of the canvas to be, and kept under `largest`.
-fn multiple_of(pixels: f64, largest: i32) -> i32 {
+/// A service's name as the view says it: by its id in the catalogue when the view has no name for it.
+fn provider_shown(provider: &str, cx: &App) -> String {
+    match provider {
+        "bailian" => i18n::text(cx, "ai.provider_bailian"),
+        "volcengine" => i18n::text(cx, "ai.provider_volcengine"),
+        "minimax" => i18n::text(cx, "ai.provider_minimax"),
+        other => SharedString::from(other.to_owned()),
+    }
+    .to_string()
+}
+
+/// What keeps a model from being asked now, as a line for the list and for the place a failure is said.
+fn lacking_of(missing: &Missing, cx: &App) -> SharedString {
+    match missing {
+        Missing::Cli => i18n::text(cx, "ai.lacks_cli"),
+        Missing::Key { variable: Some(name), .. } => i18n::text_with(cx, "ai.lacks_key", &[("name", name)]),
+        Missing::Key { provider, variable: None } => {
+            i18n::text_with(cx, "ai.lacks_provider_key", &[("provider", &provider_shown(provider, cx))])
+        }
+    }
+}
+
+/// Why an online run failed, as a line for the view: whose fault, in the view's words; then what the service
+/// said of it, cut short if it went on; then its mark of the request.
+fn said_of(failure: &sprite_ai::Failure, cx: &App) -> SharedString {
+    let line = match failure.kind {
+        Blame::Invalid => "ai.kind_invalid",
+        Blame::Unavailable => "ai.kind_unavailable",
+        Blame::Auth => "ai.kind_auth",
+        Blame::NotActivated => "ai.kind_not_activated",
+        Blame::Quota => "ai.kind_quota",
+        Blame::Refused => "ai.kind_refused",
+        Blame::RateLimited => "ai.kind_rate_limited",
+        Blame::TimedOut => "ai.kind_timed_out",
+        Blame::Network => "ai.kind_network",
+        // A service does not run out of a card; should one say so, it is its own fault.
+        Blame::Server | Blame::OutOfMemory => "ai.kind_server",
+    };
+    let mut said = i18n::text(cx, line).to_string();
+    let raw = failure.raw.trim();
+    if !raw.is_empty() {
+        let cut: String = raw.chars().take(240).collect();
+        said.push(' ');
+        said.push_str(&i18n::text_with(cx, "ai.it_said", &[("raw", &cut)]));
+    }
+    if let Some(id) = &failure.request_id {
+        said.push_str(" · ");
+        said.push_str(&i18n::text_with(cx, "ai.request_id", &[("id", id)]));
+    }
+    said.into()
+}
+/// A number of pixels rounded up to the multiple the model wants a side of the canvas to be, and kept under
+/// `largest`.
+fn multiple_of(pixels: f64, multiple: i32, largest: i32) -> i32 {
     let pixels = pixels.round().clamp(1.0, f64::from(largest)) as i32;
-    ((pixels + MULTIPLE - 1) / MULTIPLE * MULTIPLE).min(largest)
+    let multiple = multiple.clamp(1, largest);
+    ((pixels + multiple - 1) / multiple * multiple).min(largest)
 }
 
 /// A list of numbers, as `sd-cli` takes its sigmas; a preset's name stays a name, and is `None` here.
@@ -1585,11 +1964,11 @@ mod tests {
 
     #[test]
     fn a_side_of_the_canvas_is_rounded_up_to_the_multiple_sd_cli_wants() {
-        assert_eq!(multiple_of(1.0, LARGEST), MULTIPLE);
-        assert_eq!(multiple_of(100.0, LARGEST), 128);
-        assert_eq!(multiple_of(96.0, LARGEST), 96);
+        assert_eq!(multiple_of(1.0, MULTIPLE, LARGEST), MULTIPLE);
+        assert_eq!(multiple_of(100.0, MULTIPLE, LARGEST), 128);
+        assert_eq!(multiple_of(96.0, MULTIPLE, LARGEST), 96);
         // Past the largest side it stops there, and the largest side is a multiple.
-        assert_eq!(multiple_of(5000.0, LARGEST), LARGEST);
+        assert_eq!(multiple_of(5000.0, MULTIPLE, LARGEST), LARGEST);
         assert_eq!(LARGEST % MULTIPLE, 0);
     }
 

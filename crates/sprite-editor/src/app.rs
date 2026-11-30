@@ -55,7 +55,7 @@ use crate::{
         timeline::Timeline,
         toolbar::Bar,
     },
-    settings::{Column, Generator, Settings},
+    settings::{Column, Generator, Settings, Source as ConfigSource},
     slice::sheet_names,
     studio::Studio,
 };
@@ -359,6 +359,8 @@ pub struct Editor {
     loading: Option<Task<()>>,
     /// Where the settings are written when they change; `None` keeps them in memory.
     settings_path: Option<PathBuf>,
+    /// What the configuration folder says to the generating view: its models file, and the keys said in the view.
+    source: ConfigSource,
     /// The open sheet's slices; empty until a sheet is opened.
     doc: Entity<Document>,
     /// The sheet being cut on a background thread.
@@ -608,6 +610,14 @@ impl Editor {
             }),
         ];
         let (left, right) = (settings.left, settings.right);
+        // What the configuration folder says is read once; an editor that keeps nothing in files reads none.
+        let source = match &settings_path {
+            Some(path) => path
+                .parent()
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .map_or_else(ConfigSource::default, ConfigSource::load_from),
+            None => ConfigSource::default(),
+        };
         let mut editor = Self {
             root,
             canvas,
@@ -631,6 +641,7 @@ impl Editor {
             generation: 0,
             loading: None,
             settings_path,
+            source,
             doc,
             cutting: None,
             sliced: false,
@@ -4292,7 +4303,8 @@ impl Editor {
             let doc = self.doc.clone();
             let editor = cx.weak_entity();
             let generator = self.settings.generator.clone();
-            self.studio = Some(cx.new(|cx| Studio::new(doc, editor, generator, window, cx)));
+            let source = self.source.clone();
+            self.studio = Some(cx.new(|cx| Studio::new(doc, editor, generator, source, window, cx)));
         }
         // The frame on show now is the view's to follow, to put a result in and to take a picture from; the
         // view keeps it rather than reading the editor back while the window is drawn.
@@ -4359,6 +4371,49 @@ impl Editor {
         }
     }
 
+    /// What the configuration folder says to the generating view.
+    pub fn source(&self) -> &ConfigSource {
+        &self.source
+    }
+
+    /// Takes the key said in the generating view for the service `provider`: the key itself, or the name of an
+    /// environment variable that holds it; `None` takes what was said away. It is kept in the configuration
+    /// folder, for its owner alone to read, when the editor keeps one; and said at once, for it is not left to a
+    /// moment when the settings are written.
+    pub fn key_kept(&mut self, provider: &str, key: Option<&str>, _cx: &mut Context<Self>) {
+        let key = key.map(str::trim).filter(|key| !key.is_empty()).map(str::to_owned);
+        match &key {
+            Some(key) => {
+                self.source.keys.insert(provider.to_owned(), key.clone());
+            }
+            None => {
+                self.source.keys.remove(provider);
+            }
+        }
+        let folder = self
+            .settings_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf);
+        if let Some(folder) = folder
+            && let Err(error) = ConfigSource::keep_key_in(&folder, provider, key.as_deref())
+        {
+            log::warn!("keys: could not be kept in {}: {error:#}", folder.display());
+        }
+    }
+
+    /// For the checks: the models file as if the configuration folder held `text`; `None` as if it held none.
+    /// The generating view, when open, takes it at once.
+    pub fn set_models_text(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        self.source.models = text;
+        if let Some(studio) = &self.studio {
+            let source = self.source.clone();
+            studio.update(cx, |studio, cx| studio.source(source, cx));
+        }
+        cx.notify();
+    }
+
     /// The folder a file is saved to by default: the open one's, or the last one opened from.
     pub fn last_dir(&self) -> Option<&Path> {
         self.opened
@@ -4411,14 +4466,8 @@ impl Editor {
     }
 
     /// For the screenshot check: makes a frame of the first slice, shows it, and opens the generating view over
-    /// it. The view, to be set up and asked in an update of its own; and where `sd-cli` is to be asked: `cli`
-    /// when given, else the stand-in beside the editor.
-    pub fn generate_check(
-        &mut self,
-        cli: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<(Entity<Studio>, PathBuf)> {
+    /// it. The view, to be set up and asked in an update of its own.
+    pub fn studio_check(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<Entity<Studio>> {
         let name = self.frame_name_of(0, cx)?;
         let made: anyhow::Result<usize> = self.doc.update(cx, |doc, cx| {
             doc.checkpoint();
@@ -4429,10 +4478,20 @@ impl Editor {
         });
         self.show_frame(made?, cx);
         self.open_studio(window, cx);
-        let studio = self
-            .studio
+        self.studio
             .clone()
-            .context("the generating view did not open")?;
+            .context("the generating view did not open")
+    }
+
+    /// The same with where `sd-cli` is to be asked beside the view: `cli` when given, else the stand-in beside
+    /// the editor.
+    pub fn generate_check(
+        &mut self,
+        cli: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<(Entity<Studio>, PathBuf)> {
+        let studio = self.studio_check(window, cx)?;
         let cli = match cli {
             Some(cli) => cli,
             None => std::env::current_exe()?

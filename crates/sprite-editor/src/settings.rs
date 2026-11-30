@@ -1,6 +1,9 @@
 //! What the editor remembers between runs.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -153,6 +156,93 @@ impl Generator {
     }
 }
 
+/// The name of the file in the configuration folder that says the models as the user would have them.
+pub const MODELS: &str = "models.json";
+/// The name of the file in the configuration folder that keeps the keys said in the generating view.
+pub const KEYS: &str = "keys.json";
+
+/// What the configuration folder says that the generating view cannot know by itself: its models file as text,
+/// and the keys said in the view. Nothing here is ever written except by saying a key.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Source {
+    /// The text of the models file, when there is one; what it says is laid over what the program is built with.
+    pub models: Option<String>,
+    /// For each service, by name, the key said in the view: the key itself, or the name of an environment
+    /// variable that holds it.
+    pub keys: BTreeMap<String, String>,
+}
+
+impl Source {
+    /// Both from the configuration folder.
+    pub fn load() -> Self {
+        Self::load_from(&folder())
+    }
+
+    /// Both from `folder`. A models file that is not there is none; keys that are not there are none.
+    pub fn load_from(folder: &Path) -> Self {
+        Self {
+            models: std::fs::read_to_string(folder.join(MODELS)).ok(),
+            keys: load_keys_from(&folder.join(KEYS)),
+        }
+    }
+
+    /// Says the key of `provider` in `folder`: `key` when it is something, and none when it is `None` or
+    /// nothing but space.
+    pub fn keep_key_in(folder: &Path, provider: &str, key: Option<&str>) -> Result<()> {
+        let mut keys = load_keys_from(&folder.join(KEYS));
+        match key.map(str::trim).filter(|key| !key.is_empty()) {
+            Some(key) => {
+                keys.insert(provider.to_owned(), key.to_owned());
+            }
+            None => {
+                keys.remove(provider);
+            }
+        }
+        save_keys_to(&folder.join(KEYS), &keys)
+    }
+}
+
+/// The keys said in the view, from `path`: for its owner alone to read, and none when there is none.
+pub fn load_keys_from(path: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Writes the keys to `path`, making its folder: a file for its owner alone to read, as it is written and as it
+/// is written over.
+pub fn save_keys_to(path: &Path, keys: &BTreeMap<String, String>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        // A file written over keeps the rights it had: said again, for one written by anything else.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    use std::io::Write as _;
+    file.write_all(serde_json::to_string_pretty(keys)?.as_bytes())?;
+    Ok(())
+}
+
+/// The configuration folder: `SPRITE_EDITOR_CONFIG_DIR`, else `sprite-editor` in the XDG config folder.
+pub fn folder() -> PathBuf {
+    path()
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .map_or_else(std::env::temp_dir, Path::to_path_buf)
+}
+
 /// The settings file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -298,6 +388,7 @@ pub fn system_locale() -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::BTreeMap,
         path::{Path, PathBuf},
         sync::atomic::{AtomicU32, Ordering},
     };
@@ -436,6 +527,49 @@ mod tests {
         assert_eq!(read.locale.as_deref(), Some("en-US"));
         assert!(read.recent.is_empty());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_key_said_in_the_view_is_kept_for_its_owner_alone_to_read() {
+        use super::{KEYS, MODELS, Source, folder, load_keys_from, save_keys_to};
+        let dir = scratch();
+        std::fs::create_dir_all(&dir).expect("a folder of its own");
+        // Nothing there: no models file and no keys.
+        let empty = Source::load_from(&dir);
+        assert_eq!((empty.models, empty.keys), (None, BTreeMap::new()));
+        // A key said: kept, under the service's name, and with no one else let in.
+        Source::keep_key_in(&dir, "volcengine", Some("  sk-said  ")).expect("kept");
+        let path = dir.join(KEYS);
+        assert_eq!(load_keys_from(&path).get("volcengine").map(String::as_str), Some("sk-said"), "trimmed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let rights = std::fs::metadata(&path).expect("the file").permissions().mode() & 0o777;
+            assert_eq!(rights, 0o600, "for its owner alone");
+        }
+        // Said again with nothing, the key is taken away; the others stay.
+        Source::keep_key_in(&dir, "bailian", Some("sk-b")).expect("kept");
+        Source::keep_key_in(&dir, "volcengine", Some("   ")).expect("kept");
+        let keys = load_keys_from(&path);
+        assert_eq!(keys.keys().map(String::as_str).collect::<Vec<_>>(), ["bailian"]);
+        // Over a file anything else wrote, with the whole world let in: written for the owner alone again.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("opened up");
+            save_keys_to(&path, &keys).expect("written");
+            assert_eq!(std::fs::metadata(&path).expect("the file").permissions().mode() & 0o777, 0o600);
+        }
+        // A damaged file is no keys, and not a failure to start.
+        std::fs::write(&path, "{not json").expect("written");
+        assert!(load_keys_from(&path).is_empty());
+        // The models file is read as it stands, or is none.
+        assert!(Source::load_from(&dir).models.is_none());
+        std::fs::write(dir.join(MODELS), "{\"models\": []}").expect("written");
+        assert_eq!(Source::load_from(&dir).models.as_deref(), Some("{\"models\": []}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The folder of the settings file is the configuration folder.
+        assert_eq!(folder(), super::path().parent().expect("a folder").to_path_buf());
     }
 
     #[test]

@@ -7,6 +7,10 @@
 //! name of the file decides, and, the file saying nothing, the first in the rest of the path (a test may keep
 //! the word in a folder):
 //!
+//! A `--mask` is honoured as the real one honours it: where it is white the picture is drawn again, and the rest
+//! of the picture to start from stays as it is. One given with no picture to start from ends the run, as the real
+//! one refuses it.
+//!
 //! - `hang`: the opening lines, then nothing for ten minutes. `stubborn`: the same, ignoring SIGTERM.
 //! - `fail`: the errors of a model that is not there, and exit 1. `oom`: the error of too little memory, and
 //!   exit 1.
@@ -31,7 +35,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use sprite_core::SheetImage;
+use sprite_core::{Mask, SheetImage, mask, pixelate::{self, Resample}};
 
 /// What `--version` says of the build the crate was tried against.
 const VERSION: &str = "stable-diffusion.cpp version master-1127-79dc7ca-3-g82c19c8, commit 82c19c8";
@@ -120,6 +124,7 @@ struct Asked {
     init: Option<PathBuf>,
     /// `--vae-tiling` was given.
     tiled: bool,
+    mask: Option<PathBuf>,
 }
 
 impl Asked {
@@ -137,6 +142,7 @@ impl Asked {
             refs: Vec::new(),
             init: None,
             tiled: false,
+            mask: None,
         };
         let mut args = std::env::args_os().skip(1);
         while let Some(arg) = args.next() {
@@ -159,6 +165,7 @@ impl Asked {
                 b"-r" => asked.refs.extend(value().map(PathBuf::from)),
                 b"-i" => asked.init = value().map(PathBuf::from),
                 b"--vae-tiling" => asked.tiled = true,
+                b"--mask" => asked.mask = value().map(PathBuf::from),
                 _ => {}
             }
         }
@@ -180,16 +187,19 @@ struct Run<'a> {
     /// The seed the colour comes from: one of the moment when none was given.
     seed: i64,
     step: Duration,
+    /// The picture to start from and the mask over it, where both are given: the mask's part of every picture is
+    /// drawn again, and the rest stays.
+    masked: Option<(SheetImage, Mask)>,
 }
 
 impl<'a> Run<'a> {
     fn of(asked: &'a Asked) -> Self {
+        let read = |path: &PathBuf| std::fs::read(path).ok().and_then(|bytes| SheetImage::from_png(&bytes).ok());
         let shown = asked
             .refs
             .first()
             .or(asked.init.as_ref())
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| SheetImage::from_png(&bytes).ok());
+            .and_then(|path| read(path));
         // As the real one: a size asked for by both sides is the size written, and without one the canvas
         // follows the first picture shown, or is 512 square.
         let (width, height) = match (asked.width, asked.height) {
@@ -206,12 +216,25 @@ impl<'a> Run<'a> {
         } else {
             asked.seed
         };
+        let masked = match (&asked.mask, &asked.init) {
+            (Some(mask), Some(init)) => match (read(mask), read(init)) {
+                // The mask is a picture of one channel, white where it covers: read by its light.
+                (Some(mask), Some(init)) => Some((init, Mask::of_light(&mask))),
+                // A mask it cannot read ends it, as a picture it cannot read does.
+                _ => {
+                    eprintln!("[E] load image from '{}' failed", mask.display());
+                    std::process::exit(1);
+                }
+            },
+            _ => None,
+        };
         Self {
             asked,
             width,
             height,
             seed,
             step: Duration::from_millis(step_ms()),
+            masked,
         }
     }
 
@@ -364,6 +387,23 @@ impl<'a> Run<'a> {
         let mut image = SheetImage::new(w.max(1), h.max(1));
         for at in image.bgra.chunks_exact_mut(4) {
             at.copy_from_slice(&pixel);
+        }
+        if let Some((init, mask)) = &self.masked {
+            // Outside the mask the picture to start from stays: as it is over the canvas, and at another size each
+            // of them taken to that size.
+            let (init, mask) = if (image.w, image.h) == (init.w, init.h) {
+                (init.clone(), mask.clone())
+            } else {
+                (
+                    pixelate::resized(init, image.w, image.h, Resample::Nearest),
+                    mask.resized(image.w, image.h),
+                )
+            };
+            for (at, at_mut) in image.bgra.chunks_exact_mut(4).enumerate() {
+                if mask.cover[at] < mask::SOLID {
+                    at_mut.copy_from_slice(&init.bgra[at * 4..at * 4 + 4]);
+                }
+            }
         }
         image
     }
@@ -541,6 +581,11 @@ fn main() {
         return;
     }
     let asked = Asked::read();
+    // As the real one: a mask says what is drawn again of a picture to start from, so there has to be one.
+    if asked.mask.is_some() && asked.init.is_none() {
+        eprintln!("[E] mask_image requires init_image --- generation_image.cpp:135");
+        std::process::exit(1);
+    }
     // As the real one: a picture it is shown that it cannot read ends it at once.
     for path in asked.refs.iter().chain(asked.init.iter()) {
         let read = std::fs::read(path).is_ok_and(|bytes| SheetImage::from_png(&bytes).is_ok());

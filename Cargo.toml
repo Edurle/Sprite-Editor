@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sprite-core", "crates/sprite-editor", "crates/sprite-gen"]
+members = ["crates/sprite-core", "crates/sprite-editor", "crates/sprite-gen", "crates/sprite-ai"]
 
 [workspace.package]
 edition = "2024"
@@ -22,7 +22,10 @@ gif = "0.14"
 
 sprite-core = { path = "crates/sprite-core" }
 sprite-gen = { path = "crates/sprite-gen" }
+sprite-ai = { path = "crates/sprite-ai" }
 anyhow = "1"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Already in the tree through ureq, which the model layer needs for HTTPS.
+base64 = "0.23"

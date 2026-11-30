@@ -96,10 +96,9 @@ pub fn pixelate(big: &SheetImage, how: &Pixelate, palette: Option<&Palette>) -> 
     if how.is_off() {
         return Ok(big.clone());
     }
-    let mut small = match (how.size, how.resample) {
-        (Some((w, h)), Resample::Area) => averaged(big, w, h),
-        (Some((w, h)), Resample::Nearest) => centred(big, w, h),
-        (None, _) => big.clone(),
+    let mut small = match how.size {
+        Some((w, h)) => resized(big, w, h, how.resample),
+        None => big.clone(),
     };
     if let Some(under) = how.alpha {
         one_bit(&mut small.bgra, under);
@@ -120,6 +119,16 @@ pub fn pixelate(big: &SheetImage, how: &Pixelate, palette: Option<&Palette>) -> 
         defringe(&mut small);
     }
     Ok(small)
+}
+
+/// `image` at `w x h`, smaller or larger, and nothing else done: each pixel the average of the ones it covers
+/// with [`Resample::Area`], or the one at the centre of them with [`Resample::Nearest`]. A picture with no pixel
+/// gives a clear one.
+pub fn resized(image: &SheetImage, w: i32, h: i32, how: Resample) -> SheetImage {
+    match how {
+        Resample::Area => averaged(image, w, h),
+        Resample::Nearest => centred(image, w, h),
+    }
 }
 
 /// `big` at `w x h`, each pixel the average of the ones it covers: its alpha the plain average of theirs, and its
@@ -300,7 +309,7 @@ fn defringe(image: &mut SheetImage) {
 mod tests {
     use std::time::Instant;
 
-    use super::{Pixelate, Resample, pixelate};
+    use super::{Pixelate, Resample, pixelate, resized};
     use crate::{
         SheetImage,
         colour::Colour,
@@ -406,6 +415,27 @@ mod tests {
             let own = Pixelate { size: Some((64, 64)), ..how };
             assert_eq!(through(&big, &own), big, "{how:?} at its own size");
         }
+    }
+
+    #[test]
+    fn a_picture_is_resized_on_its_own_both_ways_and_what_grew_by_the_nearest_shrinks_back_exactly() {
+        let big = blocks();
+        let grown = resized(&big, 256, 256, Resample::Nearest);
+        assert_eq!((grown.w, grown.h), (256, 256));
+        assert_eq!(grown.pixel(0, 0), Some(block(0).0));
+        assert_eq!(grown.pixel(255, 255), Some(block(15).0));
+        // Grown by the nearest and shrunk by the nearest is the picture it was, pixel for pixel.
+        assert_eq!(resized(&grown, 64, 64, Resample::Nearest), big);
+        // Grown by the area: every pixel covers one whole one, and is that one.
+        assert_eq!(resized(&big, 256, 256, Resample::Area), grown);
+        // Shrunk to one pixel and to a size that is no multiple of the picture's.
+        let one = resized(&big, 1, 1, Resample::Area);
+        assert_eq!((one.w, one.h, one.bgra.len()), (1, 1, 4));
+        let odd = resized(&big, 3, 5, Resample::Nearest);
+        assert_eq!((odd.w, odd.h, odd.bgra.len()), (3, 5, 60));
+        // A picture with no pixel gives a clear one of the size asked.
+        assert_eq!(resized(&SheetImage::new(0, 1), 4, 2, Resample::Nearest).bgra, vec![0; 32]);
+        assert_eq!(resized(&SheetImage::new(1, 0), 4, 2, Resample::Area).bgra, vec![0; 32]);
     }
 
     #[test]

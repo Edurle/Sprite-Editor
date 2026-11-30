@@ -1,0 +1,726 @@
+//! A region of a canvas: the pixels something is to be done to.
+//!
+//! A [`Mask`] is as large as the picture it is over and holds a byte a pixel: [`SOLID`] inside the region and 0
+//! outside. Whatever fills it in, a box or a lasso or a layer's outline, is no business of its own. What is done
+//! with it is: taken from a layer's outline, written as the picture `sd-cli` takes for a mask, painted into the
+//! picture a model is shown, or kept to once the picture comes back.
+
+use anyhow::{Result, bail};
+use opencv::{
+    core::{Mat, Vector},
+    imgcodecs,
+    prelude::VectorToVec,
+};
+
+use crate::{SheetImage, rect::Rect};
+
+/// What a pixel inside the region holds; a byte at or above it counts as inside.
+pub const SOLID: u8 = 128;
+
+/// A region over a `w x h` picture: one byte a pixel, rows from top to bottom, [`SOLID`] inside and 0 outside.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mask {
+    pub w: i32,
+    pub h: i32,
+    pub cover: Vec<u8>,
+}
+
+impl Mask {
+    /// A region with nothing in it, over a `w x h` picture.
+    pub fn new(w: i32, h: i32) -> Self {
+        let (w, h) = (w.max(0), h.max(0));
+        Self {
+            w,
+            h,
+            cover: vec![0; (w * h) as usize],
+        }
+    }
+
+    /// The outline of `image`: every pixel that shows, and nothing else.
+    pub fn of_alpha(image: &SheetImage) -> Self {
+        let mut mask = Self::new(image.w, image.h);
+        for (byte, pixel) in mask.cover.iter_mut().zip(image.bgra.chunks_exact(4)) {
+            if pixel[3] >= SOLID {
+                *byte = SOLID;
+            }
+        }
+        mask
+    }
+
+    /// The region a picture of one colour a pixel shows, as [`Mask::png`](Self::png) writes one: every pixel
+    /// that is light is inside, and every pixel that is dark is not.
+    pub fn of_light(image: &SheetImage) -> Self {
+        let mut mask = Self::new(image.w, image.h);
+        for (byte, pixel) in mask.cover.iter_mut().zip(image.bgra.chunks_exact(4)) {
+            if pixel[2] >= SOLID {
+                *byte = SOLID;
+            }
+        }
+        mask
+    }
+
+    /// Whether the pixel at (`x`, `y`) is inside; outside the picture, never.
+    pub fn inside(&self, x: i32, y: i32) -> bool {
+        self.rect().contains(x, y) && self.cover[(y * self.w + x) as usize] >= SOLID
+    }
+
+    /// The whole picture the region is over.
+    pub const fn rect(&self) -> Rect {
+        Rect::new(0, 0, self.w, self.h)
+    }
+
+    /// How many pixels are inside.
+    pub fn count(&self) -> usize {
+        self.cover.iter().filter(|&byte| *byte >= SOLID).count()
+    }
+
+    /// Whether no pixel is inside.
+    pub fn is_empty(&self) -> bool {
+        self.cover.iter().all(|&byte| byte < SOLID)
+    }
+
+    /// The smallest rectangle holding every pixel inside; `None` when there is none.
+    pub fn bounds(&self) -> Option<Rect> {
+        let (mut x0, mut y0, mut x1, mut y1) = (self.w, self.h, 0, 0);
+        for (at, &byte) in self.cover.iter().enumerate() {
+            if byte >= SOLID {
+                let (x, y) = (at as i32 % self.w, at as i32 / self.w);
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+        (x1 > x0).then_some(Rect::from_corners(x0, y0, x1, y1))
+    }
+
+    /// A copy of `image` with every pixel inside the region exactly `colour`. One of the ways a region reaches a
+    /// model that takes no mask: it is painted into the picture the model is shown.
+    pub fn filled(&self, image: &SheetImage, colour: [u8; 4]) -> Result<SheetImage> {
+        self.sized(image)?;
+        let mut out = image.clone();
+        for (byte, pixel) in self.cover.iter().zip(out.bgra.chunks_exact_mut(4)) {
+            if *byte >= SOLID {
+                pixel.copy_from_slice(&colour);
+            }
+        }
+        Ok(out)
+    }
+
+    /// A copy of `image` with a ring `width` pixels wide about the edge of the region in `colour`: the part of the
+    /// ring outside the region as wide again as the part inside, or one pixel wider when `width` is odd. What
+    /// lies beyond the ring is as it was, on either side.
+    pub fn outlined(&self, image: &SheetImage, colour: [u8; 4], width: i32) -> Result<SheetImage> {
+        self.sized(image)?;
+        let (w, h) = (self.w.max(0) as usize, self.h.max(0) as usize);
+        let mut out = image.clone();
+        if width <= 0 || w == 0 || h == 0 {
+            return Ok(out);
+        }
+        let inside: Vec<bool> = self.cover.iter().map(|&byte| byte >= SOLID).collect();
+        let outside: Vec<bool> = inside.iter().map(|&inside| !inside).collect();
+        let to_inside = distances(&inside, w, h);
+        let to_outside = distances(&outside, w, h);
+        // The ring's width, outside and inside the edge.
+        let (outer, inner) = ((width + 1) / 2, width / 2);
+        for (at, pixel) in out.bgra.chunks_exact_mut(4).enumerate() {
+            let on = if inside[at] {
+                to_outside[at] <= f64::from(inner)
+            } else {
+                to_inside[at] <= f64::from(outer)
+            };
+            if on {
+                pixel.copy_from_slice(&colour);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `result` inside the region and `base` outside it: what the model made of the region, back in the picture
+    /// it was shown. Nothing outside the region is the model's.
+    pub fn kept(&self, result: &SheetImage, base: &SheetImage) -> Result<SheetImage> {
+        self.sized(result)?;
+        if (base.w, base.h) != (self.w, self.h) {
+            bail!(
+                "the region is {} x {} and the base picture {} x {}",
+                self.w,
+                self.h,
+                base.w,
+                base.h
+            );
+        }
+        let mut out = result.clone();
+        for (at, pixel) in out.bgra.chunks_exact_mut(4).enumerate() {
+            if self.cover[at] < SOLID {
+                pixel.copy_from_slice(&base.bgra[at * 4..at * 4 + 4]);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The region taken in by `by` pixels: every pixel inside whose square of that reach about it lies whole
+    /// inside, along the rows and then down the columns. The edge of what was painted into a picture is not
+    /// trusted to be the thing itself, and this is what is left once it is left out.
+    pub fn eroded(&self, by: i32) -> Mask {
+        if by <= 0 {
+            let mut same = Mask::new(self.w, self.h);
+            same.cover = self.cover.clone();
+            return same;
+        }
+        let (w, h) = (self.w, self.h);
+        let mut out = Mask::new(w, h);
+        if w <= 0 || h <= 0 {
+            return out;
+        }
+        let by = by.min(w.max(h));
+        // Along the rows: a pixel stays inside while all within `by` of it in its row are.
+        out.cover = self.cover.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let whole = (x - by..=x + by).all(|column| self.inside(column, y));
+                out.cover[(y * w + x) as usize] = if whole { SOLID } else { 0 };
+            }
+        }
+        // Down the columns, of what the rows left; read from a copy, so that what one line loses does not take
+        // the lines under it with it.
+        let rows = out.cover.clone();
+        let inside = |x: i32, y: i32| rows.get((y * w + x) as usize).is_some_and(|&byte| byte >= SOLID);
+        for y in 0..h {
+            for x in 0..w {
+                let whole = (y - by..=y + by).all(|row| inside(x, row));
+                out.cover[(y * w + x) as usize] = if whole { SOLID } else { 0 };
+            }
+        }
+        out
+    }
+
+    /// The same region on a `w x h` picture, its top left corner at (`x`, `y`); what falls outside is cut off.
+    pub fn placed(&self, w: i32, h: i32, (x, y): (i32, i32)) -> Mask {
+        let mut out = Mask::new(w, h);
+        let from = self.rect().clip_to(Rect::new(-x, -y, w, h));
+        for row in from.y..from.bottom() {
+            for column in from.x..from.right() {
+                let to = ((row + y) * w + column + x) as usize;
+                out.cover[to] = self.cover[(row * self.w + column) as usize];
+            }
+        }
+        out
+    }
+
+    /// The region at `w x h`: each byte the one at the centre of what it covers, so that a region grows in whole
+    /// pixels and shrinks to a pixel that stands for what it covers.
+    pub fn resized(&self, w: i32, h: i32) -> Mask {
+        let mut out = Mask::new(w, h);
+        if self.w <= 0 || self.h <= 0 {
+            return out;
+        }
+        let centre = |at: i32, count: i32, length: i32| {
+            ((2 * i64::from(at) + 1) * i64::from(length) / i64::from(2 * count)) as usize
+        };
+        let columns: Vec<usize> = (0..w).map(|x| centre(x, w, self.w)).collect();
+        let wide = w.max(0) as usize;
+        for (y, row) in (0..h).map(|y| centre(y, h, self.h) * self.w as usize).enumerate() {
+            for (x, &column) in columns.iter().enumerate() {
+                out.cover[y * wide + x] = self.cover[row + column];
+            }
+        }
+        out
+    }
+
+    /// The region as `sd-cli` takes a mask: a picture of one channel, white inside and black outside.
+    pub fn png(&self) -> Result<Vec<u8>> {
+        let bytes: Vec<u8> = self
+            .cover
+            .iter()
+            .map(|&byte| if byte >= SOLID { 0xFF } else { 0 })
+            .collect();
+        let grey = Mat::new_rows_cols_with_bytes::<u8>(self.h.max(0), self.w.max(0), &bytes)
+            .map_err(|error| anyhow::anyhow!("the region is not a whole picture: {error}"))?;
+        let mut buf = Vector::new();
+        let written = imgcodecs::imencode(".png", &grey, &mut buf, &Vector::new())
+            .map_err(|error| anyhow::anyhow!("could not encode the region as a PNG: {error}"))?;
+        if !written {
+            bail!("could not encode the region as a PNG");
+        }
+        Ok(buf.to_vec())
+    }
+
+    /// Whether the region lies over a picture of its own size.
+    fn sized(&self, image: &SheetImage) -> Result<()> {
+        if (image.w, image.h) != (self.w, self.h) {
+            bail!(
+                "the region is {} x {} and the picture {} x {}",
+                self.w,
+                self.h,
+                image.w,
+                image.h
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Where no pixel of the kind asked for is in sight, in squared pixels: further than any picture here is wide.
+const FAR: f64 = 1e12;
+
+/// For every pixel of a `w x h` grid, in reading order, its distance to the nearest pixel that is `true` in
+/// `inside`; [`FAR`] squared where there is none.
+fn distances(inside: &[bool], w: usize, h: usize) -> Vec<f64> {
+    // Squared distances to work from: nothing where the pixel is one of them, far where it is not.
+    let mut f: Vec<f64> = inside.iter().map(|&here| if here { 0.0 } else { FAR }).collect();
+    // Each column, then each row: the nearest of a line is found in one pass, and what holds for lines holds
+    // for the whole grid once both are done.
+    for x in 0..w {
+        let column: Vec<f64> = (0..h).map(|y| f[y * w + x]).collect();
+        for (y, found) in along(&column).into_iter().enumerate() {
+            f[y * w + x] = found;
+        }
+    }
+    for y in 0..h {
+        let row = along(&f[y * w..y * w + w]);
+        f[y * w..y * w + w].copy_from_slice(&row);
+    }
+    f.into_iter().map(|squared| squared.sqrt()).collect()
+}
+
+/// For every place of a line, its squared distance to the nearest place whose cost is nothing, the cost of each
+/// place being what it says plus the square of its distance: the lower envelope of parabolas in one pass.
+fn along(f: &[f64]) -> Vec<f64> {
+    let n = f.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut d = vec![0.0; n];
+    let mut places = vec![0usize; n];
+    let mut ends = vec![0.0; n + 1];
+    // How many parabolas are on the envelope, and where the last of them ends.
+    let mut k = 0usize;
+    ends[0] = f64::NEG_INFINITY;
+    ends[1] = f64::INFINITY;
+    for q in 1..n {
+        loop {
+            let p = places[k];
+            // Where the parabola of `q` falls below the one of `p`.
+            let cross = ((f[q] + (q * q) as f64) - (f[p] + (p * p) as f64)) / (2 * (q - p)) as f64;
+            if cross <= ends[k] {
+                // It does before the one of `p` begins: that one is not on the envelope.
+                k -= 1;
+            } else {
+                k += 1;
+                places[k] = q;
+                ends[k] = cross;
+                ends[k + 1] = f64::INFINITY;
+                break;
+            }
+        }
+    }
+    let mut k = 0usize;
+    for q in 0..n {
+        while ends[k + 1] < q as f64 {
+            k += 1;
+        }
+        // The parabola counted from may begin after `q`, when its cost is the lower.
+        let p = places[k];
+        d[q] = (q as f64 - p as f64).powi(2) + f[p];
+    }
+    d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mask, SOLID};
+    use crate::{
+        SheetImage,
+        rect::Rect,
+        testkit::{self, INK, KEY, PAPER},
+    };
+
+    /// Blue, green, red, alpha: a pure red that shows whole.
+    const RED: [u8; 4] = [0, 0, 255, 255];
+
+    /// A `w x h` region from rows of `#` (inside) and `.` (outside).
+    fn drawn(rows: &[&str]) -> Mask {
+        let mut mask = Mask::new(rows[0].len() as i32, rows.len() as i32);
+        for (y, row) in rows.iter().enumerate() {
+            assert_eq!(row.len(), rows[0].len(), "the rows are as wide");
+            for (x, byte) in row.bytes().enumerate() {
+                mask.cover[y * mask.w as usize + x] = if byte == b'#' { SOLID } else { 0 };
+            }
+        }
+        mask
+    }
+
+    /// A region as rows of `#` and `.` again.
+    fn shown(mask: &Mask) -> Vec<String> {
+        (0..mask.h as usize)
+            .map(|y| {
+                (0..mask.w as usize)
+                    .map(|x| {
+                        if mask.cover[y * mask.w as usize + x] >= SOLID {
+                            '#'
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A `w x h` picture of paper, and a layer over it with ink in the rectangle `x0..x1`, `y0..y1` and nothing
+    /// elsewhere.
+    fn layered(w: i32, h: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> (SheetImage, SheetImage) {
+        let base = testkit::sheet(w, h, PAPER);
+        let mut layer = SheetImage::new(w, h);
+        testkit::fill(&mut layer, Rect::from_corners(x0, y0, x1, y1), INK);
+        (base, layer)
+    }
+
+    #[test]
+    fn a_region_is_taken_from_what_a_layer_shows() {
+        let (_, layer) = layered(6, 4, 1, 1, 4, 3);
+        let mask = Mask::of_alpha(&layer);
+        assert_eq!(mask.rect(), Rect::new(0, 0, 6, 4));
+        assert_eq!(mask.count(), 6, "the layer shows a 3 x 2 block");
+        assert_eq!(mask.bounds(), Some(Rect::new(1, 1, 3, 2)));
+        assert!(mask.inside(1, 1) && mask.inside(3, 2));
+        assert!(!mask.inside(0, 1) && !mask.inside(4, 1) && !mask.inside(2, 3));
+        assert!(
+            !mask.inside(-1, 1) && !mask.inside(1, 10),
+            "outside the picture is outside"
+        );
+        // What shows next to nothing, and what shows half, is outside; 128 of 255 is inside, and whole is.
+        let mut faint = SheetImage::new(3, 1);
+        for (x, alpha) in [7u8, 127, 128].into_iter().enumerate() {
+            faint.bgra[x * 4 + 3] = alpha;
+        }
+        assert_eq!(shown(&Mask::of_alpha(&faint)), ["..#"]);
+        faint.bgra[3] = 255;
+        assert_eq!(shown(&Mask::of_alpha(&faint)), ["#.#"]);
+        // A layer that shows nothing gives the empty region, and an empty one is said to be.
+        assert!(Mask::of_alpha(&SheetImage::new(6, 4)).is_empty());
+        assert!(!mask.is_empty());
+    }
+
+    #[test]
+    fn filling_paints_the_region_one_colour_and_no_pixel_more() {
+        let (base, layer) = layered(6, 4, 1, 1, 4, 3);
+        let mask = Mask::of_alpha(&layer);
+        let filled = mask.filled(&base, RED).expect("the sizes agree");
+        assert_eq!(filled.pixel(1, 1), Some(RED));
+        assert_eq!(filled.pixel(3, 2), Some(RED));
+        assert_eq!(filled.pixel(0, 0), Some(PAPER.0));
+        assert_eq!(filled.pixel(4, 1), Some(PAPER.0));
+        assert_eq!(filled.pixel(1, 3), Some(PAPER.0));
+        // Every pixel is one or the other, and the base is as it was.
+        assert_eq!(filled.bgra.len(), base.bgra.len());
+        for (at, pixel) in filled.bgra.chunks_exact(4).enumerate() {
+            let inside = mask.cover[at] >= SOLID;
+            assert_eq!(pixel, if inside { &RED } else { &base.bgra[at * 4..at * 4 + 4] });
+        }
+        assert_eq!(base.pixel(1, 1), Some(PAPER.0), "the base itself is not painted");
+        // A picture of another size is refused, and said of.
+        let error = mask.filled(&SheetImage::new(5, 4), RED).expect_err("another size");
+        assert!(
+            error.to_string().contains("6 x 4") && error.to_string().contains("5 x 4"),
+            "{error}"
+        );
+    }
+
+    /// The picture as rows of `#` where `colour` is and `.` elsewhere.
+    fn painted(image: &SheetImage, colour: [u8; 4]) -> Vec<String> {
+        (0..image.h)
+            .map(|y| {
+                (0..image.w)
+                    .map(|x| if image.pixel(x, y) == Some(colour) { '#' } else { '.' })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The ring `width` wide about the region in `rows`, worked out from what a ring is: every pixel outside the
+    /// region no further than that from its nearest pixel inside, and every pixel inside no further from its
+    /// nearest pixel outside. The long way about, for holding the short way against.
+    fn ring_of(rows: &[&str], width: i32) -> Vec<String> {
+        let (w, h) = (rows[0].len() as i32, rows.len() as i32);
+        let inside = |x: i32, y: i32| rows[y as usize].as_bytes()[x as usize] == b'#';
+        let nearest = |x: i32, y: i32, of: bool| {
+            let mut best = i64::MAX;
+            for yy in 0..h {
+                for xx in 0..w {
+                    if inside(xx, yy) == of {
+                        best = best.min(i64::from(xx - x).pow(2) + i64::from(yy - y).pow(2));
+                    }
+                }
+            }
+            (best as f64).sqrt()
+        };
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| {
+                        let far = if inside(x, y) {
+                            nearest(x, y, false) <= f64::from(width / 2)
+                        } else {
+                            nearest(x, y, true) <= f64::from((width + 1) / 2)
+                        };
+                        if far { '#' } else { '.' }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Whether every pixel of `image` is `colour` or the paper's colour.
+    fn only(image: &SheetImage, colour: [u8; 4]) -> bool {
+        image
+            .bgra
+            .chunks_exact(4)
+            .all(|pixel| pixel == colour || pixel == PAPER.0)
+    }
+
+    #[test]
+    fn outlining_draws_a_ring_as_wide_as_asked_half_on_either_side() {
+        // A block of 2 x 2 in a 7 x 7 picture, three rows above it and two below; a ring 4 wide takes every pixel
+        // within 2 of the block outside it by the straight line, and the whole block inside it.
+        let (base, layer) = layered(7, 7, 3, 3, 5, 5);
+        let mask = Mask::of_alpha(&layer);
+        let ring = mask.outlined(&base, RED, 4).expect("the sizes agree");
+        assert_eq!(
+            painted(&ring, RED),
+            [
+                ".......", //
+                "...##..", // two above: straight up of the block alone
+                "..####.", // one above: one to the side too, the square root of 5 being under 2
+                ".######", // beside it: two to the side
+                ".######", "..####.", "...##..",
+            ]
+        );
+        assert!(only(&ring, RED), "nothing but the ring's colour and the paper");
+        assert_eq!(base.pixel(3, 3), Some(PAPER.0), "the picture given is as it was");
+        // A size that is not the picture's is refused.
+        assert!(mask.outlined(&SheetImage::new(7, 6), RED, 4).is_err());
+    }
+
+    #[test]
+    fn the_ring_is_what_the_nearest_pixel_says_whatever_the_shape_and_the_width() {
+        // A block with a hole, a diagonal line, an L and a region that is the whole picture but its corners.
+        let shapes: [&[&str]; 4] = [
+            &["....", ".##.", ".##.", "...."],
+            &["#...", ".#..", "..#.", "...#"],
+            &["###.", "#...", "#...", "...."],
+            &["####", "#..#", "#..#", "####"],
+        ];
+        for shape in shapes {
+            for width in [1, 2, 3, 4, 5, 8, 13] {
+                let mask = drawn(shape);
+                let ring = mask
+                    .outlined(&testkit::sheet(4, 4, PAPER), RED, width)
+                    .expect("the sizes agree");
+                assert_eq!(painted(&ring, RED), ring_of(shape, width), "{shape:?} wide {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_odd_ring_is_one_wider_outside_and_a_ring_of_no_width_is_nothing() {
+        // A block of 4 x 4 in an 8 x 8 picture, a ring 3 wide: 2 outside, 1 inside, and its middle 2 x 2 as it was.
+        let (base, layer) = layered(8, 8, 2, 2, 6, 6);
+        let mask = Mask::of_alpha(&layer);
+        let ring = mask.outlined(&base, RED, 3).expect("the sizes agree");
+        assert_eq!(
+            painted(&ring, RED),
+            [
+                "..####..", // two outside
+                ".######.", "########", "###..###", // one inside, and the middle of the block as it was
+                "###..###", "########", ".######.", "..####..",
+            ]
+        );
+        // Nothing is asked for, nothing is drawn: the picture is another, equal to the first.
+        let none = mask.outlined(&base, KEY.0, 0).expect("the sizes agree");
+        assert_eq!(none, base);
+        assert_eq!(
+            mask.outlined(&base, KEY.0, -3).expect("the sizes agree"),
+            base,
+            "nor is a negative one"
+        );
+        // A ring as wide as the picture is the picture.
+        let all = mask.outlined(&base, RED, 40).expect("the sizes agree");
+        assert_eq!(painted(&all, RED), vec!["########"; 8]);
+    }
+
+    #[test]
+    fn the_ring_of_a_region_touching_the_edge_runs_along_the_edge_and_not_past_it() {
+        // A band across the whole width: it has no edge at the left or the right, so the ring turns no corner
+        // there, and nothing is drawn beyond the picture.
+        let base = testkit::sheet(8, 5, PAPER);
+        let mask = drawn(&["........", "........", "########", "........", "........"]);
+        let ring = mask.outlined(&base, RED, 2).expect("the sizes agree");
+        assert_eq!(
+            painted(&ring, RED),
+            [
+                "........", //
+                "########", // one above: outside
+                "########", // the band
+                "########", // one below: outside
+                "........",
+            ]
+        );
+        // A region that is the whole picture has no edge at all.
+        let paper = testkit::sheet(2, 2, PAPER);
+        assert_eq!(drawn(&["##", "##"]).outlined(&paper, RED, 3).expect("sizes"), paper);
+        // Nor one with nothing in it.
+        assert_eq!(Mask::new(2, 2).outlined(&paper, RED, 3).expect("sizes"), paper);
+    }
+
+    #[test]
+    fn the_ring_of_one_pixel_is_round_by_straight_line_distance() {
+        // One pixel's ring 6 wide: every pixel within 3 of it by the straight line. (3, 0) and (1, 1) are on it,
+        // 9 and 8 the squares of their distance; (0, 0) is not, its square being 18.
+        let base = testkit::sheet(7, 7, PAPER);
+        let mut mask = Mask::new(7, 7);
+        mask.cover[3 * 7 + 3] = SOLID;
+        let ring = mask.outlined(&base, RED, 6).expect("the sizes agree");
+        assert_eq!(
+            painted(&ring, RED),
+            [
+                "...#...", //
+                ".#####.", ".#####.", "#######", ".#####.", ".#####.", "...#...",
+            ]
+        );
+    }
+
+    #[test]
+    fn keeping_takes_the_result_inside_the_region_and_the_base_outside_it() {
+        let (base, layer) = layered(6, 4, 1, 1, 4, 3);
+        let mask = Mask::of_alpha(&layer);
+        let result = testkit::sheet(6, 4, KEY);
+        let kept = mask.kept(&result, &base).expect("the sizes agree");
+        assert_eq!(kept.pixel(1, 1), Some(KEY.0), "inside: the result");
+        assert_eq!(kept.pixel(0, 0), Some(PAPER.0), "outside: the base");
+        assert_eq!(kept.pixel(4, 2), Some(PAPER.0));
+        // Outside the region every byte is the base's.
+        for at in 0..base.bgra.len() / 4 {
+            if mask.cover[at] < SOLID {
+                assert_eq!(&kept.bgra[at * 4..at * 4 + 4], &base.bgra[at * 4..at * 4 + 4]);
+            }
+        }
+        assert_eq!(base.pixel(1, 1), Some(PAPER.0), "neither is touched");
+        assert_eq!(result.pixel(0, 0), Some(KEY.0));
+        // The result and the base are each held to the region's size.
+        assert!(mask.kept(&SheetImage::new(6, 3), &base).is_err());
+        assert!(mask.kept(&result, &SheetImage::new(6, 5)).is_err());
+        // A byte under the mark is outside: nothing is the model's.
+        let mut faint = Mask::new(6, 4);
+        faint.cover.fill(127);
+        assert_eq!(
+            faint.kept(&result, &base).expect("sizes"),
+            base,
+            "nothing is the model's where nothing is inside"
+        );
+    }
+
+    #[test]
+    fn a_region_is_taken_in_by_so_many_pixels() {
+        // A block of 6 x 6 in a 10 x 10 picture: taken in by two leaves the middle 2 x 2, and by three nothing.
+        let (base, layer) = layered(10, 10, 2, 2, 8, 8);
+        let mask = Mask::of_alpha(&layer);
+        let inset = mask.eroded(2);
+        assert_eq!(inset.bounds(), Some(Rect::new(4, 4, 2, 2)));
+        assert_eq!(mask.eroded(3).count(), 0);
+        assert_eq!(mask.eroded(0), mask, "by nothing is the region itself");
+        assert!(mask.eroded(-1) == mask, "by less than nothing too");
+        assert_eq!(Mask::new(0, 4).eroded(1), Mask::new(0, 4));
+        // A ring two wide: taken in by one leaves nothing, from the outside edge and the hole's alike, a pixel
+        // at the hole's corner having a pixel of the hole beside it.
+        let ring = drawn(&[
+            "######", //
+            "##..##", "#....#", "#....#", "##..##", "######",
+        ]);
+        assert_eq!(ring.eroded(1).count(), 0);
+        // A frame three wide with a hole of one pixel: taken in by one leaves its middle, away from the hole as
+        // from the edges.
+        let frame = drawn(&[
+            "#########", //
+            "#########",
+            "####.####",
+            "####.####",
+            "####.####",
+            "#########",
+            "#########",
+        ]);
+        assert_eq!(
+            shown(&frame.eroded(1)),
+            [
+                ".........", //
+                ".##...##.",
+                ".##...##.",
+                ".##...##.",
+                ".##...##.",
+                ".##...##.",
+                ".........",
+            ],
+            "the hole's reach is three wide, as the edges' is"
+        );
+        // The middle block of `layered` is the paper in the base: the erosion does not touch either picture.
+        assert_eq!(base.pixel(5, 5), Some(PAPER.0));
+    }
+
+    #[test]
+    fn a_region_is_placed_on_another_picture_and_what_falls_outside_is_cut_off() {
+        let mask = drawn(&["##.", ".##"]);
+        assert_eq!(shown(&mask.placed(5, 4, (1, 1))), [".....", ".##..", "..##.", "....."]);
+        // Over the edge: at a negative place, and one that runs off the far side.
+        assert_eq!(
+            shown(&mask.placed(4, 3, (-1, 0))),
+            ["#...", "##..", "...."],
+            "the column at x = 0 is cut off"
+        );
+        assert_eq!(shown(&mask.placed(4, 2, (3, 0))), ["...#", "...."]);
+        assert_eq!(shown(&mask.placed(4, 2, (0, 1))), ["....", "##.."]);
+        assert_eq!(Mask::new(3, 3).placed(2, 2, (0, 0)).count(), 0);
+    }
+
+    #[test]
+    fn a_region_grows_in_whole_pixels_and_shrinks_to_the_pixel_at_the_centre() {
+        // Grown four times: each pixel a block.
+        let mask = drawn(&["#.", ".#"]);
+        assert_eq!(
+            shown(&mask.resized(8, 8)),
+            vec![
+                "####....", "####....", "####....", "####....", "....####", "....####", "....####", "....####"
+            ]
+        );
+        // Shrunk: 8 x 8 to 2 x 2 takes the pixel at the centre of each 4 x 4 block.
+        let small = mask.resized(8, 8).resized(2, 2);
+        assert_eq!(small, mask, "back to what it was, byte for byte");
+        // What neither grows nor shrinks by a whole number: the centre of what each covers.
+        let bars = drawn(&["######......"]);
+        assert_eq!(shown(&bars.resized(4, 1)), ["##.."]);
+        assert_eq!(shown(&bars.resized(2, 1)), ["#."], "the centres are at 3 and 9");
+        // A region of no size stays empty, at any size.
+        assert_eq!(Mask::new(0, 3).resized(4, 2), Mask::new(4, 2));
+    }
+
+    #[test]
+    fn the_region_is_written_as_a_picture_of_one_channel_white_inside() {
+        let mask = drawn(&["#..", ".#.", "..#"]);
+        let png = mask.png().expect("a PNG");
+        let read = SheetImage::from_png(&png).expect("read back");
+        assert_eq!((read.w, read.h), (3, 3));
+        // One channel as written comes back opaque grey: white inside, black outside.
+        assert_eq!(read.pixel(0, 0), Some([255, 255, 255, 255]));
+        assert_eq!(read.pixel(1, 0), Some([0, 0, 0, 255]));
+        assert_eq!(read.pixel(1, 1), Some([255, 255, 255, 255]));
+        assert_eq!(read.pixel(2, 2), Some([255, 255, 255, 255]));
+        assert_eq!(read.pixel(0, 1), Some([0, 0, 0, 255]));
+        // And what was written reads back as the region it was.
+        assert_eq!(Mask::of_light(&read), mask);
+        // The bytes of a picture with nothing in it are a PNG too.
+        assert!(
+            Mask::new(2, 2)
+                .png()
+                .is_ok_and(|png| png.starts_with(&[0x89, b'P', b'N', b'G']))
+        );
+    }
+}

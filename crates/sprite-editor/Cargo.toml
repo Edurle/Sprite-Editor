@@ -12,6 +12,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 sprite-core.workspace = true
 sprite-gen.workspace = true
+sprite-ai.workspace = true
 image = { workspace = true, features = ["png"] }
 anyhow.workspace = true
 log.workspace = true
@@ -27,3 +28,9 @@ x11rb = "0.13"
 [dev-dependencies]
 ely-core = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
+# The stand-in for the services, for the tests against a server of this machine.
+sprite-ai = { workspace = true, features = ["fake"] }
+
+[features]
+# A stand-in for the services inside the program, for the self-check's `--online`.
+stand-in = ["sprite-ai/fake"]

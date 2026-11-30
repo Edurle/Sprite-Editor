@@ -233,6 +233,10 @@ fn results(studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>) -
             Caption::new(i18n::text_with(cx, "gen.family", &[("name", family)])).text_color(subtle),
         );
     }
+    // What the run said of what came, in its own words: that the service rewrote the words, or left a picture out.
+    for said in studio.notes() {
+        body = body.child(Caption::new(said.clone()).text_color(subtle));
+    }
     Panel::new(i18n::text(cx, "gen.panel_results"))
         .flex_1()
         .min_h_0()

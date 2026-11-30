@@ -13,14 +13,16 @@ use ely_core::{
     typography::{Caption, Ellipsis},
 };
 use gpui::{
-    AnyElement, Context, ElementId, IntoElement, ParentElement, SharedString, Styled, Window, div,
+    AnyElement, App, Context, ElementId, IntoElement, ParentElement, SharedString, Styled, Window, div,
     prelude::*,
 };
-use sprite_gen::Stage;
+use sprite_ai::{
+    Stage,
+    catalog::{Param, ParamKind},
+};
 
 use super::{
-    Canvas, MULTIPLE, PRESETS, Slot, Studio, Tool, chosen, clicked, clicked_in, clicked_value,
-    tapped_value, to_studio,
+    Canvas, PRESETS, Slot, Studio, Tool, chosen, clicked, clicked_in, clicked_value, tapped_value, to_studio,
 };
 use crate::{
     i18n,
@@ -35,14 +37,28 @@ pub fn view(studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>) 
     if let Some(problem) = studio.problem.clone() {
         column = column.child(Caption::new(problem).text_color(danger));
     }
-    // Without sd-cli there is nothing to ask: where it is can be said, and that is all.
-    if let Tool::Missing(why) = studio.tool.clone() {
+    // What was wrong in the folder's models file is said at the very top, a line each; what was wrong was left
+    // out of the catalogue and the rest stands.
+    for fault in studio.faults() {
+        column = column.child(
+            Caption::new(i18n::text_with(cx, "ai.file_fault", &[("fault", fault)])).text_color(subtle),
+        );
+    }
+    // Each boxed as it is made: a view borrows the context until it is an element of its own.
+    let model = model(studio, window, cx).into_any_element();
+    // Without sd-cli there is nothing to ask of this machine: where it is can be said, and that is all. A
+    // service is asked all the same, so the models are still to be chosen from.
+    let of_this_machine = studio.model().is_none_or(|model| model.is_local());
+    if of_this_machine
+        && let Tool::Missing(why) = studio.tool.clone()
+    {
         let pick = clicked_in(cx, Studio::pick_cli);
         let path: SharedString = studio.generator.cli.as_deref().map_or_else(
             || i18n::text(cx, "gen.no_cli"),
             |path| path.display().to_string().into(),
         );
         return column
+            .child(model)
             .child(
                 Panel::new(i18n::text(cx, "gen.panel_tool"))
                     .flex_none()
@@ -65,14 +81,14 @@ pub fn view(studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>) 
             .into_any_element();
     }
     // Another sd-cli than the one the view was tried against still runs; it is only said.
-    if let Tool::Ready { line, other: true } = &studio.tool {
+    if of_this_machine
+        && let Tool::Ready { line, other: true } = &studio.tool
+    {
         column = column.child(
             Caption::new(i18n::text_with(cx, "gen.other_commit", &[("line", line)]))
                 .text_color(subtle),
         );
     }
-    // Each boxed as it is made: a view borrows the context until it is an element of its own.
-    let model = model(studio, window, cx).into_any_element();
     let prompt = prompt(studio, cx).into_any_element();
     // The way to ask stands right under the prompt, where it never scrolls away; the parameters are a panel
     // that takes the room left and scrolls.
@@ -133,43 +149,50 @@ fn seconds(duration: Duration) -> String {
     format!("{:.1}", duration.as_secs_f64())
 }
 
-/// The model asked, its files laid out or folded away, and the way to another model.
+/// The model asked: of the list of them, those of the settings and those online; a model of this machine with its
+/// files laid out or folded away; a model online with where its key comes from.
 fn model(studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>) -> AnyElement {
+    let subtle = cx.theme().colors.fg_subtle;
     let busy = studio.generating();
+    let local = studio.model().is_none_or(|model| model.is_local());
     let mut body = v_stack().gap_2().p_3();
-    // The models there are, and a new one.
-    let names: Vec<Choice> = studio
-        .generator
-        .profiles
-        .iter()
-        .map(|profile| Choice::new(profile.name.clone(), SharedString::from(profile.name.clone())))
+    // The models there are, the settings' first and then the services'; one that cannot be asked now is shown
+    // with what it is waiting for, and is no pick until it is there.
+    let choices: Vec<Choice> = studio
+        .offered(cx)
+        .into_iter()
+        .map(|offered| {
+            let choice = Choice::new(offered.id.clone(), offered.name.clone());
+            match offered.lacking {
+                Some(lacking) => choice.note(lacking).disabled(),
+                None => choice,
+            }
+        })
         .collect();
-    let pick = chosen(cx, |studio, name, cx| studio.choose_profile(Some(name), cx));
+    let pick = chosen(cx, |studio, id, cx| studio.choose_model(id, cx));
     let add = tapped_value(cx, |studio, (), cx| studio.add_profile(cx));
     let files = clicked(cx, Studio::toggle_files);
-    let (name, files_shown) = (SharedString::from(studio.profile.name.clone()), studio.files);
-    body = body
+    let (name, files_shown) = (SharedString::from(studio.model_id().to_owned()), local && studio.files);
+    let mut row = h_stack()
+        .flex_1()
+        .items_center()
+        .gap_2()
+        .child(wrap(
+            Select::new("gen-model", choices)
+                .selected(name)
+                .size(ControlSize::Sm)
+                .disabled(busy)
+                .on_change(pick),
+        ))
         .child(
-            h_stack()
-                .flex_1()
-                .items_center()
-                .gap_2()
-                .child(wrap(
-                    Select::new("gen-profile", names)
-                        .selected(name)
-                        .size(ControlSize::Sm)
-                        .disabled(busy)
-                        .on_change(pick),
-                ))
-                .child(
-                    IconButton::new("gen-add-profile", IconName::Plus)
-                        .tooltip(i18n::text(cx, "gen.add_profile"))
-                        .size(ControlSize::Sm)
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| add((), window, cx)),
-                ),
-        )
-        .child(
+            IconButton::new("gen-add-profile", IconName::Plus)
+                .tooltip(i18n::text(cx, "gen.add_profile"))
+                .size(ControlSize::Sm)
+                .disabled(busy)
+                .on_click(move |_, window, cx| add((), window, cx)),
+        );
+    if local {
+        row = row.child(
             Button::new(
                 "gen-files",
                 i18n::text(
@@ -184,83 +207,113 @@ fn model(studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>) -> 
             .icon(IconName::FileImage)
             .variant(ButtonVariant::Ghost)
             .size(ControlSize::Sm)
-            .full_width()
+            .disabled(busy)
             .on_click(files),
         );
-    if files_shown {
-        let kind = chosen(cx, |studio, value, cx| {
-            studio.set_kind(
-                if value == "diffusion" {
-                    Kind::Diffusion
-                } else {
-                    Kind::Checkpoint
-                },
-                cx,
-            )
-        });
-        let encoders = studio.profile.text.clone();
-        let diffusion = studio.profile.diffusion.clone();
-        let vae = studio.profile.vae.clone();
-        let vision = studio.profile.vision.clone();
-        let checkpoint = studio.profile.kind == Kind::Checkpoint;
-        let add_encoder = clicked(cx, Studio::add_encoder);
-        body = body
-            .child(file(
-                Slot::Model,
-                i18n::text(cx, "gen.model"),
-                Some(&diffusion),
-                busy,
-                window,
-                cx,
-            ))
-            .child(
-                h_stack().items_center().gap_2().child(wrap(
-                    Select::new(
-                        "gen-kind",
-                        [
-                            Choice::new("checkpoint", i18n::text(cx, "gen.kind_checkpoint")),
-                            Choice::new("diffusion", i18n::text(cx, "gen.kind_diffusion")),
-                        ],
-                    )
-                    .selected(if checkpoint {
-                        "checkpoint"
+    }
+    body = body.child(row);
+    if local {
+        if files_shown {
+            let kind = chosen(cx, |studio, value, cx| {
+                studio.set_kind(
+                    if value == "diffusion" {
+                        Kind::Diffusion
                     } else {
-                        "diffusion"
-                    })
-                    .size(ControlSize::Sm)
-                    .disabled(busy)
-                    .on_change(kind),
-                )),
-            )
-            .child(file(
-                Slot::Vae,
-                i18n::text(cx, "gen.vae"),
-                vae.as_deref(),
-                busy,
-                window,
-                cx,
-            ));
-        for (at, (encoder, path)) in encoders.iter().enumerate() {
-            body = body.child(encoder_row(at, *encoder, path, busy, window, cx));
+                        Kind::Checkpoint
+                    },
+                    cx,
+                )
+            });
+            let encoders = studio.profile.text.clone();
+            let diffusion = studio.profile.diffusion.clone();
+            let vae = studio.profile.vae.clone();
+            let vision = studio.profile.vision.clone();
+            let checkpoint = studio.profile.kind == Kind::Checkpoint;
+            let add_encoder = clicked(cx, Studio::add_encoder);
+            body = body
+                .child(file(
+                    Slot::Model,
+                    i18n::text(cx, "gen.model"),
+                    Some(&diffusion),
+                    busy,
+                    window,
+                    cx,
+                ))
+                .child(
+                    h_stack().items_center().gap_2().child(wrap(
+                        Select::new(
+                            "gen-kind",
+                            [
+                                Choice::new("checkpoint", i18n::text(cx, "gen.kind_checkpoint")),
+                                Choice::new("diffusion", i18n::text(cx, "gen.kind_diffusion")),
+                            ],
+                        )
+                        .selected(if checkpoint {
+                            "checkpoint"
+                        } else {
+                            "diffusion"
+                        })
+                        .size(ControlSize::Sm)
+                        .disabled(busy)
+                        .on_change(kind),
+                    )),
+                )
+                .child(file(
+                    Slot::Vae,
+                    i18n::text(cx, "gen.vae"),
+                    vae.as_deref(),
+                    busy,
+                    window,
+                    cx,
+                ));
+            for (at, (encoder, path)) in encoders.iter().enumerate() {
+                body = body.child(encoder_row(at, *encoder, path, busy, window, cx));
+            }
+            body = body
+                .child(
+                    Button::new("gen-add-encoder", i18n::text(cx, "gen.add_encoder"))
+                        .icon(IconName::Plus)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .full_width()
+                        .disabled(busy)
+                        .on_click(add_encoder),
+                )
+                .child(file(
+                    Slot::Vision,
+                    i18n::text(cx, "gen.vision"),
+                    vision.as_deref(),
+                    busy,
+                    window,
+                    cx,
+                ));
         }
-        body = body
-            .child(
-                Button::new("gen-add-encoder", i18n::text(cx, "gen.add_encoder"))
-                    .icon(IconName::Plus)
-                    .variant(ButtonVariant::Ghost)
-                    .size(ControlSize::Sm)
-                    .full_width()
-                    .disabled(busy)
-                    .on_click(add_encoder),
-            )
-            .child(file(
-                Slot::Vision,
-                i18n::text(cx, "gen.vision"),
-                vision.as_deref(),
-                busy,
-                window,
-                cx,
-            ));
+    } else if let Some(online) = studio.model().filter(|model| !model.is_local()).cloned() {
+        // What the probes found of it, for whoever chooses: about how long, and whether it keeps the place.
+        if online.typical > 0 {
+            body = body.child(
+                Caption::new(i18n::text_with(cx, "ai.typical", &[("n", &online.typical.to_string())]))
+                    .text_color(subtle),
+            );
+        }
+        if !online.keeps_place {
+            body = body.child(Caption::new(i18n::text(cx, "ai.moves")).text_color(subtle));
+        }
+        body = body.child(Caption::new(i18n::text(cx, "ai.online_hint")).text_color(subtle));
+        // The key: typed where it is not shown, and said at once; where it comes from is said under it.
+        if let Some(state) = studio.key_state(cx) {
+            let key = studio.key_input().clone();
+            body = body
+                .child(named(
+                    "gen-key",
+                    field(
+                        ElementId::from("gen-key"),
+                        i18n::text(cx, "ai.key"),
+                        Input::new(&key).size(ControlSize::Sm),
+                    ),
+                ))
+                .child(Caption::new(state).text_color(subtle));
+        }
     }
     Panel::new(i18n::text(cx, "gen.panel_model"))
         .flex_none()
@@ -391,11 +444,13 @@ fn encoder_row(
         .into_any_element()
 }
 
-/// The prompt, and the negative prompt once it is asked for.
+/// The prompt, and the negative prompt once it is asked for, of a model that takes one.
 fn prompt(studio: &mut Studio, cx: &mut Context<Studio>) -> AnyElement {
     let prompt = studio.prompt().clone();
     let negative = studio.negative().clone();
-    let open = studio.negative_open();
+    // A service that takes no negative prompt is not offered one, whatever the field holds.
+    let takes = studio.model().is_none_or(|model| model.negative);
+    let open = takes && studio.negative_open();
     let toggle = clicked(cx, Studio::toggle_negative);
     let mut body = v_stack()
         .gap_2()
@@ -412,35 +467,38 @@ fn prompt(studio: &mut Studio, cx: &mut Context<Studio>) -> AnyElement {
             Input::new(&negative).size(ControlSize::Sm),
         ));
     }
-    body = body.child(
-        Button::new(
-            "gen-negative-toggle",
-            i18n::text(
-                cx,
-                if open {
-                    "gen.negative_hide"
-                } else {
-                    "gen.negative_show"
-                },
-            ),
-        )
-        .icon(if open {
-            IconName::ChevronUp
-        } else {
-            IconName::ChevronDown
-        })
-        .variant(ButtonVariant::Ghost)
-        .size(ControlSize::Sm)
-        .full_width()
-        .on_click(toggle),
-    );
+    if takes {
+        body = body.child(
+            Button::new(
+                "gen-negative-toggle",
+                i18n::text(
+                    cx,
+                    if open {
+                        "gen.negative_hide"
+                    } else {
+                        "gen.negative_show"
+                    },
+                ),
+            )
+            .icon(if open {
+                IconName::ChevronUp
+            } else {
+                IconName::ChevronDown
+            })
+            .variant(ButtonVariant::Ghost)
+            .size(ControlSize::Sm)
+            .full_width()
+            .on_click(toggle),
+        );
+    }
     Panel::new(i18n::text(cx, "gen.panel_prompt"))
         .flex_none()
         .child(body)
         .into_any_element()
 }
 
-/// How the picture is asked for, and asking: the way to ask with how far it has come, and the parameters.
+/// How the picture is asked for, and asking: the way to ask with how far it has come, and the parameters, which
+/// are the model's own: `sd-cli`'s steps and guidance, or a service's switches.
 fn asking(studio: &mut Studio, cx: &mut Context<Studio>) -> (AnyElement, AnyElement) {
     let busy = studio.generating();
     let subtle = cx.theme().colors.fg_subtle;
@@ -476,7 +534,15 @@ fn asking(studio: &mut Studio, cx: &mut Context<Studio>) -> (AnyElement, AnyElem
     let generate = clicked(cx, Studio::generate);
     let stop = clicked(cx, Studio::stop);
 
-    let canvas_choice = studio.canvas;
+    // What is the model's to be asked: a model of this machine is asked in `sd-cli`'s words, with steps and
+    // guidance and a share of the base picture drawn again; a service in its own, which the catalogue says.
+    let parameters = studio.parameters();
+    let local = parameters.of_this_machine;
+    let (takes_seed, most) = (parameters.seed, parameters.most_at_once);
+    let img2img = local && studio.profile.edit == Edit::Img2Img;
+    let multiple = studio.multiple();
+
+    let canvas_choice = studio.canvas();
     let size = studio.canvas_size();
     let canvas_said = match canvas_choice {
         Canvas::Reference => "reference",
@@ -484,31 +550,36 @@ fn asking(studio: &mut Studio, cx: &mut Context<Studio>) -> (AnyElement, AnyElem
         Canvas::Preset(_) => "preset",
         Canvas::Custom => "custom",
     };
-    let img2img = studio.profile.edit == Edit::Img2Img;
-    let mut body = v_stack().gap_2().p_3().child(field(
-        ElementId::from("gen-edit"),
-        i18n::text(cx, "gen.edit"),
-        RadioGroup::new(
+    let mut body = v_stack().gap_2().p_3();
+    if local {
+        body = body.child(named(
             "gen-edit",
-            [
-                Choice::new("reference", i18n::text(cx, "gen.edit_reference")),
-                Choice::new("img2img", i18n::text(cx, "gen.edit_img2img")),
-            ],
-        )
-        .selected(if img2img { "img2img" } else { "reference" })
-        .on_change(edit),
-    ));
-    if img2img {
-        let value = f64::from(studio.strength());
-        body = body.child(field(
-            ElementId::from("gen-strength"),
-            i18n::text_with(cx, "gen.strength", &[("n", &format!("{value:.2}"))]),
-            ely_core::forms::Slider::new("gen-strength", value)
-                .range(0.0, 1.0)
-                .step(0.05)
-                .disabled(busy)
-                .on_change(strength),
+            field(
+                ElementId::from("gen-edit"),
+                i18n::text(cx, "gen.edit"),
+                RadioGroup::new(
+                    "gen-edit",
+                    [
+                        Choice::new("reference", i18n::text(cx, "gen.edit_reference")),
+                        Choice::new("img2img", i18n::text(cx, "gen.edit_img2img")),
+                    ],
+                )
+                .selected(if img2img { "img2img" } else { "reference" })
+                .on_change(edit),
+            ),
         ));
+        if img2img {
+            let value = f64::from(studio.strength());
+            body = body.child(field(
+                ElementId::from("gen-strength"),
+                i18n::text_with(cx, "gen.strength", &[("n", &format!("{value:.2}"))]),
+                ely_core::forms::Slider::new("gen-strength", value)
+                    .range(0.0, 1.0)
+                    .step(0.05)
+                    .disabled(busy)
+                    .on_change(strength),
+            ));
+        }
     }
     body = body.child(field(
         ElementId::from("gen-canvas"),
@@ -542,7 +613,7 @@ fn asking(studio: &mut Studio, cx: &mut Context<Studio>) -> (AnyElement, AnyElem
             );
             body.child(Caption::new(said).text_color(subtle))
         }
-        // A whole number of times the frame's size, such that both sides are multiples sd-cli wants.
+        // A whole number of times the frame's size, such that both sides are multiples the model wants.
         Canvas::Frame => {
             let (frame_w, frame_h) = (studio.frame_width(), studio.frame_height());
             let scales: Vec<Choice> = studio
@@ -587,7 +658,7 @@ fn asking(studio: &mut Studio, cx: &mut Context<Studio>) -> (AnyElement, AnyElem
                     .on_change(preset),
             ))
         }
-        // Said by hand, each side a multiple sd-cli wants.
+        // Said by hand, each side a multiple the model wants.
         Canvas::Custom => body.child(
             h_stack()
                 .flex_1()
@@ -596,7 +667,7 @@ fn asking(studio: &mut Studio, cx: &mut Context<Studio>) -> (AnyElement, AnyElem
                     "gen-width",
                     "gen.width",
                     f64::from(studio.size().0),
-                    f64::from(MULTIPLE),
+                    f64::from(multiple),
                     2048.0,
                     0,
                     Studio::set_width,
@@ -606,7 +677,7 @@ fn asking(studio: &mut Studio, cx: &mut Context<Studio>) -> (AnyElement, AnyElem
                     "gen-height",
                     "gen.height",
                     f64::from(studio.size().1),
-                    f64::from(MULTIPLE),
+                    f64::from(multiple),
                     2048.0,
                     0,
                     Studio::set_height,
@@ -614,82 +685,128 @@ fn asking(studio: &mut Studio, cx: &mut Context<Studio>) -> (AnyElement, AnyElem
                 ))),
         ),
     };
-    let random_seed = studio.seed().is_none();
-    body = body
-        .child(
-            h_stack()
-                .flex_1()
-                .gap_2()
-                .child(wrap(number(
-                    "gen-steps",
-                    "gen.steps",
-                    f64::from(studio.steps()),
-                    1.0,
-                    150.0,
-                    0,
-                    Studio::set_steps,
-                    cx,
-                )))
-                .child(wrap(number(
-                    "gen-cfg",
-                    "gen.cfg",
-                    f64::from(studio.cfg()),
-                    0.0,
-                    30.0,
-                    1,
-                    Studio::set_cfg,
-                    cx,
-                ))),
-        )
-        .child(
+    // The seed when the model takes one; how many at once when it makes more than one.
+    if takes_seed {
+        body = body.child(
             h_stack()
                 .flex_1()
                 .items_end()
                 .gap_2()
-                .child(wrap(number(
+                .child(wrap(named(
                     "gen-seed",
-                    "gen.seed",
-                    studio.seed().map_or(0.0, |seed| seed as f64),
-                    -9_007_199_254_740_992.0,
-                    9_007_199_254_740_992.0,
-                    0,
-                    Studio::set_seed,
-                    cx,
+                    number(
+                        "gen-seed",
+                        "gen.seed",
+                        studio.seed().map_or(0.0, |seed| seed as f64),
+                        -9_007_199_254_740_992.0,
+                        9_007_199_254_740_992.0,
+                        0,
+                        Studio::set_seed,
+                        cx,
+                    ),
                 )))
                 .child(
-                    ely_core::forms::Checkbox::new("gen-random-seed", random_seed)
+                    ely_core::forms::Checkbox::new("gen-random-seed", studio.seed().is_none())
                         .label(i18n::text(cx, "gen.random_seed"))
                         .on_change(random),
                 ),
-        )
-        .child(number(
+        );
+    }
+    // The steps and the guidance are `sd-cli`'s.
+    if local {
+        body = body
+            .child(
+                h_stack()
+                    .flex_1()
+                    .gap_2()
+                    .child(wrap(named(
+                        "gen-steps",
+                        number(
+                            "gen-steps",
+                            "gen.steps",
+                            f64::from(studio.steps()),
+                            1.0,
+                            150.0,
+                            0,
+                            Studio::set_steps,
+                            cx,
+                        ),
+                    )))
+                    .child(wrap(named(
+                        "gen-cfg",
+                        number(
+                            "gen-cfg",
+                            "gen.cfg",
+                            f64::from(studio.cfg()),
+                            0.0,
+                            30.0,
+                            1,
+                            Studio::set_cfg,
+                            cx,
+                        ),
+                    ))),
+            );
+    }
+    if most > 1 {
+        body = body.child(named(
             "gen-count",
-            "gen.count",
-            f64::from(studio.count()),
-            1.0,
-            4.0,
-            0,
-            Studio::set_count,
-            cx,
-        ))
-        // The graphics card is sd-cli's to plan, all of it, unless some is kept from it or the decoding is cut into
-        // tiles: both are for when the card runs out.
-        .child(number(
-            "gen-reserve",
-            "gen.reserve",
-            f64::from(studio.generator.reserve),
-            0.0,
-            4.0,
-            1,
-            Studio::set_reserve,
-            cx,
-        ))
-        .child(
-            ely_core::forms::Checkbox::new("gen-tiling", studio.generator.vae_tiling)
-                .label(i18n::text(cx, "gen.tiling"))
-                .on_change(to_studio(cx, Studio::set_tiling)),
-        )
-        .child(Caption::new(i18n::text(cx, "gen.tiling_hint")).text_color(subtle));
+            number(
+                "gen-count",
+                "gen.count",
+                f64::from(studio.count()),
+                1.0,
+                f64::from(most),
+                0,
+                Studio::set_count,
+                cx,
+            ),
+        ));
+    }
+    // The graphics card is sd-cli's to plan, all of it, unless some is kept from it or the decoding is cut into
+    // tiles: both are for when the card runs out.
+    if local {
+        body = body
+            .child(number(
+                "gen-reserve",
+                "gen.reserve",
+                f64::from(studio.generator.reserve),
+                0.0,
+                4.0,
+                1,
+                Studio::set_reserve,
+                cx,
+            ))
+            .child(named(
+                "gen-tiling",
+                ely_core::forms::Checkbox::new("gen-tiling", studio.generator.vae_tiling)
+                    .label(i18n::text(cx, "gen.tiling"))
+                    .on_change(to_studio(cx, Studio::set_tiling)),
+            ))
+            .child(Caption::new(i18n::text(cx, "gen.tiling_hint")).text_color(subtle));
+    }
+    // The model's own parameters, as the catalogue declares them.
+    for parameter in &parameters.own {
+        let value = studio.value(&parameter.name).and_then(|value| match parameter.kind {
+            ParamKind::Switch => value.as_bool().map(|on| serde_json::json!(on)),
+            ParamKind::Number => value.as_f64().map(|number| serde_json::json!(number)),
+        });
+        body = match (parameter.kind, value) {
+            (ParamKind::Switch, Some(value)) => body.child(named(
+                &switch_name(&parameter.name),
+                ely_core::forms::Checkbox::new(
+                    ElementId::from(SharedString::from(format!("gen-param-{}", parameter.name))),
+                    value.as_bool().unwrap_or(false),
+                )
+                .label(parameter_labelled(parameter, cx))
+                .disabled(busy)
+                .on_change(switched(&parameter.name, cx)),
+            )),
+            (ParamKind::Number, Some(value)) => {
+                body.child(parameter_number(parameter, value.as_f64().unwrap_or(0.0), cx))
+            }
+            _ => body,
+        };
+    }
     // The way to ask, and how far it has come, stand under the parameters and never scroll away.
     let ask = if busy {
         named(
@@ -731,21 +848,24 @@ fn asking(studio: &mut Studio, cx: &mut Context<Studio>) -> (AnyElement, AnyElem
             .text_color(subtle),
         );
     }
-    let parameters = Panel::new(i18n::text(cx, "gen.panel_parameters"))
+    let panel = Panel::new(i18n::text(cx, "gen.panel_parameters"))
         .flex_1()
         .min_h_0()
         .child(ScrollArea::new("gen-asking-scroll").vertical().child(body))
         .into_any_element();
-    (ask.into_any_element(), parameters)
+    (ask.into_any_element(), panel)
 }
 
 /// How far the generation under way has come: the stage, the steps, the time, and a bar.
 fn progress(studio: &Studio, cx: &Context<Studio>) -> Option<AnyElement> {
     let progress = studio.progress.as_ref()?;
+    // A service says nothing of itself while it works: it is waited for, then the picture is fetched.
     let stage = match progress.stage {
         Stage::Loading => "gen.stage_loading",
-        Stage::Sampling => "gen.stage_sampling",
+        Stage::Working if studio.is_online() => "ai.stage_waiting",
+        Stage::Working => "gen.stage_sampling",
         Stage::Decoding => "gen.stage_decoding",
+        Stage::Downloading => "ai.stage_downloading",
     };
     let mut said = i18n::text(cx, stage).to_string();
     let bar = match progress.step {
@@ -786,5 +906,57 @@ fn progress(studio: &Studio, cx: &Context<Studio>) -> Option<AnyElement> {
             .child(Caption::new(said))
             .child(bar)
             .into_any_element(),
+    )
+}
+
+/// The name a switch for the model's parameter `name` goes by in the window, for the checks to find it; the
+/// built-in ones have a name of their own, and the others are not looked for.
+fn switch_name(name: &str) -> &'static str {
+    match name {
+        "prompt_extend" => "gen-param-prompt_extend",
+        _ => "gen-param-other",
+    }
+}
+
+/// What a parameter of the model is called in the view: by the view where it has a name for it, else as the
+/// catalogue says, else by its name.
+fn parameter_labelled(parameter: &Param, cx: &App) -> SharedString {
+    match parameter.name.as_str() {
+        "prompt_extend" => i18n::text(cx, "ai.param_prompt_extend"),
+        _ if !parameter.label.trim().is_empty() => SharedString::from(parameter.label.clone()),
+        _ => SharedString::from(parameter.name.clone()),
+    }
+}
+
+/// Tells the studio that the model's parameter `name` was switched.
+fn switched(name: &str, cx: &mut Context<Studio>) -> impl Fn(bool, &mut Window, &mut App) + 'static {
+    let studio = cx.weak_entity();
+    let name = name.to_owned();
+    move |on, _, cx| {
+        let _ = studio.update(cx, |studio, cx| studio.set_value(&name, serde_json::json!(on), cx));
+    }
+}
+
+/// Tells the studio that the model's parameter `name` was set to a number.
+fn numbered(name: &str, cx: &mut Context<Studio>) -> impl Fn(f64, &mut Window, &mut App) + 'static {
+    let studio = cx.weak_entity();
+    let name = name.to_owned();
+    move |value, _, cx| {
+        let _ = studio.update(cx, |studio, cx| studio.set_value(&name, serde_json::json!(value), cx));
+    }
+}
+
+/// A parameter of the model that is a number, as a field that can be typed in.
+fn parameter_number(parameter: &Param, value: f64, cx: &mut Context<Studio>) -> AnyElement {
+    let id = SharedString::from(format!("gen-param-{}", parameter.name));
+    let set = numbered(&parameter.name, cx);
+    field(
+        ElementId::from(id.clone()),
+        parameter_labelled(parameter, cx),
+        NumberInput::new(id, value)
+            .range(parameter.min.unwrap_or(0.0), parameter.max.unwrap_or(1.0e9))
+            .precision(3)
+            .size(ControlSize::Sm)
+            .on_change(set),
     )
 }

@@ -21,7 +21,7 @@ use sprite_core::SheetImage;
 use crate::{
     Event, Models, Request, Stage, argv, check,
     events::{Reader, error, errors},
-    request::{INIT, LOG, PREVIEW, output, reference},
+    request::{INIT, LOG, MASK, PREVIEW, output, reference},
 };
 
 #[cfg(unix)]
@@ -213,6 +213,13 @@ fn prepare(request: &Request, dir: &Path) -> Result<()> {
         .collect();
     if let Some((image, _)) = &request.init {
         shown.push((image, dir.join(INIT)));
+    }
+    if let Some(mask) = &request.mask {
+        let path = dir.join(MASK);
+        let png = mask
+            .png()
+            .with_context(|| format!("the mask cannot be written as a PNG, to {}", path.display()))?;
+        std::fs::write(&path, png).with_context(|| format!("could not write {}", path.display()))?;
     }
     for (image, path) in shown {
         let png = image
@@ -690,8 +697,8 @@ mod tests {
         Cancel, Request, Stage, Version, ended_by_sigterm, failure, killed_by, prepare, ran_out, reference,
         version_in,
     };
-    use crate::request::INIT;
-    use sprite_core::image::SheetImage;
+    use crate::request::{INIT, MASK};
+    use sprite_core::{Mask, image::SheetImage};
 
     /// How a small program ended.
     fn ended(program: &str, args: &[&str]) -> std::process::ExitStatus {
@@ -713,9 +720,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("gen-1-0");
         std::fs::create_dir_all(&dir).expect("the folder");
+        let mut mask = Mask::new(5, 5);
+        mask.cover[7] = 128;
         let request = Request {
             refs: vec![flat(20, 12), flat(8, 8)],
             init: Some((flat(5, 5), 0.5)),
+            mask: Some(mask),
             ..Request::default()
         };
         prepare(&request, &dir).expect("written");
@@ -732,6 +742,15 @@ mod tests {
         let init = read(dir.join(INIT));
         assert_eq!((init.w, init.h), (5, 5));
         assert_eq!(init.bgra, flat(5, 5).bgra);
+        // The mask is written as a picture of one channel: white where it covers, black elsewhere.
+        let mask = read(dir.join(MASK));
+        assert_eq!((mask.w, mask.h), (5, 5));
+        for y in 0..5 {
+            for x in 0..5 {
+                let white = if (x, y) == (2, 1) { 255 } else { 0 };
+                assert_eq!(mask.pixel(x, y), Some([white, white, white, 255]), "({x}, {y})");
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

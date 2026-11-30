@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Result, bail};
 
-use sprite_core::SheetImage;
+use sprite_core::{Mask, SheetImage};
 
 /// A whole checkpoint, or the diffusion part alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +83,9 @@ pub struct Request {
     pub refs: Vec<SheetImage>,
     /// A picture to start from, `-i`, and its `--strength`.
     pub init: Option<(SheetImage, f32)>,
+    /// The part of the picture to start from that is drawn again, `--mask`; the rest of it stays as it is, and
+    /// the model is not shown the mask. Only with [`init`](Self::init).
+    pub mask: Option<Mask>,
     /// How many GiB of memory to leave to other programs: `--max-vram` is given the negative of it.
     pub reserve: Option<f32>,
     /// Whether the VAE works tile by tile, which takes less memory.
@@ -107,6 +110,7 @@ impl Default for Request {
             count: 1,
             refs: Vec::new(),
             init: None,
+            mask: None,
             reserve: None,
             vae_tiling: false,
             loras: Vec::new(),
@@ -116,6 +120,8 @@ impl Default for Request {
 
 /// The names of the pictures of one generation under its folder.
 pub const INIT: &str = "init.png";
+/// The mask, where one is asked for.
+pub const MASK: &str = "mask.png";
 /// What sd-cli is asked to keep up to date as it samples, for showing.
 pub const PREVIEW: &str = "preview.png";
 /// Everything sd-cli wrote, for looking into afterwards.
@@ -149,6 +155,14 @@ pub fn check(request: &Request, _models: &Models) -> Result<()> {
         bail!("the picture to start from is asked at strength {strength}, and a strength lies from 0 to 1");
     }
     let (w, h) = request.size;
+    if let Some(mask) = &request.mask {
+        if request.init.is_none() {
+            bail!("a mask is asked for with no picture to start from, and it says what is drawn again of that picture");
+        }
+        if (w, h) != (mask.w, mask.h) {
+            bail!("the mask is {} x {} and the picture asked for {w} x {h}", mask.w, mask.h);
+        }
+    }
     if w <= 0 || h <= 0 {
         bail!("a {w} x {h} picture has no pixel: each side needs at least one");
     }
@@ -188,6 +202,9 @@ pub fn argv(request: &Request, models: &Models, dir: &Path) -> Vec<OsString> {
     if let Some((_, strength)) = &request.init {
         pair(&mut args, "-i", dir.join(INIT));
         pair(&mut args, "--strength", strength.to_string());
+    }
+    if request.mask.is_some() {
+        pair(&mut args, "--mask", dir.join(MASK));
     }
     let (w, h) = request.size;
     pair(&mut args, "-W", w.to_string());
@@ -250,6 +267,8 @@ mod tests {
 
     use sprite_core::SheetImage;
 
+    use sprite_core::Mask;
+
     use super::{Encoder, Kind, Models, Request, Seed, argv, check};
 
     /// The folder of a generation, for the paths among the arguments.
@@ -285,6 +304,7 @@ mod tests {
             count: 3,
             refs: vec![SheetImage::new(4, 4), SheetImage::new(2, 8)],
             init: Some((SheetImage::new(3, 3), 0.6)),
+            mask: None,
             reserve: Some(1.5),
             vae_tiling: true,
             loras: vec![("/loras/a b.safetensors".into(), 0.8)],
@@ -548,6 +568,37 @@ mod tests {
         let args = text(&request, &models());
         let sigmas = at(&args, "--sigmas");
         assert_eq!(&args[sigmas..sigmas + 2], ["--sigmas", "1,0.5,0"]);
+    }
+
+    #[test]
+    fn a_mask_is_given_with_the_picture_it_is_the_mask_of_and_only_with_it() {
+        let mut request = Request {
+            size: (768, 512),
+            init: Some((SheetImage::new(768, 512), 0.8)),
+            mask: Some(Mask::new(768, 512)),
+            ..Request::default()
+        };
+        let args = text(&request, &models());
+        let i = at(&args, "-i");
+        assert_eq!(
+            &args[i..i + 6],
+            ["-i", "/tmp/gen-7-0/init.png", "--strength", "0.8", "--mask", "/tmp/gen-7-0/mask.png"]
+        );
+        assert!(check(&request, &models()).is_ok());
+        // With no picture to start from it says what is drawn again of nothing. The flag is given as long as the
+        // mask is, whether it can be asked or not.
+        request.init = None;
+        let error = check(&request, &models()).expect_err("no picture to mask");
+        assert!(error.to_string().contains("no picture to start from"), "{error}");
+        assert!(text(&request, &models()).iter().any(|arg| arg == "--mask"));
+        // Of another size than the picture asked for.
+        request.init = Some((SheetImage::new(768, 512), 0.8));
+        request.mask = Some(Mask::new(512, 768));
+        let error = check(&request, &models()).expect_err("another size");
+        assert!(error.to_string().contains("512 x 768") && error.to_string().contains("768 x 512"), "{error}");
+        // Asked for none, the flag is not given.
+        request.mask = None;
+        assert!(!text(&request, &models()).iter().any(|arg| arg == "--mask"));
     }
 
     #[test]

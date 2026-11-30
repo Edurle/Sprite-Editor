@@ -9,6 +9,8 @@ use std::{
 use gpui::{
     Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
+use serde_json::json;
+use sprite_ai::fake::{Reply, server::Server};
 use sprite_core::Rect;
 use sprite_editor::{
     app::Editor,
@@ -16,6 +18,7 @@ use sprite_editor::{
     canvas::Canvas,
     i18n,
     keys,
+    settings::Settings,
     studio::{Canvas as Asked, Slot, Studio, Tool},
 };
 
@@ -700,4 +703,366 @@ fn what_is_kept_of_the_graphics_card_and_tiled_decoding_are_kept_in_the_settings
     assert_eq!(view.read_with(cx, |view, _| view.reserve()), 4.0);
     view.update(cx, |view, cx| view.set_reserve(-1.0, cx));
     assert_eq!(view.read_with(cx, |view, _| view.reserve()), 0.0);
+}
+
+
+// The models online, answered by a server of this machine: nothing leaves it, and the keys are made up.
+
+/// The models file that has every service answer from `server`.
+fn answered_from(server: &Server) -> String {
+    format!(
+        r#"{{"providers": {{"bailian": {{"base_url": "{0}", "timeout": 30}}, "volcengine": {{"base_url": "{0}", "timeout": 30}}, "minimax": {{"base_url": "{0}", "timeout": 30}}}}}}"#,
+        server.url
+    )
+}
+
+/// An editor with a frame on show and the generating view opened over it, with nothing said: no `sd-cli`, no key.
+fn bare<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+) -> (Entity<Editor>, Entity<Studio>, &'a mut VisualTestContext) {
+    let (editor, cx) = frame_open(cx, name, 8.0);
+    let view = open(&editor, cx);
+    (editor, view, cx)
+}
+
+/// A line of the view's copy.
+fn said(cx: &VisualTestContext, key: &str) -> String {
+    cx.read(|cx| i18n::text(cx, key)).to_string()
+}
+
+/// A line of the view's copy with its blanks filled.
+fn said_with(cx: &VisualTestContext, key: &str, args: &[(&str, &str)]) -> String {
+    cx.read(|cx| i18n::text_with(cx, key, args)).to_string()
+}
+
+/// Why the model `id` cannot be asked now, as the list says it.
+fn lacking(view: &Entity<Studio>, cx: &mut VisualTestContext, id: &str) -> Option<String> {
+    view.read_with(cx, |view, cx| {
+        view.offered(cx).into_iter().find(|offered| offered.id == id).and_then(|offered| offered.lacking)
+    })
+    .map(|lacking| lacking.to_string())
+}
+
+/// Writes the prompt, picks the first preset for the canvas, and says a key for the service.
+fn ready_to_ask(view: &Entity<Studio>, cx: &mut VisualTestContext) {
+    view.update(cx, |view, cx| {
+        view.set_canvas(Asked::Preset(0), cx);
+        view.set_key("sk-said-in-the-view", cx);
+    });
+    let prompt = view.read_with(cx, |view, _| view.prompt().clone());
+    prompt.update(cx, |input, cx| input.set_text("a blue slime", cx));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_list_holds_the_models_of_the_settings_and_of_the_services_and_says_what_each_waits_for(
+    cx: &mut TestAppContext,
+) {
+    let (_editor, view, cx) = bare(cx, "list.png");
+    let offered = view.read_with(cx, |view, cx| {
+        view.offered(cx)
+            .into_iter()
+            .map(|offered| {
+                (
+                    offered.id.clone(),
+                    offered.name.to_string(),
+                    offered.lacking.as_ref().map(ToString::to_string),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    // The settings' model comes first, then the seven the program is built with; each with what answers for it.
+    let ids: Vec<&str> = offered.iter().map(|(id, ..)| id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "Model 1",
+            "qwen-2.1-turbo",
+            "qwen-2.1-pro",
+            "qwen-3.0-pro",
+            "seedream-5.5",
+            "seedream-5.0-pro",
+            "seedream-5.0-flash",
+            "minimax-h3",
+        ]
+    );
+    assert_eq!(offered[0].1, "Model 1 (local)");
+    assert_eq!(offered[0].2.as_deref(), Some("no sd-cli"), "the tool is not said");
+    assert_eq!(offered[1], ("qwen-2.1-turbo".to_owned(), "Qwen Image 2.1 Turbo (Bailian)".to_owned(), Some("no BAILIAN_API_KEY".to_owned())));
+    assert_eq!(offered[4].2.as_deref(), Some("no ARK_API_KEY"));
+    assert_eq!(offered[4].1, "Seedream 5.5 (Volcano Ark)");
+    assert_eq!(offered[7].1, "MiniMax H3-Image (MiniMax)");
+    assert_eq!(offered[7].2.as_deref(), Some("no MINIMAX_API_KEY"));
+    // A service's model is picked though it waits: asking it says what it waits for, and sends nothing.
+    view.update(cx, |view, cx| view.choose_model("seedream-5.5", cx));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.is_online()));
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.key_state(cx)),
+        Some(said_with(cx, "ai.lacks_key", &[("name", "ARK_API_KEY")]).into())
+    );
+    generate(&view, cx);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.problem()),
+        Some(said_with(cx, "ai.lacks_key", &[("name", "ARK_API_KEY")]).into())
+    );
+    assert!(!view.read_with(cx, |view, _| view.generating()));
+    // Without sd-cli a service is still asked from here: there is a way to ask, and no way left to say where
+    // sd-cli is.
+    draw(cx);
+    assert!(cx.debug_bounds("gen-generate").is_some(), "a service can be asked");
+    assert!(cx.debug_bounds("gen-choose-cli").is_none());
+    assert!(cx.debug_bounds("gen-key").is_some(), "somewhere to say the key");
+    // Back to the model of this machine, and it is sd-cli that is waited for again.
+    view.update(cx, |view, cx| view.choose_model("Model 1", cx));
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.is_online()));
+    assert!(view.read_with(cx, |view, cx| view.key_state(cx)).is_none());
+}
+
+#[gpui::test]
+fn a_key_said_in_the_view_makes_the_service_askable_and_its_refusals_are_said_in_the_view_s_words(
+    cx: &mut TestAppContext,
+) {
+    let server = Server::start(Default::default());
+    server
+        .script()
+        .with("/tos/", vec![Reply::flat(1024, 1024, [30, 20, 10, 255])])
+        .with(
+            "/images/generations",
+            vec![
+                Reply::refused(401, "AuthenticationError", "The API key is invalid"),
+                Reply::refused(404, "ModelNotOpen", "The model `doubao-seedream-5-5-261028` has not been activated"),
+                Reply::ok(json!({ "data": [{ "url": format!("{}/tos/one.png", server.url) }] })),
+            ],
+        );
+    let (editor, view, cx) = bare(cx, "key.png");
+    editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(&server)), cx));
+    cx.run_until_parked();
+    view.update(cx, |view, cx| view.choose_model("seedream-5.5", cx));
+    ready_to_ask(&view, cx);
+    // The key is kept by the editor, and not left on show; the service is askable.
+    assert_eq!(lacking(&view, cx, "seedream-5.5"), None);
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.source().keys.get("volcengine").cloned()),
+        Some("sk-said-in-the-view".to_owned())
+    );
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.key_input().read(cx).text().to_string()),
+        "",
+        "cleared as soon as it is taken"
+    );
+    assert_eq!(
+        view.read_with(cx, |view, cx| view.key_state(cx)),
+        Some(said_with(cx, "ai.key_from_view", &[("provider", "Volcano Ark")]).into())
+    );
+    // The key is not taken: said so, with what the service said and its mark of the request.
+    generate(&view, cx);
+    let problem = view.read_with(cx, |view, _| view.problem()).expect("refused");
+    let problem = problem.to_string();
+    assert!(problem.starts_with(&said(cx, "ai.kind_auth")), "{problem}");
+    assert!(problem.contains("AuthenticationError") && problem.contains("request id"), "{problem}");
+    assert_eq!(
+        server.asked()[0].header("authorization"),
+        Some("Bearer sk-said-in-the-view"),
+        "the key goes in the header"
+    );
+    // Not switched on: said so, with what to do.
+    generate(&view, cx);
+    let problem = view.read_with(cx, |view, _| view.problem()).expect("refused").to_string();
+    assert!(problem.starts_with(&said(cx, "ai.kind_not_activated")), "{problem}");
+    assert!(problem.contains("ModelNotOpen"), "{problem}");
+    assert_eq!(view.read_with(cx, |view, _| view.results_len()), 0);
+    // And then a picture comes: shown over the canvas, as large as the canvas, and made a frame.
+    generate(&view, cx);
+    assert_eq!(view.read_with(cx, |view, _| (view.results_len(), view.problem())), (1, None));
+    let canvas = canvas(&editor, cx);
+    assert_eq!(shown(&canvas, cx).0, Some((1024, 1024)));
+    let picture = view.read_with(cx, |view, _| view.result(0).expect("the result"));
+    assert_eq!(picture.pixel(0, 0), Some([30, 20, 10, 255]));
+    // Asked with the key alone, and fetched without it.
+    let fetched = server.asked().into_iter().find(|asked| asked.path.ends_with("/tos/one.png")).expect("fetched");
+    assert!(fetched.header("authorization").is_none());
+    // Nothing said again clears it, and the service waits as before.
+    view.update(cx, |view, cx| view.set_key("", cx));
+    cx.run_until_parked();
+    assert_eq!(lacking(&view, cx, "seedream-5.5").as_deref(), Some("no ARK_API_KEY"));
+    assert!(editor.read_with(cx, |editor, _| editor.source().keys.is_empty()));
+}
+
+#[gpui::test]
+fn stopping_an_online_run_only_stops_the_waiting_and_says_so(cx: &mut TestAppContext) {
+    let server = Server::start(Default::default());
+    server.script().with(
+        "/images/generations",
+        vec![Reply::Hold(
+            std::time::Duration::from_secs(3),
+            Box::new(Reply::ok(json!({ "data": [] }))),
+        )],
+    );
+    let (editor, view, cx) = bare(cx, "stop-online.png");
+    editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(&server)), cx));
+    let _ = &server;
+    cx.run_until_parked();
+    view.update(cx, |view, cx| view.choose_model("seedream-5.5", cx));
+    ready_to_ask(&view, cx);
+    view.update(cx, |view, cx| view.generate(cx));
+    // Stopped at once: the request has not gone out, and nothing is sent. (That a run stopped while the service
+    // holds its answer comes back within a tick is the model layer's to show, and its tests do.)
+    view.update(cx, |view, cx| view.stop(cx));
+    followed(&view, cx);
+    assert!(!view.read_with(cx, |view, _| view.generating()));
+    assert_eq!(view.read_with(cx, |view, _| view.results_len()), 0);
+    // Said as stopping an online run is said: the waiting stopped, and had the request gone out, the picture
+    // would be paid for.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.problem()),
+        Some(said(cx, "ai.stopped_online").into())
+    );
+    assert!(server.asked().is_empty(), "stopped before anything was sent");
+}
+
+#[gpui::test]
+fn the_parameters_are_the_model_s_own(cx: &mut TestAppContext) {
+    let server = Server::start(Default::default());
+    server.script().with(
+        "/images/generations",
+        vec![Reply::ok(json!({ "data": [{ "url": format!("{}/tos/one.png", server.url) }] }))],
+    );
+    server.script().with("/tos/", vec![Reply::flat(1024, 1024, [30, 20, 10, 255])]);
+    server.script().with(
+        "/services/aigc",
+        vec![Reply::ok(json!({ "output": { "choices": [{ "message": { "content": [
+            { "image": format!("{}/tos/one.png", server.url) }
+        ] } }] } }))],
+    );
+    let cli = fake("ok");
+    let (editor, view, cx) = asking(cx, &cli);
+    // `sd-cli`: how a picture is changed, the steps and the guidance, the card, a seed and four at once.
+    let of_sd_cli = view.read_with(cx, |view, _| view.parameters());
+    assert!(of_sd_cli.of_this_machine && of_sd_cli.seed);
+    assert_eq!((of_sd_cli.most_at_once, of_sd_cli.own.len()), (4, 0));
+    draw(cx);
+    assert!(cx.debug_bounds("gen-edit").is_some(), "how a picture is changed");
+    assert!(cx.debug_bounds("gen-key").is_none(), "no key for this machine");
+    // Bailian: no steps and no guidance; a seed, six at once, and the one switch.
+    editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(&server)), cx));
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        view.choose_model("qwen-2.1-turbo", cx);
+        view.set_key("sk-b", cx);
+    });
+    cx.run_until_parked();
+    let bailian = view.read_with(cx, |view, _| view.parameters());
+    assert!(!bailian.of_this_machine && bailian.seed);
+    assert_eq!(bailian.most_at_once, 6);
+    assert_eq!(bailian.own.iter().map(|param| param.name.as_str()).collect::<Vec<_>>(), ["prompt_extend"]);
+    draw(cx);
+    assert!(cx.debug_bounds("gen-edit").is_none(), "a service is shown pictures, and that is all");
+    assert!(cx.debug_bounds("gen-param-prompt_extend").is_some(), "the switch it takes");
+    assert!(cx.debug_bounds("gen-key").is_some());
+    // The switch, off unless said: what goes out carries it.
+    assert_eq!(
+        view.read_with(cx, |view, _| view.value("prompt_extend")),
+        Some(json!(false))
+    );
+    view.update(cx, |view, cx| view.set_value("prompt_extend", json!(true), cx));
+    ready_to_ask(&view, cx);
+    generate(&view, cx);
+    assert_eq!(view.read_with(cx, |view, _| view.problem()), None);
+    assert_eq!(server.bodies_at("/services/aigc")[0]["parameters"]["prompt_extend"], json!(true));
+    assert_eq!(server.bodies_at("/services/aigc")[0]["parameters"]["seed"], json!(7));
+    // The Ark: no seed and one at a time, and nothing of its own.
+    view.update(cx, |view, cx| {
+        view.choose_model("seedream-5.5", cx);
+        view.set_key("sk-v", cx);
+        view.set_count(9.0, cx);
+    });
+    cx.run_until_parked();
+    let ark = view.read_with(cx, |view, _| view.parameters());
+    assert!(!ark.seed && ark.most_at_once == 1 && ark.own.is_empty());
+    assert_eq!(view.read_with(cx, |view, _| view.count()), 1, "one at a time, whatever was asked");
+    draw(cx);
+    assert!(cx.debug_bounds("gen-param-prompt_extend").is_none());
+    // MiniMax: no seed either, and ten at a time; never more than the model makes.
+    view.update(cx, |view, cx| {
+        view.choose_model("minimax-h3", cx);
+        view.set_count(50.0, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.count()), 10);
+    view.update(cx, |view, cx| view.choose_model("Model 1", cx));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.count()), 4, "back to sd-cli: four at most");
+}
+
+#[gpui::test]
+fn a_models_file_that_cannot_be_read_is_said_at_the_top_and_the_built_in_ones_stand(cx: &mut TestAppContext) {
+    let (editor, view, cx) = bare(cx, "fault.png");
+    assert!(view.read_with(cx, |view, _| view.faults().is_empty()));
+    editor.update(cx, |editor, cx| editor.set_models_text(Some("{\n  \"models\": [\n    {\"id\": \"x\",,\n  ]\n}".to_owned()), cx));
+    cx.run_until_parked();
+    let faults = view.read_with(cx, |view, _| view.faults().to_vec());
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].starts_with("models.json: ") && faults[0].contains("line 3"), "{}", faults[0]);
+    assert_eq!(view.read_with(cx, |view, cx| view.offered(cx)).len(), 8, "the built-in ones stand");
+    // A file that cannot be read is said of itself, and is no failure of the last generation.
+    assert_eq!(view.read_with(cx, |view, _| view.problem()), None);
+    // A model switched off by the file is off the list.
+    editor.update(cx, |editor, cx| {
+        editor.set_models_text(Some(r#"{"models": [{"id": "seedream-5.0-flash", "enabled": false}]}"#.to_owned()), cx)
+    });
+    cx.run_until_parked();
+    let ids: Vec<String> = view.read_with(cx, |view, cx| view.offered(cx).into_iter().map(|offered| offered.id).collect());
+    assert!(!ids.contains(&"seedream-5.0-flash".to_owned()), "{ids:?}");
+    assert_eq!(ids.len(), 7);
+    assert!(view.read_with(cx, |view, _| view.faults().is_empty()));
+}
+
+#[gpui::test]
+fn a_key_said_is_kept_in_the_configuration_folder_for_its_owner_alone(cx: &mut TestAppContext) {
+    let folder = scratch("config");
+    std::fs::create_dir_all(&folder).expect("a folder of its own");
+    let path = framed("kept.png");
+    cx.update(|cx| {
+        ely_core::init_for_tests(cx);
+        i18n::install(cx, Some(i18n::EN_US));
+        keys::bind(cx);
+    });
+    let (editor, cx) = cx.add_window_view(|window, cx| {
+        Editor::new(args(&path, 8.0), Settings::default(), folder.join("settings.json"), window, cx)
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    draw(cx);
+    click_sheet(&editor, cx, 8.5, 7.5);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame(cx)));
+    cx.run_until_parked();
+    let view = open(&editor, cx);
+    let server = Server::start(Default::default());
+    editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(&server)), cx));
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        view.choose_model("qwen-2.1-turbo", cx);
+        view.set_key("sk-kept", cx);
+    });
+    cx.run_until_parked();
+    // Kept at once, under the service's name, and with no one else let in.
+    let keys = folder.join("keys.json");
+    let kept: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&std::fs::read_to_string(&keys).expect("kept")).expect("JSON");
+    assert_eq!(kept.get("bailian").map(String::as_str), Some("sk-kept"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&keys).expect("the file").permissions().mode() & 0o777, 0o600);
+    }
+    // The settings are not where the key goes.
+    let settings = std::fs::read_to_string(folder.join("settings.json")).unwrap_or_default();
+    assert!(!settings.contains("sk-kept"));
+    // An editor opened over the same folder finds it.
+    let found = sprite_editor::settings::Source::load_from(&folder);
+    assert_eq!(found.keys.get("bailian").map(String::as_str), Some("sk-kept"));
+    let _ = std::fs::remove_dir_all(&folder);
 }

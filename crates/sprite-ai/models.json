@@ -1,0 +1,147 @@
+{
+  "//": "有哪些模型、各自会什么。程序里带的就是这一份。配置目录下再放一份 models.json，同一个 id 的整条替换这里的，enabled 写 false 就关掉。以 // 开头的键是给人看的。",
+  "providers": {
+    "bailian": {
+      "protocol": "qwen",
+      "base_url": "https://dashscope.aliyuncs.com/api/v1",
+      "api_key": "BAILIAN_API_KEY",
+      "timeout": 300
+    },
+    "volcengine": {
+      "protocol": "ark",
+      "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+      "api_key": "ARK_API_KEY",
+      "timeout": 300
+    },
+    "minimax": {
+      "protocol": "minimax",
+      "base_url": "https://api.minimax.cn/v1",
+      "api_key": "MINIMAX_API_KEY",
+      "timeout": 600
+    }
+  },
+  "models": [
+    {
+      "id": "qwen-2.1-turbo",
+      "name": "Qwen Image 2.1 Turbo",
+      "//": "最快，五秒上下。透明它自己看着办，底图是透明的就多半也是；保位置；细小的东西会重画。",
+      "provider": "bailian",
+      "model": "qwen-image-2.1-turbo",
+      "ops": ["generate", "edit", "inpaint"],
+      "region": ["paint", "composite"],
+      "transparent": "auto",
+      "keeps_place": true,
+      "seed": true,
+      "negative": false,
+      "count": [1, 6],
+      "size": { "min_pixels": 262144, "max_pixels": 4194304, "ratio": 8 },
+      "typical": 5,
+      "params": [
+        { "name": "prompt_extend", "label": "Rewrite the prompt", "type": "switch", "default": false }
+      ]
+    },
+    {
+      "id": "qwen-2.1-pro",
+      "name": "Qwen Image 2.1 Pro",
+      "provider": "bailian",
+      "model": "qwen-image-2.1-pro",
+      "ops": ["generate", "edit", "inpaint"],
+      "region": ["paint", "composite"],
+      "transparent": "auto",
+      "keeps_place": true,
+      "seed": true,
+      "negative": false,
+      "count": [1, 6],
+      "size": { "min_pixels": 262144, "max_pixels": 4194304, "ratio": 8 },
+      "typical": 11,
+      "params": [
+        { "name": "prompt_extend", "label": "Rewrite the prompt", "type": "switch", "default": false }
+      ]
+    },
+    {
+      "id": "qwen-3.0-pro",
+      "name": "Qwen Image 3.0 Pro",
+      "//": "不出透明，东西会挪到画面中间。",
+      "provider": "bailian",
+      "model": "qwen-image-3.0-pro",
+      "ops": ["generate", "edit"],
+      "region": ["paint", "composite"],
+      "transparent": "none",
+      "keeps_place": false,
+      "seed": true,
+      "negative": false,
+      "count": [1, 6],
+      "size": { "min_pixels": 262144, "max_pixels": 4194304, "ratio": 8 },
+      "typical": 14,
+      "params": [
+        { "name": "prompt_extend", "label": "Rewrite the prompt", "type": "switch", "default": false }
+      ]
+    },
+    {
+      "id": "seedream-5.5",
+      "name": "Seedream 5.5",
+      "//": "透明干净，保位置，补洞不动四周，还会自己拆图层。",
+      "provider": "volcengine",
+      "model": "doubao-seedream-5-5-261028",
+      "ops": ["generate", "edit", "inpaint", "decompose"],
+      "region": ["tag", "paint", "composite"],
+      "transparent": "native",
+      "keeps_place": true,
+      "seed": false,
+      "negative": false,
+      "count": [1, 1],
+      "size": { "min_pixels": 921600, "max_pixels": 8294400, "ratio": 16 },
+      "decompose": { "max_images": [2, 100] },
+      "typical": 9
+    },
+    {
+      "id": "seedream-5.0-pro",
+      "name": "Seedream 5.0 Pro",
+      "//": "要透明底，发去的图自己得带透明像素；一分半一张。",
+      "provider": "volcengine",
+      "model": "doubao-seedream-5-0-pro-260628",
+      "ops": ["generate", "edit", "inpaint", "decompose"],
+      "region": ["tag", "paint", "composite"],
+      "transparent": "native_alpha",
+      "keeps_place": true,
+      "seed": false,
+      "negative": false,
+      "count": [1, 1],
+      "size": { "min_pixels": 921600, "max_pixels": 4620800, "ratio": 16 },
+      "decompose": { "max_images": [0, 0] },
+      "typical": 90
+    },
+    {
+      "id": "seedream-5.0-flash",
+      "name": "Seedream 5.0 Flash",
+      "provider": "volcengine",
+      "model": "doubao-seedream-5-0-flash-260915",
+      "ops": ["generate", "edit", "inpaint", "decompose"],
+      "region": ["tag", "paint", "composite"],
+      "transparent": "native_alpha",
+      "keeps_place": true,
+      "seed": false,
+      "negative": false,
+      "count": [1, 1],
+      "size": { "min_pixels": 921600, "max_pixels": 4620800, "ratio": 16 },
+      "decompose": { "max_images": [0, 0] },
+      "typical": 12
+    },
+    {
+      "id": "minimax-h3",
+      "name": "MiniMax H3-Image",
+      "//": "不出透明，会把东西挪到中间，提示词一定会被它改写。",
+      "provider": "minimax",
+      "model": "MiniMax-H3-Image",
+      "ops": ["generate", "edit"],
+      "region": ["paint", "composite"],
+      "transparent": "none",
+      "keeps_place": false,
+      "seed": false,
+      "negative": false,
+      "count": [1, 10],
+      "size": { "min_pixels": 655360, "max_pixels": 20000000, "ratio": 3 },
+      "typical": 12
+    }
+  ]
+}

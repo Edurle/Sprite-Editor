@@ -64,11 +64,14 @@ pub struct Args {
     /// With `--generate`: a file saying a model as the settings do, to ask with. Without it a made-up model is
     /// asked for, which only the stand-in takes for one.
     pub gen_models: Option<PathBuf>,
+    /// With `--generate`: ask a service for the picture instead of `sd-cli`, with a stand-in for the service
+    /// inside the program answering on this machine; for the checks on asking online, which costs nothing.
+    pub online: bool,
 }
 
 impl Args {
     /// How to call the editor.
-    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR] | --generate [--gen-cli FILE] [--gen-models FILE]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH] [--ask]";
+    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR] | --generate [--gen-cli FILE] [--gen-models FILE] [--online]]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH] [--ask]";
 
     /// Reads arguments from `words`.
     pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
@@ -126,6 +129,7 @@ impl Args {
                 "--gen-models" => {
                     args.gen_models = Some(PathBuf::from(value("--gen-models")?))
                 }
+                "--online" => args.online = true,
                 option if option.starts_with('-') => bail!("unknown option {option}"),
                 sheet => args.path = Some(PathBuf::from(sheet)),
             }
@@ -149,6 +153,9 @@ impl Args {
         }
         if (args.gen_cli.is_some() || args.gen_models.is_some()) && !args.generate {
             bail!("--gen-cli and --gen-models are of generating; give --generate too");
+        }
+        if args.online && !args.generate {
+            bail!("--online is of generating; give --generate too");
         }
         if (args.onion || args.gif.is_some()) && !args.animate {
             bail!("--onion and --gif are of an animation; give --animate too");
@@ -414,6 +421,8 @@ mod tests {
             "--ask",
             "--ask --shot question.png",
             "a.png --ask --shot question.png --verify",
+            "--online",
+            "a.png --online",
         ] {
             let error = Args::from(words(text)).expect_err(text);
             assert!(!error.to_string().is_empty(), "{text}");

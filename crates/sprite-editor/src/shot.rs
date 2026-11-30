@@ -237,7 +237,10 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
         // for, it is of the view with what came on show, kept by the check itself, and what came is held against
         // the window.
         let generated = args.generate;
-        if generated {
+        if generated && args.online {
+            // Asked of a stand-in for a service inside the program, and nothing of `sd-cli`.
+            code |= online(&window, args.shot.as_deref(), args.verify, cx).await;
+        } else if generated {
             code |= generating(
                 &window,
                 args.shot.as_deref(),
@@ -780,6 +783,281 @@ async fn generating(
 
 /// Whether the picture `w x h` on the canvas is whole on the screen, at a whole number of device pixels to a
 /// pixel: only then does a capture of the window show each of its pixels as a block of one colour.
+/// For the checks on asking a service: one stands in inside the program, on this machine, and answers the
+/// generating view asked of Seedream 5.5 with a key said in the view. Nothing leaves the machine and nothing is
+/// paid for. What comes is kept beside the picture of the window, made a frame, and undone. The status is 0 when
+/// all of this holds.
+#[cfg(feature = "stand-in")]
+async fn online(
+    window: &WindowHandle<Editor>,
+    shot: Option<&Path>,
+    verify: bool,
+    cx: &mut gpui::AsyncApp,
+) -> i32 {
+    use anyhow::Context as _;
+    use serde_json::json;
+    use sprite_ai::fake::{Reply, Script, server::Server};
+
+    use crate::studio::Canvas;
+
+    /// The colour the stand-in service paints: a flat one, so that a capture of the window can be held against
+    /// it a pixel at a time.
+    const PAINTED: [u8; 4] = [30, 20, 10, 255];
+    /// The key the check says in the view: made up, and not shaped like a key, so that the check's own search
+    /// for a key in its logs finds none.
+    const KEY: &str = "sk-check-key";
+
+    let server = Server::start(Script::new());
+    let picture = format!("{}/tos/one.png", server.url);
+    server
+        .script()
+        .with("/tos/", vec![Reply::flat(960, 960, PAINTED)])
+        .with(
+            "/images/generations",
+            vec![Reply::ok(json!({ "data": [{ "url": picture, "size": "960x960" }] }))],
+        );
+    // The service's address, as the models file in the configuration folder would say it.
+    let models = format!(
+        r#"{{"providers": {{"volcengine": {{"base_url": "{}", "timeout": 30}}}}}}"#,
+        server.url
+    );
+    let opened = window.update(cx, |editor, window, cx| -> anyhow::Result<_> {
+        let studio = editor.studio_check(window, cx)?;
+        editor.set_models_text(Some(models.clone()), cx);
+        Ok(studio)
+    });
+    let studio = match opened {
+        Ok(Ok(studio)) => studio,
+        Ok(Err(error)) => {
+            eprintln!("online: {error:#}");
+            return 1;
+        }
+        Err(error) => {
+            eprintln!("online: the window is gone: {error}");
+            return 1;
+        }
+    };
+    // Set up and asked in an update of the view's own, as its button asks it.
+    let asked = cx.update(|cx| {
+        studio.update(cx, |view, cx| -> anyhow::Result<(i32, i32)> {
+            view.choose_model("seedream-5.5", cx);
+            // The canvas is said by hand, small enough to be whole on the screen. The service takes no picture
+            // under 1280 x 720: 64 x 64 goes out fifteen times larger, and comes back the size it was asked in.
+            view.set_canvas(Canvas::Custom, cx);
+            view.set_width(64.0, cx);
+            view.set_height(64.0, cx);
+            view.set_key(KEY, cx);
+            let prompt = view.prompt().clone();
+            prompt.update(cx, |input, cx| input.set_text("a blue slime", cx));
+            let size = view.canvas_size().context("the canvas has no size")?;
+            view.generate(cx);
+            Ok(size)
+        })
+    });
+    let (width, height) = match asked {
+        Ok(size) => size,
+        Err(error) => {
+            // The view is gone, or the canvas has no size.
+            eprintln!("online: {error:#}");
+            return 1;
+        }
+    };
+    println!(
+        "online: asked Seedream 5.5 of the stand-in service at {} for a picture {width} x {height}, the key said in the view",
+        server.url
+    );
+    // The end is waited for by the clock, not by frames.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let busy = window.update(cx, |editor, _, cx| {
+            editor.studio().is_some_and(|view| view.read(cx).generating())
+        });
+        match busy {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(error) => {
+                eprintln!("online: the window is gone: {error}");
+                return 1;
+            }
+        }
+        if Instant::now() >= deadline {
+            eprintln!("online: FAIL: it did not end in two minutes");
+            return 1;
+        }
+        let _ = cx.background_executor().timer(Duration::from_millis(100)).await;
+    }
+    let came = window
+        .update(cx, |editor, _, cx| {
+            let view = editor.studio()?.read(cx);
+            Some((
+                view.is_online(),
+                view.results_len(),
+                view.problem(),
+                view.result_png(0),
+                view.result(0),
+            ))
+        })
+        .ok()
+        .flatten();
+    let Some((online, results, problem, png, picture)) = came else {
+        eprintln!("online: FAIL: the view is gone");
+        return 1;
+    };
+    let mut code = 0;
+    if !online {
+        eprintln!("online: FAIL: the view is not asking a service");
+        code |= 1;
+    }
+    if let Some(problem) = problem {
+        eprintln!("online: FAIL: {problem}");
+        return code | 1;
+    }
+    let (Some(png), Some(picture)) = (png, picture) else {
+        eprintln!("online: FAIL: no picture came");
+        return code | 1;
+    };
+    let flat = picture.bgra.chunks_exact(4).all(|pixel| pixel == PAINTED);
+    println!("online: {results} picture came, {} x {}; every pixel the service's colour: {flat}", picture.w, picture.h);
+    if picture.w != width || picture.h != height {
+        eprintln!(
+            "online: FAIL: the picture came {} x {}, not the {width} x {height} asked for",
+            picture.w, picture.h
+        );
+        code |= 1;
+    }
+    // What the service was asked: once with the key in the header alone, at the size the model takes, and once
+    // for the picture with no key.
+    let asks = server.asked();
+    let with_key = asks.iter().any(|ask| {
+        ask.method == "POST" && ask.header("authorization") == Some(format!("Bearer {KEY}").as_str())
+    });
+    let fetched = asks.iter().filter(|ask| ask.method == "GET" && ask.header("authorization").is_none()).count();
+    let sent = server
+        .bodies_at("/images/generations")
+        .first()
+        .and_then(|body| body["size"].as_str())
+        .unwrap_or("nothing")
+        .to_owned();
+    println!(
+        "online: the service was asked {} time(s), the size sent {sent}, the key in the header alone: {with_key}; the picture fetched {fetched} time(s)",
+        asks.len()
+    );
+    if asks.len() != 2 || !with_key || sent != "960x960" || fetched != 1 {
+        eprintln!("online: FAIL: what the service was asked is not as it should be");
+        code |= 1;
+    }
+    if let Some(shot) = shot {
+        let path = beside(shot, "online");
+        match std::fs::write(&path, &png) {
+            Ok(()) => println!("online: the picture as it came written to {}", path.display()),
+            Err(error) => {
+                eprintln!("online: {} cannot be written: {error}", path.display());
+                code |= 1;
+            }
+        }
+    }
+    let whole = window
+        .update(cx, |editor, _, cx| whole_on_screen(editor, picture.w, picture.h, cx))
+        .unwrap_or(false);
+    if !repainted(window, cx).await {
+        eprintln!("online: the view did not come on screen in time. {COVERED}");
+        return code | 1;
+    }
+    if let Some(shot) = shot {
+        match still_capture(window, cx).await {
+            Some((width, height, bgrx)) => match write_png(shot, width, height, &bgrx) {
+                Ok(()) => println!("shot: {width}x{height} written to {}", shot.display()),
+                Err(error) => {
+                    eprintln!("shot: {error}");
+                    code |= 1;
+                }
+            },
+            None => code |= 1,
+        }
+    }
+    if verify {
+        code |= held(window, &picture, "the picture the service gave, the view on show", whole, cx).await;
+    }
+    // Made a frame: its pixels are the picture's, to the byte, and it is on show with the view closed.
+    let before = window.update(cx, |editor, _, cx| editor.doc().read(cx).frames.len()).ok();
+    cx.update(|cx| studio.update(cx, |view, cx| view.make_frame(cx)));
+    if !repainted(window, cx).await {
+        eprintln!("online: the frame did not come on screen in time. {COVERED}");
+        return code | 1;
+    }
+    let stood = window.update(cx, |editor, _, cx| {
+        let doc = editor.doc().read(cx);
+        let frame = doc.frames.last()?;
+        Some((
+            doc.frames.len(),
+            frame.w == picture.w && frame.h == picture.h && frame.top()?.bgra == picture.bgra,
+            editor.studio_open(),
+            editor.canvas().read(cx).shows_frame(),
+        ))
+    });
+    let mut made = 0;
+    match (before, stood) {
+        (Some(before), Ok(Some((after, same, open, shown)))) => {
+            println!(
+                "online: a frame made of the picture, {} the picture's pixels to the byte; the view {}, the frame on show {}",
+                if same { "with" } else { "WITHOUT" },
+                if open { "still open" } else { "closed" },
+                if shown == Some(after - 1) { "as it should be" } else { "is not" }
+            );
+            if after != before + 1 || !same || open || shown != Some(after - 1) {
+                made = 1;
+            }
+        }
+        (before, stood) => {
+            eprintln!(
+                "online: FAIL: the frame could not be made: before {}, after {}",
+                before.map_or_else(|| "no window".to_string(), |before| before.to_string()),
+                match stood {
+                    Ok(Some((after, ..))) => format!("{after} frames"),
+                    Ok(None) => "no frame".to_string(),
+                    Err(error) => format!("the window is gone: {error}"),
+                },
+            );
+            made = 1;
+        }
+    }
+    code |= made;
+    // Undone, the frame is gone, as nothing had been asked.
+    let undone = window.update(cx, |editor, _, cx| {
+        editor.undo(cx);
+        editor.doc().read(cx).frames.len()
+    });
+    match undone {
+        Ok(frames) if Some(frames) == before => {
+            println!("online: undone, {frames} frame stands, as before the picture was made a frame");
+        }
+        Ok(frames) => {
+            eprintln!("online: FAIL: the frame made of the picture was not undone: {frames} frames stand");
+            code |= 1;
+        }
+        Err(error) => {
+            eprintln!("online: FAIL: the window is gone: {error}");
+            code |= 1;
+        }
+    }
+    println!("online: {}", if code == 0 { "PASS" } else { "FAIL" });
+    code
+}
+
+/// Without the stand-in built in there is nothing to ask online for free.
+#[cfg(not(feature = "stand-in"))]
+async fn online(
+    _window: &WindowHandle<Editor>,
+    _shot: Option<&Path>,
+    _verify: bool,
+    _cx: &mut gpui::AsyncApp,
+) -> i32 {
+    eprintln!(
+        "online: FAIL: this program was built without the stand-in service; build it with --features stand-in to check asking online"
+    );
+    1
+}
+
 fn whole_on_screen(editor: &Editor, w: i32, h: i32, cx: &gpui::App) -> bool {
     let canvas = editor.canvas().read(cx);
     let viewport = canvas.viewport();

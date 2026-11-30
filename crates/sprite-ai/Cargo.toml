@@ -1,0 +1,27 @@
+[package]
+name = "sprite-ai"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The model layer: which image models there are and what each can do, from a JSON file, and one way to ask any of them."
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+sprite-core.workspace = true
+sprite-gen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Already in the tree through ureq.
+base64 = "0.23"
+# HTTPS for the online models: rustls with ring and the certificates built in, and no aws-lc, which needs CMake.
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+# A crate can have a feature of its own on only as a dependency of its tests.
+sprite-ai = { path = ".", features = ["fake"] }
+
+[features]
+# A stand-in for the services, answering from a script: for the tests, here and in the editor.
+fake = []
