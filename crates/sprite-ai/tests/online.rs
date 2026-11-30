@@ -99,12 +99,16 @@ fn root() -> PathBuf {
 fn run(job: &Job, catalog: &Catalog) -> Outcome {
     let started = Instant::now();
     let mut stages: Vec<Stage> = Vec::new();
-    let outcome = sprite_ai::run(job, catalog, &root(), &mut |event| {
+    let root = root();
+    let outcome = sprite_ai::run(job, catalog, &root, &mut |event| {
         if let Event::Stage(stage) = event {
             stages.push(stage);
         }
     }, Cancel::default())
     .expect("the run itself went");
+    // Nothing here looks into the folder afterwards, so it is taken away: what a failure kept in it too, for the
+    // failure is said whole here.
+    let _ = std::fs::remove_dir_all(&root);
     eprintln!(
         "online: {} {} took {:.1} s, through {:?}",
         job.model,
@@ -184,7 +188,10 @@ fn ark_cuts_the_bar_out_where_it_stood_with_a_clean_edge() {
         eprintln!("online: no ARK_API_KEY in the environment: ran nothing");
         return;
     }
-    let picture = came(run(&cutting("seedream-5.5"), &catalog));
+    // Seedream takes no seed, and one asked for is refused before anything is sent: none is.
+    let mut job = cutting("seedream-5.5");
+    job.seed = None;
+    let picture = came(run(&job, &catalog));
     assert_eq!((picture.image.w, picture.image.h), (768, 1376));
     assert!(shows_only_in(&picture.image, BAR, 24), "what shows is not all in the bar's box");
     let shown = picture.image.bgra.chunks_exact(4).filter(|pixel| pixel[3] >= 128).count();

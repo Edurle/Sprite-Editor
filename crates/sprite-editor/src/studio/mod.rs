@@ -449,6 +449,11 @@ impl Studio {
         self.catalog.model(&self.model_id)
     }
 
+    /// The models the view asks of, as it has them now.
+    pub fn catalog(&self) -> &sprite_ai::Catalog {
+        &self.catalog
+    }
+
     /// The model asked of, switched off or gone though it be.
     fn asked_of(&self) -> Option<&sprite_ai::Model> {
         self.catalog.any(&self.model_id)
@@ -650,6 +655,9 @@ impl Studio {
         self.steps = profile.steps;
         self.cfg = profile.cfg;
         self.profile = profile;
+        // The model asked of is this one, by its name in the catalogue: the files and the defaults the view
+        // shows are the ones it is asked with.
+        self.model_id = self.profile.name.clone();
     }
 
     /// Adds a profile with no file, and asks with it.
@@ -670,6 +678,8 @@ impl Studio {
         self.steps = profile.steps;
         self.cfg = profile.cfg;
         self.family = None;
+        // Asked of from now on, by its name in the catalogue.
+        self.model_id = profile.name.clone();
         self.profile = profile;
         self.keep(cx);
         cx.notify();

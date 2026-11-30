@@ -1066,3 +1066,49 @@ fn a_key_said_is_kept_in_the_configuration_folder_for_its_owner_alone(cx: &mut T
     assert_eq!(found.keys.get("bailian").map(String::as_str), Some("sk-kept"));
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[gpui::test]
+fn a_profile_said_in_the_view_is_the_model_asked_of_with_its_files_and_its_steps(cx: &mut TestAppContext) {
+    use sprite_editor::settings::{Encoder, Kind, Profile};
+
+    let cli = fake("ok");
+    let (editor, cx) = frame_open(cx, "studio.png", 8.0);
+    let view = open(&editor, cx);
+    let profile = Profile {
+        name: "Qwen 2.1 Turbo".to_owned(),
+        diffusion: PathBuf::from("/models/qwen-image.gguf"),
+        kind: Kind::Diffusion,
+        vae: Some(PathBuf::from("/models/vae.safetensors")),
+        text: vec![(Encoder::Llm, PathBuf::from("/models/llm.gguf"))],
+        vision: Some(PathBuf::from("/models/mmproj.gguf")),
+        steps: 3,
+        ..Profile::default()
+    };
+    // As the check with a real model sets the view up, with the stand-in in the place of sd-cli.
+    let size = view
+        .update(cx, |view, cx| view.check_setup(cli.clone(), Some(profile.clone()), cx))
+        .expect("asked");
+    followed(&view, cx);
+    assert_eq!(size, (1024, 1024));
+    // The profile said is the model asked of, from then on: the catalogue has its files where sd-cli is said to
+    // be, and the steps read were the profile's own.
+    let (id, asked) = view.read_with(cx, |view, _| {
+        (
+            view.model_id().to_owned(),
+            view.catalog().local("Qwen 2.1 Turbo").cloned(),
+        )
+    });
+    assert_eq!(id, "Qwen 2.1 Turbo", "the model asked of");
+    let asked = asked.expect("the profile is among the catalogue's models of this machine");
+    assert_eq!(
+        (asked.cli, asked.models.diffusion.clone(), asked.models.vae.clone()),
+        (Some(cli), profile.diffusion.clone(), profile.vae.clone())
+    );
+    assert_eq!(asked.models.text, vec![(sprite_gen::Encoder::Llm, PathBuf::from("/models/llm.gguf"))]);
+    assert_eq!(asked.models.vision, profile.vision.clone());
+    assert_eq!(
+        view.read_with(cx, |view, _| (view.results_len(), view.reached(), view.problem())),
+        (1, Some((3, 3)), None),
+        "a picture came, in the profile's three steps"
+    );
+}

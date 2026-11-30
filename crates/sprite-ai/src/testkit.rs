@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{OnceLock, atomic::{AtomicU32, Ordering}},
     time::Duration,
 };
 
@@ -126,11 +126,65 @@ pub(crate) fn catalog(local: Vec<Local>, keys: &[(&str, &str)]) -> Catalog {
 /// The keys of the three built-in providers, said.
 pub(crate) const KEYS: [(&str, &str); 3] = [("bailian", "sk-b"), ("volcengine", "sk-v"), ("minimax", "sk-m")];
 
+// The call on processes that std leaves out, as `sprite-gen` has it.
+unsafe extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
+
+/// The error of asking after a process that is no more.
+const ESRCH: i32 = 3;
+
+/// The name every folder of a test process starts with, in the temporary folder.
+const NAMED: &str = "sprite-ai-";
+
+/// The folder of this process under the temporary folder, made at first use: every run's folder and every link to
+/// the stand-in is made in it. What test processes that are no more left there is taken away first, so that the
+/// tests leave nothing behind them but this one folder, and the next run takes that away in its turn: nothing runs
+/// in a test process after its last test, to take it away then.
+fn own() -> &'static Path {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    FOLDER.get_or_init(|| {
+        let temp = std::env::temp_dir();
+        sweep(&temp);
+        let own = temp.join(format!("{NAMED}{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&own);
+        std::fs::create_dir_all(&own).expect("the folder of this process's runs");
+        own
+    })
+}
+
+/// Takes away, from `temp`, what the test processes that are no more left there: each of their folders and links
+/// is named for its process after [`NAMED`], and one of a process still running is left alone.
+fn sweep(temp: &Path) {
+    let Ok(left) = std::fs::read_dir(temp) else {
+        return;
+    };
+    for left in left.flatten() {
+        let process = left
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(NAMED))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|process| process.parse::<i32>().ok());
+        if let Some(process) = process
+            && !alive(process)
+        {
+            let _ = std::fs::remove_dir_all(left.path());
+        }
+    }
+}
+
+/// Whether a process of this number is still running, whoever owns it.
+fn alive(process: i32) -> bool {
+    // SAFETY: no signal is asked for, so none is sent; it is only said whether there is a process to ask.
+    let asked = unsafe { kill(process, 0) };
+    asked == 0 || std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+}
+
 /// A folder for a run to write in that nothing else uses.
 pub(crate) fn root() -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!("sprite-ai-{}-{n}", std::process::id()));
+    let root = own().join(format!("run-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("the folder for runs");
     root
@@ -222,11 +276,7 @@ pub(crate) fn stand_in(mode: &str) -> PathBuf {
         "sd-cli-fake is not built; cargo test --workspace builds it"
     );
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let called = std::env::temp_dir().join(format!(
-        "sprite-ai-{}-{}-{mode}-sd-cli",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let called = own().join(format!("{}-{mode}-sd-cli", NEXT.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_file(&called);
     symlink(&built, &called).expect("a link to the stand-in");
     called
@@ -309,4 +359,30 @@ pub(crate) fn again(outcome: &Outcome) -> bool {
         Outcome::Done { again, .. } => *again,
         other => panic!("nothing came: {other:?}"),
     }
+}
+
+#[test]
+fn what_the_test_processes_that_are_no_more_left_is_taken_away_and_what_runs_is_left_alone() {
+    // A process that is no more: one started here, and waited for.
+    let mut child = std::process::Command::new("true").spawn().expect("a process of a moment");
+    let gone = child.id() as i32;
+    child.wait().expect("it ends");
+    assert!(alive(std::process::id() as i32) && !alive(gone));
+    // In a folder of this process's own, as the temporary folder would have them.
+    let temp = root();
+    let made = |name: String| {
+        let path = temp.join(name);
+        std::fs::create_dir_all(&path).expect("a folder");
+        path
+    };
+    let folder = made(format!("{NAMED}{gone}-0"));
+    let link = temp.join(format!("{NAMED}{gone}-0-fail-sd-cli"));
+    std::os::unix::fs::symlink("/nowhere/at/all", &link).expect("a link");
+    let running = made(format!("{NAMED}{}-1", std::process::id()));
+    let elsewhere = made(format!("{NAMED}{gone}s-2"));
+    let other = made("something-else".to_owned());
+    sweep(&temp);
+    assert!(!folder.exists() && !link.exists(), "what a process that is no more left is taken away, links too");
+    assert!(running.is_dir(), "the folder of a process still running is left alone");
+    assert!(elsewhere.is_dir() && other.is_dir(), "what is not named for a process is left alone");
 }

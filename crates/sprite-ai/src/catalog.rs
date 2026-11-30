@@ -671,6 +671,17 @@ impl Catalog {
                     }
                     bail!("{} takes no region", quote(&model.name));
                 }
+                // Painted into the picture shown, or cut back over it, the region is of a picture the size of the
+                // canvas; a picture of another size is shown in its own, and cannot have it.
+                if !model.region.contains(&Way::Native)
+                    && job.base().is_some_and(|base| (base.w, base.h) != canvas)
+                {
+                    let base = job.base().expect("a base picture");
+                    bail!(
+                        "the picture to change is {} x {}, the canvas is {canvas:?}, and a region of the canvas is drawn again of a picture its size",
+                        base.w, base.h
+                    );
+                }
             }
             None if job.task == Task::Inpaint => bail!("a region is asked of, and none is given"),
             None => {}

@@ -679,14 +679,14 @@ async fn generating(
         }
     }
     // Whether the picture is whole on the screen at a whole scale: only then is a capture of the window a
-    // picture of it, pixel for pixel.
-    let whole = window
-        .update(cx, |editor, _, cx| whole_on_screen(editor, picture.w, picture.h, cx))
-        .unwrap_or(false);
+    // picture of it, pixel for pixel. Asked once the canvas has painted with the picture held.
     if !repainted(window, cx).await {
         eprintln!("generate: the view did not come on screen in time. {COVERED}");
         return code | 1;
     }
+    let not_whole = window
+        .update(cx, |editor, _, cx| not_whole_on_screen(editor, picture.w, picture.h, cx))
+        .unwrap_or_else(|error| Some(format!("the window is gone: {error}")));
     if let Some(shot) = shot {
         match still_capture(window, cx).await {
             Some((width, height, bgrx)) => match write_png(shot, width, height, &bgrx) {
@@ -700,7 +700,7 @@ async fn generating(
         }
     }
     if verify {
-        code |= held(window, &picture, "the picture as it came, the view on show", whole, cx).await;
+        code |= held(window, &picture, "the picture as it came, the view on show", not_whole, cx).await;
     }
     // Made a frame: its pixels are the picture's, to the byte, and it is on show with the view closed. Asked of
     // the view in an update of its own, as its button asks it: from there the editor is asked, and neither looks
@@ -753,15 +753,16 @@ async fn generating(
     }
     code |= made;
     if verify && code == 0 {
-        // The frame is shown as large as it stands; it is held against the picture when whole on the screen.
-        let whole = window
-            .update(cx, |editor, _, cx| whole_on_screen(editor, picture.w, picture.h, cx))
-            .unwrap_or(false);
+        // The frame is shown as large as it stands; it is held against the picture when whole on the screen,
+        // asked once the canvas has painted with the frame on show.
         if !repainted(window, cx).await {
             eprintln!("generate: the frame did not come on screen in time. {COVERED}");
             return code | 1;
         }
-        code |= held(window, &picture, "the picture made a frame, the frame on show", whole, cx).await;
+        let not_whole = window
+            .update(cx, |editor, _, cx| not_whole_on_screen(editor, picture.w, picture.h, cx))
+            .unwrap_or_else(|error| Some(format!("the window is gone: {error}")));
+        code |= held(window, &picture, "the picture made a frame, the frame on show", not_whole, cx).await;
     }
     // Undone, the frame is gone, as nothing had been generated: the frame of the first slice stands alone.
     let undone = window.update(cx, |editor, _, cx| {
@@ -956,13 +957,15 @@ async fn online(
             }
         }
     }
-    let whole = window
-        .update(cx, |editor, _, cx| whole_on_screen(editor, picture.w, picture.h, cx))
-        .unwrap_or(false);
+    // Whether the picture is whole on the screen at a whole scale: asked once the canvas has painted with the
+    // picture held, for it places what it holds when it paints.
     if !repainted(window, cx).await {
         eprintln!("online: the view did not come on screen in time. {COVERED}");
         return code | 1;
     }
+    let not_whole = window
+        .update(cx, |editor, _, cx| not_whole_on_screen(editor, picture.w, picture.h, cx))
+        .unwrap_or_else(|error| Some(format!("the window is gone: {error}")));
     if let Some(shot) = shot {
         match still_capture(window, cx).await {
             Some((width, height, bgrx)) => match write_png(shot, width, height, &bgrx) {
@@ -976,7 +979,7 @@ async fn online(
         }
     }
     if verify {
-        code |= held(window, &picture, "the picture the service gave, the view on show", whole, cx).await;
+        code |= held(window, &picture, "the picture the service gave, the view on show", not_whole, cx).await;
     }
     // Made a frame: its pixels are the picture's, to the byte, and it is on show with the view closed.
     let before = window.update(cx, |editor, _, cx| editor.doc().read(cx).frames.len()).ok();
@@ -1022,6 +1025,18 @@ async fn online(
         }
     }
     code |= made;
+    if verify && made == 0 {
+        // The frame is shown as large as it stands; it is held against the picture when whole on the screen,
+        // asked once the canvas has painted with the frame on show.
+        if !repainted(window, cx).await {
+            eprintln!("online: the frame did not come on screen in time. {COVERED}");
+            return code | 1;
+        }
+        let not_whole = window
+            .update(cx, |editor, _, cx| not_whole_on_screen(editor, picture.w, picture.h, cx))
+            .unwrap_or_else(|error| Some(format!("the window is gone: {error}")));
+        code |= held(window, &picture, "the picture made a frame, the frame on show", not_whole, cx).await;
+    }
     // Undone, the frame is gone, as nothing had been asked.
     let undone = window.update(cx, |editor, _, cx| {
         editor.undo(cx);
@@ -1058,21 +1073,30 @@ async fn online(
     1
 }
 
-fn whole_on_screen(editor: &Editor, w: i32, h: i32, cx: &gpui::App) -> bool {
+/// Why the picture `w x h` on the canvas is not whole on the screen, at a whole number of device pixels to a
+/// pixel: only then does a capture of the window show each of its pixels as a block of one colour. `None` when it
+/// is whole. Asked once the canvas has painted with the picture held, for it places what it holds when it paints.
+fn not_whole_on_screen(editor: &Editor, w: i32, h: i32, cx: &gpui::App) -> Option<String> {
     let canvas = editor.canvas().read(cx);
     let viewport = canvas.viewport();
     let shown = canvas.image().map(|image| (image.w, image.h));
     let (view_w, view_h) = canvas.view_size();
     // The picture's corner on a device pixel, its scale a whole number, and its far corner inside the canvas.
-    shown == Some((w, h))
-        && viewport.scale >= 1.0
-        && viewport.scale.fract() == 0.0
-        && viewport.x.fract() == 0.0
-        && viewport.y.fract() == 0.0
-        && viewport.x >= 0.0
-        && viewport.y >= 0.0
-        && viewport.x + w as f32 * viewport.scale <= view_w
-        && viewport.y + h as f32 * viewport.scale <= view_h
+    if shown != Some((w, h)) {
+        return Some(format!("the canvas shows {shown:?}, and not the {w} x {h} picture"));
+    }
+    let (x, y, scale) = (viewport.x, viewport.y, viewport.scale);
+    if scale < 1.0 || scale.fract() != 0.0 {
+        Some(format!("shown at {scale}, and not a whole number of device pixels to a pixel"))
+    } else if x.fract() != 0.0 || y.fract() != 0.0 {
+        Some(format!("shown from ({x}, {y}), and not on a device pixel"))
+    } else if x < 0.0 || y < 0.0 || x + w as f32 * scale > view_w || y + h as f32 * scale > view_h {
+        Some(format!(
+            "shown at ({x}, {y}) at {scale}, and its far corner lies outside the canvas {view_w} x {view_h}"
+        ))
+    } else {
+        None
+    }
 }
 
 /// Brings the canvas to draw again until two frames more than now have been painted, so that what is read
@@ -1106,17 +1130,17 @@ async fn repainted(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) -> bo
     }
 }
 
-/// Holds the still window against `picture`; when it cannot be held whole, that is said and nothing is held.
-/// The status is 0 when it was held and held, or said not held.
+/// Holds the still window against `picture`; when it cannot be held whole, that is said, with why, and nothing
+/// is held. The status is 0 when it was held and held, or said not held.
 async fn held(
     window: &WindowHandle<Editor>,
     picture: &SheetImage,
     what: &str,
-    whole: bool,
+    not_whole: Option<String>,
     cx: &mut gpui::AsyncApp,
 ) -> i32 {
-    if !whole {
-        println!("verify: {what}: not held against the window; the picture is not whole on the screen at a whole scale");
+    if let Some(why) = not_whole {
+        println!("verify: {what}: not held against the window; the picture is not whole on the screen at a whole scale: {why}");
         return 0;
     }
     match hold(window, picture, what, cx).await {

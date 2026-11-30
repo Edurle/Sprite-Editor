@@ -172,7 +172,16 @@ fn ready(job: &Job, catalog: &Catalog, model: &Model, root: &Path) -> Result<(Se
     let fit = fit(&model.size, w, h)?;
     let mut images = Vec::with_capacity(job.images.len());
     for input in &job.images {
-        let sent = there(input.image(), &fit)?;
+        let image = input.image();
+        // A picture the size of the canvas goes as the canvas does, by the fit: padded, grown or shrunk with it.
+        // Any other goes as it stands, in its own size, as `sd-cli` has always been shown a reference; what comes
+        // is the size asked for all the same. A region at work needs the picture it is drawn again of to be the
+        // canvas's size, which the check says.
+        let sent = if (image.w, image.h) == fit.asked {
+            there(image, &fit)?
+        } else {
+            image.clone()
+        };
         images.push(if input.is_base() {
             Input::Base(sent)
         } else {
@@ -720,6 +729,54 @@ mod tests {
         let failure = failed(&ran.outcome);
         assert_eq!(failure.kind, Kind::Invalid);
         assert!(failure.message.contains("another shape"), "{failure:?}");
+    }
+
+    #[test]
+    fn a_picture_of_its_own_size_goes_as_it_stands_and_what_comes_is_the_size_asked_for() {
+        // The shape of the view's check as it has stood since M7: a frame of 80 x 96 shown to sd-cli, and the
+        // canvas said by hand at 64 x 64.
+        let cli = stand_in("ok");
+        let catalog = testkit::catalog(vec![local("Qwen", cli.to_str())], &[]);
+        let mut job = testkit::job(&catalog, "Qwen", Task::Edit);
+        job.images = vec![Input::Reference(testkit::varied(80, 96))];
+        let ran = testkit::run_job(&job, &catalog);
+        let came = &pictures(&ran.outcome)[0];
+        assert_eq!((came.image.w, came.image.h), (64, 64), "the size asked for; the frame neither grown nor shrunk");
+        // The picture that is changed, of another size than the canvas: shown in its own, and what comes is the
+        // canvas's; as sd-cli's own mask over it too, for sd-cli takes the picture in its own size.
+        for task in [Task::Edit, Task::Inpaint] {
+            let mut job = testkit::job(&catalog, "Qwen", task);
+            job.images = vec![Input::Base(testkit::varied(80, 96))];
+            let ran = testkit::run_job(&job, &catalog);
+            let came = &pictures(&ran.outcome)[0];
+            assert_eq!((came.image.w, came.image.h), (64, 64), "{task:?}");
+        }
+        // Online: what goes out is the picture in its own size, beside the size asked for.
+        let server = online();
+        let catalog = server.catalog();
+        answer(&server, "ark", "/images/generations", "/tos/", 960, 960, BLUE);
+        let mut job = testkit::job(&catalog, "seedream-5.5", Task::Edit);
+        job.images = vec![Input::Reference(testkit::varied(80, 96))];
+        job.size = Some((64, 64));
+        let ran = testkit::run_job(&job, &catalog);
+        let came = &pictures(&ran.outcome)[0];
+        assert_eq!((came.image.w, came.image.h), (64, 64));
+        let body = &server.bodies_at("/images/generations")[0];
+        assert_eq!(body["size"], "960x960");
+        let shown = testkit::shown_in(body, "/image");
+        assert_eq!((shown.w, shown.h, shown.bgra), (80, 96, testkit::varied(80, 96).bgra));
+        // A region painted into the picture shown, or cut back over it, is of a picture the size of the canvas:
+        // with one of another size it is refused before anything is sent, and said so.
+        let mut job = testkit::job(&catalog, "seedream-5.5", Task::Inpaint);
+        job.images = vec![Input::Base(testkit::varied(80, 96))];
+        let ran = testkit::run_job(&job, &catalog);
+        let failure = failed(&ran.outcome);
+        assert_eq!(failure.kind, Kind::Invalid);
+        assert!(
+            failure.message.contains("80 x 96") && failure.message.contains("the canvas is (1280, 960)"),
+            "{failure:?}"
+        );
+        assert_eq!(server.asked_at("/images/generations").len(), 1, "nothing more was sent");
     }
 
     #[test]

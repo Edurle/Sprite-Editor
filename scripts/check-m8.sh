@@ -86,8 +86,8 @@ else
         --shot "$out/m8-online.png" --verify > "$log" 2>&1 || status=1
     grep -E '^(online|verify|shot):' "$log" | sed 's/^/   /'
     said "$log" "online: asked Seedream 5.5 of the stand-in service" 1
-    said "$log" "online: the service was asked 2 time" 1
-    said "$log" "online: the key in the header alone: true" 1
+    # What the service was asked, as the check says it of a run that went as it should, the whole line.
+    said "$log" 'online: the service was asked 2 time\(s\), the size sent 960x960, the key in the header alone: true; the picture fetched 1 time\(s\)' 1
     said "$log" '^verify: .*: PASS$' 2
     said "$log" '^online: PASS$' 1
     no_key_in "$log"
