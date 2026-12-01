@@ -59,19 +59,24 @@ pub struct Args {
     /// fixed seed; make a frame of what comes and show it: for the checks on generating. With `shot`, the picture
     /// of the window is of the view with what came on show, and what came is written beside it.
     pub generate: bool,
-    /// With `--generate`: where `sd-cli` is. Without it the stand-in `sd-cli-fake` beside the editor is asked.
+    /// Make a frame of the first slice, open the parts view over it, and ask for a part of it, a part ringed,
+    /// and, online, its layers: for the checks on splitting a frame into parts. With `--shot`, the picture of the
+    /// window is of the view with what came on show. It takes the same options as `--generate` for who is asked.
+    pub split: bool,
+    /// With `--generate` or `--split`: where `sd-cli` is. Without it the stand-in `sd-cli-fake` beside the editor
+    /// is asked.
     pub gen_cli: Option<PathBuf>,
-    /// With `--generate`: a file saying a model as the settings do, to ask with. Without it a made-up model is
-    /// asked for, which only the stand-in takes for one.
+    /// With `--generate` or `--split`: a file saying a model as the settings do, to ask with. Without it a
+    /// made-up model is asked for, which only the stand-in takes for one.
     pub gen_models: Option<PathBuf>,
-    /// With `--generate`: ask a service for the picture instead of `sd-cli`, with a stand-in for the service
-    /// inside the program answering on this machine; for the checks on asking online, which costs nothing.
+    /// With `--generate` or `--split`: ask a service instead of `sd-cli`, with a stand-in for the service inside
+    /// the program answering on this machine; for the checks on asking online, which costs nothing.
     pub online: bool,
 }
 
 impl Args {
     /// How to call the editor.
-    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR] | --generate [--gen-cli FILE] [--gen-models FILE] [--online]]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH] [--ask]";
+    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR] | --generate [--gen-cli FILE] [--gen-models FILE] [--online] | --split [--gen-cli FILE] [--gen-models FILE] [--online]]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH] [--ask]";
 
     /// Reads arguments from `words`.
     pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
@@ -125,6 +130,7 @@ impl Args {
                 "--png" => args.png = Some(PathBuf::from(value("--png")?)),
                 "--ask" => args.ask = true,
                 "--generate" => args.generate = true,
+                "--split" => args.split = true,
                 "--gen-cli" => args.gen_cli = Some(PathBuf::from(value("--gen-cli")?)),
                 "--gen-models" => {
                     args.gen_models = Some(PathBuf::from(value("--gen-models")?))
@@ -140,22 +146,23 @@ impl Args {
         if (args.paint || args.palette || args.project) && args.scale.is_none() {
             bail!("--paint, --palette and --project show a frame at a --scale; give both, as in --scale 4");
         }
-        // The checks on a frame, on an animation, on a palette, on a project and on generating each take the
-        // canvas.
+        // The checks on a frame, on an animation, on a palette, on a project, on generating and on splitting
+        // each take the canvas.
         if usize::from(args.paint)
             + usize::from(args.animate)
             + usize::from(args.palette)
             + usize::from(args.project)
             + usize::from(args.generate)
+            + usize::from(args.split)
             > 1
         {
-            bail!("--paint, --animate, --palette, --project and --generate each take the canvas; give one of them");
+            bail!("--paint, --animate, --palette, --project, --generate and --split each take the canvas; give one of them");
         }
-        if (args.gen_cli.is_some() || args.gen_models.is_some()) && !args.generate {
-            bail!("--gen-cli and --gen-models are of generating; give --generate too");
+        if (args.gen_cli.is_some() || args.gen_models.is_some()) && !(args.generate || args.split) {
+            bail!("--gen-cli and --gen-models are of generating or of splitting; give --generate or --split too");
         }
-        if args.online && !args.generate {
-            bail!("--online is of generating; give --generate too");
+        if args.online && !(args.generate || args.split) {
+            bail!("--online is of generating or of splitting; give --generate or --split too");
         }
         if (args.onion || args.gif.is_some()) && !args.animate {
             bail!("--onion and --gif are of an animation; give --animate too");
@@ -175,8 +182,8 @@ impl Args {
         if args.ask && args.verify {
             bail!("--ask draws its question over the canvas, and --verify would hold the picture against what is under it; give one of them");
         }
-        if args.ask && args.generate {
-            bail!("--ask and --generate each take the window in turn and keep their own picture of it; give one of them");
+        if args.ask && (args.generate || args.split) {
+            bail!("--ask, --generate and --split each take the window in turn and keep their own picture of it; give one of them");
         }
         Ok(args)
     }
@@ -388,6 +395,15 @@ mod tests {
         assert!(args.ask);
         assert_eq!(args.shot.as_deref(), Some(Path::new("question.png")));
         assert!(!args.verify);
+
+        // Splitting takes the options of generating for who is asked, and a shot of its own.
+        // Not a picture called parts.png: to the scan of the words' keys that would look like one of them.
+        let args = Args::from(words("a.png --split --gen-cli sd-cli --gen-models model.json --online --shot cut.png --verify"))
+            .expect("valid");
+        assert!(args.split && args.online && args.verify && !args.generate);
+        assert_eq!(args.gen_cli.as_deref(), Some(Path::new("sd-cli")));
+        assert_eq!(args.gen_models.as_deref(), Some(Path::new("model.json")));
+        assert_eq!(args.shot.as_deref(), Some(Path::new("cut.png")));
     }
 
     #[test]
@@ -423,6 +439,11 @@ mod tests {
             "a.png --ask --shot question.png --verify",
             "--online",
             "a.png --online",
+            "a.png --split --paint",
+            "a.png --ask --split",
+            "a.png --gen-cli sd-cli",
+            "a.png --split --gen-cli",
+            "--split --shot",
         ] {
             let error = Args::from(words(text)).expect_err(text);
             assert!(!error.to_string().is_empty(), "{text}");

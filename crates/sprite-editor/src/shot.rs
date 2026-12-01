@@ -5,18 +5,20 @@
 
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use std::path::PathBuf;
 
-use gpui::{App, Context, Window, WindowHandle};
+use gpui::{App, Context, Entity, Window, WindowHandle};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use sprite_core::{Rect, SheetImage, Viewport, export};
 use crate::{
     app::{Editor, Opened},
     args::Args,
-    canvas::{PerfReport, Verify},
+    canvas::{Draw, PerfReport, Verify},
+    parts::{Move, Parts, RegionTool},
     settings::Profile,
 };
 
@@ -251,6 +253,23 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
             )
             .await;
         }
+        // A frame is split into parts in the parts view, asked of a model, and what comes is taken and undone.
+        // With a picture asked for, it is of the view with what came on show, kept by the check itself.
+        let split = args.split;
+        if split && args.online {
+            // Asked of a stand-in for a service inside the program, and nothing of `sd-cli`.
+            code |= splitting_online(&window, args.shot.as_deref(), args.verify, cx).await;
+        } else if split {
+            code |= splitting(
+                &window,
+                args.shot.as_deref(),
+                args.verify,
+                args.gen_cli.as_deref(),
+                args.gen_models.as_deref(),
+                cx,
+            )
+            .await;
+        }
         // Something is changed and the window is asked to close: whether to save first is asked, and the
         // window stays for the answer. With a picture asked for, it is of the question, once on screen.
         if args.ask {
@@ -259,6 +278,7 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
         if let Some(path) = &args.shot
             && !args.ask
             && !generated
+            && !split
         {
             // An animation is held against each of its moments in turn, a palette against the batch operation
             // previewed and done, and a project against each moment of the animation opened again; anything
@@ -1069,6 +1089,665 @@ async fn online(
 ) -> i32 {
     eprintln!(
         "online: FAIL: this program was built without the stand-in service; build it with --features stand-in to check asking online"
+    );
+    1
+}
+
+/// Waits until the parts view asks nothing more, by the clock: a model loads for seconds before it says a word,
+/// and an asking of several goes on one after another. Why it could not be waited for, when it could not.
+async fn parts_quiet(window: &WindowHandle<Editor>, patience: Duration, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+    let deadline = Instant::now() + patience;
+    loop {
+        let busy = window.update(cx, |editor, _, cx| editor.parts().is_some_and(|view| view.read(cx).asking_now()));
+        match busy {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(error) => return Err(format!("the window is gone: {error}")),
+        }
+        if Instant::now() >= deadline {
+            return Err("it did not end in time".to_owned());
+        }
+        cx.background_executor().timer(Duration::from_millis(50)).await;
+    }
+}
+
+/// What the parts view holds once an asking has ended.
+struct Came {
+    /// What it says went wrong, when something did.
+    problem: Option<String>,
+    /// How many candidates wait to be taken.
+    candidates: usize,
+    /// What the candidate on show is to be once taken.
+    accept: Option<crate::parts::Accept>,
+    /// The first piece of the candidate on show, and what it is to be called.
+    piece: Option<(Option<String>, SheetImage)>,
+    /// What the canvas shows.
+    shown: Arc<SheetImage>,
+    /// The layers of the frame, the source first, and what each is called.
+    stack: Vec<String>,
+}
+
+/// What the parts view holds, read once an asking has ended; `None` when the view or its frame is gone.
+fn what_it_holds(editor: &Editor, cx: &gpui::App) -> Option<Came> {
+    let view = editor.parts()?.read(cx);
+    let doc = editor.doc().read(cx);
+    let stack = doc.layers(editor.frame()?).iter().map(|layer| layer.name.clone().unwrap_or_default()).collect();
+    Some(Came {
+        problem: view.problem().map(|said| said.to_string()),
+        candidates: view.candidates_len(),
+        accept: view.accept().cloned(),
+        piece: view
+            .pieces()
+            .first()
+            .map(|piece| (piece.name.clone(), (*piece.image).clone())),
+        shown: view.over()?,
+        stack,
+    })
+}
+
+/// The frame under the parts view: how many layers it has.
+fn layers(editor: &Editor, cx: &gpui::App) -> Option<usize> {
+    let doc = editor.doc().read(cx);
+    Some(doc.layers(editor.frame()?).len())
+}
+
+/// The models file of `--gen-models` as the settings say a model; `None` when none was given. Said, with `what`
+/// as the check's name, when it cannot be read.
+fn model_file(path: Option<&Path>, what: &str) -> Result<Option<Profile>, i32> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Profile>(&text) {
+            Ok(model) => Ok(Some(model)),
+            Err(error) => {
+                eprintln!("{what}: {} does not say a model as the settings do: {error}", path.display());
+                Err(1)
+            }
+        },
+        Err(error) => {
+            eprintln!("{what}: {} cannot be read: {error}", path.display());
+            Err(1)
+        }
+    }
+}
+
+/// Takes the candidate on show into the document, as the view's button asks it; what stands afterwards. `Err`
+/// when the view could not be asked or nothing stands to be read.
+async fn taken(window: &WindowHandle<Editor>, parts: &Entity<Parts>, cx: &mut gpui::AsyncApp) -> Result<Came, String> {
+    let _ = cx.update(|cx| parts.update(cx, |view, cx| view.take(cx)));
+    window
+        .update(cx, |editor, _, cx| what_it_holds(editor, cx))
+        .map_err(|error| format!("the window is gone: {error}"))?
+        .ok_or_else(|| "the view or its frame is gone".to_owned())
+}
+
+/// Draws a box over the middle third of the frame into the region, as the pointer would, and asks for the move
+/// `moving` with `thing` said.
+fn ask_in_a_ring(parts: &Entity<Parts>, moving: Move, thing: &str, (w, h): (i32, i32), cx: &mut App) {
+    parts.update(cx, |view, cx| {
+        view.set_moving(moving, cx);
+        let thing_input = view.thing().clone();
+        thing_input.update(cx, |input, cx| input.set_text(thing.to_owned(), cx));
+        if moving.wants_region() && view.region().is_empty() {
+            view.set_tool(RegionTool::Box, cx);
+            let (from, to) = ((w / 3, h / 3), (w * 2 / 3, h * 2 / 3));
+            view.drawn(Draw::Down { at: from, erase: false }, cx);
+            view.drawn(Draw::Move { at: to, erase: false }, cx);
+            view.drawn(Draw::Up { at: to, erase: false }, cx);
+        }
+        view.go(cx);
+    })
+}
+
+/// The picture of the window with the candidate on show, held against what the view shows when it is whole on
+/// the screen at a whole scale. Adds to the status, and writes the candidate beside `shot`.
+async fn shot_of_candidate(
+    window: &WindowHandle<Editor>,
+    parts: &Entity<Parts>,
+    shot: Option<&Path>,
+    verify: bool,
+    what: &str,
+    cx: &mut gpui::AsyncApp,
+) -> i32 {
+    let Some(shot) = shot else {
+        return 0;
+    };
+    let on_show = window
+        .update(cx, |editor, _, cx| what_it_holds(editor, cx).map(|came| (came.piece, came.shown)))
+        .ok()
+        .flatten();
+    let Some((Some((_, piece)), shown)) = on_show else {
+        eprintln!("split: FAIL: no candidate is on show to be photographed");
+        return 1;
+    };
+    let path = beside(shot, what);
+    match piece.png() {
+        Ok(png) => match std::fs::write(&path, &png) {
+            Ok(()) => println!("split: the candidate as it came written to {}", path.display()),
+            Err(error) => {
+                eprintln!("split: {} cannot be written: {error}", path.display());
+                return 1;
+            }
+        },
+        Err(error) => {
+            eprintln!("split: the candidate cannot be written as a PNG: {error:#}");
+            return 1;
+        }
+    }
+    // The canvas places what it holds when it paints: that is waited for before the window is read.
+    if !repainted(window, cx).await {
+        eprintln!("split: the view did not come on screen in time. {COVERED}");
+        return 1;
+    }
+    let not_whole = window
+        .update(cx, |editor, _, cx| not_whole_on_screen(editor, shown.w, shown.h, cx))
+        .unwrap_or_else(|error| Some(format!("the window is gone: {error}")));
+    match still_capture(window, cx).await {
+        Some((width, height, bgrx)) => match write_png(shot, width, height, &bgrx) {
+            Ok(()) => println!("shot: {width}x{height} written to {}", shot.display()),
+            Err(error) => {
+                eprintln!("shot: {error}");
+                return 1;
+            }
+        },
+        None => return 1,
+    }
+    let _ = parts;
+    if verify {
+        return held(window, &shown, "the candidate as it came, the view on show", not_whole, cx).await;
+    }
+    0
+}
+
+/// For the checks on splitting a frame into parts with `sd-cli`, the stand-in beside the editor or the real one
+/// as `--gen-cli` and `--gen-models` say: the parts view opens over a frame of the first slice, and asks for a
+/// part of the frame, for a part inside a ring, and to take something away from the frame. What comes of the
+/// first two is taken, each a step, and undone; what comes of the third is the picture to cut from next, and
+/// goes. With `--shot`, the picture of the window is of the view with the first candidate on show, kept beside
+/// it, and with `--verify` the window is held against it. The status is 0 when all of this holds.
+async fn splitting(
+    window: &WindowHandle<Editor>,
+    shot: Option<&Path>,
+    verify: bool,
+    cli: Option<&Path>,
+    models: Option<&Path>,
+    cx: &mut gpui::AsyncApp,
+) -> i32 {
+    use crate::parts::{Accept, CHECK_THING};
+
+    let model = match model_file(models, "split") {
+        Ok(model) => model,
+        Err(code) => return code,
+    };
+    let said = cli.map_or_else(|| "the stand-in beside the editor".to_string(), |cli| cli.display().to_string());
+    let opened = window.update(cx, |editor, window, cx| editor.parts_check(window, cx));
+    let parts = match opened {
+        Ok(Ok(parts)) => parts,
+        Ok(Err(error)) => {
+            eprintln!("split: {error:#}");
+            return 1;
+        }
+        Err(error) => {
+            eprintln!("split: the window is gone: {error}");
+            return 1;
+        }
+    };
+    // Set up and asked in an update of the view's own: asking keeps the settings in the editor, which is not
+    // updated from within an update of its own.
+    // Without `--gen-cli`, the stand-in beside the editor, as for generating.
+    let stand_in = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|folder| folder.join("sd-cli-fake")));
+    let Some(cli) = cli.map(Path::to_path_buf).or(stand_in) else {
+        eprintln!("split: the editor runs from nowhere, and no --gen-cli was given");
+        return 1;
+    };
+    let asked = cx.update(|cx| parts.update(cx, |view, cx| view.check_setup(cli, model, cx)));
+    let (width, height) = match asked {
+        Ok(size) => size,
+        Err(error) => {
+            eprintln!("split: {error:#}");
+            return 1;
+        }
+    };
+    println!("split: asked {said} over the parts view for a part of a frame {width} x {height}");
+    let mut code = 0;
+    let fail = |why: String, code: &mut i32| -> i32 {
+        eprintln!("split: FAIL: {why}");
+        *code |= 1;
+        *code
+    };
+    if let Err(why) = parts_quiet(window, MODEL, cx).await {
+        return fail(why, &mut code);
+    }
+    let Some(came) = window.update(cx, |editor, _, cx| what_it_holds(editor, cx)).ok().flatten() else {
+        return fail("the view or its frame is gone".to_owned(), &mut code);
+    };
+    if let Some(problem) = came.problem {
+        // What a failed run left for looking into stays after the check does.
+        let kept = window
+            .update(cx, |editor, _, cx| editor.parts().and_then(|view| view.read(cx).failed().map(PathBuf::from)))
+            .ok()
+            .flatten();
+        if let Some(kept) = kept {
+            eprintln!("split: what it wrote is kept in {}", kept.display());
+        }
+        return fail(problem, &mut code);
+    }
+    let (Some(Accept::Layers), Some((name, piece))) = (came.accept, came.piece) else {
+        return fail(format!("{} candidates came, none a layer over the picture", came.candidates), &mut code);
+    };
+    println!(
+        "split: 1 candidate came, {} x {}, to be called {:?}",
+        piece.w, piece.h, name.as_deref().unwrap_or("")
+    );
+    if (piece.w, piece.h) != (width, height) {
+        code = fail(format!("the candidate is {} x {}, and the frame is {width} x {height}", piece.w, piece.h), &mut code);
+    }
+    code |= shot_of_candidate(window, &parts, shot, verify, "part", cx).await;
+    // Taken: a layer over the source, called as the thing said; one step, undone by one back.
+    let before = came.stack.len();
+    let after = match taken(window, &parts, cx).await {
+        Ok(after) => after,
+        Err(why) => return fail(why, &mut code),
+    };
+    let standing = (before, after.stack.len(), after.stack.last().cloned());
+    println!("split: taken: {} layer(s) before, {} after, the top called {:?}", standing.0, standing.1, standing.2.as_deref().unwrap_or(""));
+    if standing != (before, before + 1, Some(CHECK_THING.to_owned())) {
+        code = fail("the candidate was not taken as one layer called as the thing said".to_owned(), &mut code);
+    }
+    let plan = window
+        .update(cx, |editor, _, cx| editor.parts().and_then(|view| view.read(cx).export_plan(cx)))
+        .ok()
+        .flatten();
+    match plan {
+        Some(((w, h), plan)) if (w, h) == (width, height) && plan.len() == 1 && plan[0].0 == format!("01-{CHECK_THING}.png") => {
+            println!("split: the parts would be written as {:?}", plan.iter().map(|part| &part.0).collect::<Vec<_>>());
+        }
+        plan => code = fail(format!("the parts would be written as {plan:?}, and not as one picture of the frame called 01-{CHECK_THING}.png"), &mut code),
+    }
+    // A part inside a ring: the middle third of the frame ringed, shown to the model, and only its inside taken.
+    cx.update(|cx| ask_in_a_ring(&parts, Move::Circle, CHECK_THING, (width, height), cx));
+    if let Err(why) = parts_quiet(window, MODEL, cx).await {
+        return fail(why, &mut code);
+    }
+    let Some(came) = window.update(cx, |editor, _, cx| what_it_holds(editor, cx)).ok().flatten() else {
+        return fail("the view or its frame is gone".to_owned(), &mut code);
+    };
+    if let Some(problem) = came.problem {
+        return fail(format!("asked for a part inside a ring: {problem}"), &mut code);
+    }
+    if came.accept != Some(Accept::Layers) {
+        return fail(format!("asked for a part inside a ring: {} candidates came", came.candidates), &mut code);
+    }
+    let after_ring = match taken(window, &parts, cx).await {
+        Ok(after) => after,
+        Err(why) => return fail(why, &mut code),
+    };
+    println!("split: taken: the ring's part as a layer; {} layers stand", after_ring.stack.len());
+    if after_ring.stack.len() != before + 2 {
+        code = fail(format!("{} layers stand, and {} should", after_ring.stack.len(), before + 2), &mut code);
+    }
+    // Something taken away from the frame: the ring's region, drawn again with what lies behind; the picture to
+    // cut from next, and no layer.
+    cx.update(|cx| ask_in_a_ring(&parts, Move::Erase, CHECK_THING, (width, height), cx));
+    if let Err(why) = parts_quiet(window, MODEL, cx).await {
+        return fail(why, &mut code);
+    }
+    let Some(came) = window.update(cx, |editor, _, cx| what_it_holds(editor, cx)).ok().flatten() else {
+        return fail("the view or its frame is gone".to_owned(), &mut code);
+    };
+    if let Some(problem) = came.problem {
+        return fail(format!("asked to take something away: {problem}"), &mut code);
+    }
+    if came.accept != Some(Accept::Working) {
+        return fail(format!("asked to take something away: the candidate is {:?}, and not the picture to cut from next", came.accept), &mut code);
+    }
+    let after_erasing = match taken(window, &parts, cx).await {
+        Ok(after) => after,
+        Err(why) => return fail(why, &mut code),
+    };
+    let cutting = window
+        .update(cx, |editor, _, cx| editor.parts().is_some_and(|view| view.read(cx).cutting_from_answer()))
+        .unwrap_or(false);
+    println!(
+        "split: taken: the picture to cut from next {}, {} layers stand",
+        if cutting { "is what came" } else { "is NOT what came" },
+        after_erasing.stack.len()
+    );
+    if !cutting || after_erasing.stack.len() != before + 2 {
+        code = fail("what came of the erasing is not the picture to cut from next, or a layer came of it".to_owned(), &mut code);
+    }
+    let _ = cx.update(|cx| parts.update(cx, |view, cx| view.back_to_source(cx)));
+    // Two steps back: the source alone, as before anything was asked.
+    let undone = window.update(cx, |editor, _, cx| {
+        editor.undo(cx);
+        editor.undo(cx);
+        layers(editor, cx)
+    });
+    match undone {
+        Ok(Some(count)) if count == before => println!("split: two steps back, {count} layer stands, the source alone"),
+        Ok(Some(count)) => code = fail(format!("two steps back leave {count} layers, and {before} should stand"), &mut code),
+        Ok(None) => code = fail("two steps back, and the frame is gone".to_owned(), &mut code),
+        Err(error) => return fail(format!("the window is gone: {error}"), &mut code),
+    }
+    println!("split: {}", if code == 0 { "PASS" } else { "FAIL" });
+    code
+}
+
+/// For the checks on splitting a frame into parts by a service: one stands in inside the program, on this
+/// machine, and answers the parts view asked of Seedream 5.5 with a key said in the view. Nothing leaves the
+/// machine and nothing is paid for. A part of the frame is kept, a part inside a ring, the frame is split into
+/// layers, and an asking is stopped while the service holds its answer. The status is 0 when all of this holds.
+#[cfg(feature = "stand-in")]
+async fn splitting_online(
+    window: &WindowHandle<Editor>,
+    shot: Option<&Path>,
+    verify: bool,
+    cx: &mut gpui::AsyncApp,
+) -> i32 {
+    use serde_json::json;
+    use sprite_ai::fake::{Reply, Script, server::Server};
+
+    use crate::parts::{Accept, CHECK_THING};
+
+    /// The colour the stand-in service paints: a flat one, so that a capture of the window can be held against
+    /// it a pixel at a time.
+    const PAINTED: [u8; 4] = [30, 20, 10, 255];
+    /// The key the check says in the view: made up, and not shaped like a key.
+    const KEY: &str = "sk-check-key";
+    /// The layers the stand-in says it split the frame into: where each is fetched from, what it is called, and
+    /// how the service stacks them, the base lowest. An address has no room for the spaces of a name.
+    const LAYERS: [(&str, &str, u32); 3] = [("base", "the body as a base", 0), ("head", "the head", 1), ("staff", "the staff", 2)];
+
+    let server = Server::start(Script::new());
+    server.script().with("/tos/", vec![Reply::as_asked(PAINTED)]);
+
+    let opened = window.update(cx, |editor, window, cx| -> anyhow::Result<_> {
+        let parts = editor.parts_check(window, cx)?;
+        let size = editor.parts().and_then(|view| {
+            let source = view.read(cx).source();
+            Some((source.w, source.h))
+        });
+        Ok((parts, size))
+    });
+    let (parts, (width, height)) = match opened {
+        Ok(Ok((parts, Some(size)))) => (parts, size),
+        Ok(Ok((_, None))) => {
+            eprintln!("split: the view shows no picture to cut parts from");
+            return 1;
+        }
+        Ok(Err(error)) => {
+            eprintln!("split: {error:#}");
+            return 1;
+        }
+        Err(error) => {
+            eprintln!("split: the window is gone: {error}");
+            return 1;
+        }
+    };
+    // The layers the stand-in says it split the frame into come as large as the frame was sent, in boxes of
+    // their own over all of it: the service hands back each layer as large as its box.
+    let rule = sprite_ai::Catalog::new(sprite_ai::built_in(), None, Vec::new(), std::collections::BTreeMap::new())
+        .0
+        .model("seedream-5.5")
+        .map_or(sprite_ai::job::SizeRule::ANY, |model| model.size);
+    let sent = match sprite_ai::job::fit(&rule, width, height) {
+        Ok(fit) => fit.size,
+        Err(error) => {
+            eprintln!("split: a picture {width} x {height} cannot be sent to Seedream 5.5: {error:#}");
+            return 1;
+        }
+    };
+    let at = |file: &str| format!("{}/tos/{file}.png", server.url);
+    let one = || {
+        Reply::ok(json!({ "data": [{
+            "url": at("one"), "size": format!("{}x{}", sent.0, sent.1)
+        }] }))
+    };
+    let split_layers = Reply::ok(json!({ "data": LAYERS.iter().map(|(file, name, z)| json!({
+        "url": at(file), "z_index": z, "name": name, "bounding_box": {"absolute": [0, 0, sent.0, sent.1]}
+    })).collect::<Vec<_>>() }));
+    server.script().with(
+        "/images/generations",
+        vec![
+            one(),
+            one(),
+            split_layers,
+            // Held for longer than the view is waited for.
+            Reply::Hold(Duration::from_secs(3), Box::new(one())),
+        ],
+    );
+    // The service's address, as the models file in the configuration folder would say it.
+    let models = format!(
+        r#"{{"providers": {{"volcengine": {{"base_url": "{}", "timeout": 30}}}}}}"#,
+        server.url
+    );
+    // The models file is the editor's to hand to the view: in an update of the editor's own, the view at rest.
+    let models_kept = window.update(cx, |editor, _, cx| editor.set_models_text(Some(models), cx));
+    if let Err(error) = models_kept {
+        eprintln!("split: the window is gone: {error}");
+        return 1;
+    }
+    // Set up and asked in an update of the view's own, as its button asks it.
+    cx.update(|cx| {
+        parts.update(cx, |view, cx| {
+            view.choose_model("seedream-5.5", cx);
+            view.set_key(KEY, cx);
+            let thing = view.thing().clone();
+            thing.update(cx, |input, cx| input.set_text(CHECK_THING, cx));
+            view.go(cx);
+        })
+    });
+    println!(
+        "split: asked Seedream 5.5 of the stand-in service at {} over the parts view for a part of a frame {width} x {height}, the key said in the view",
+        server.url
+    );
+    let mut code = 0;
+    let fail = |why: String, code: &mut i32| {
+        eprintln!("split: FAIL: {why}");
+        *code |= 1;
+    };
+    if let Err(why) = parts_quiet(window, Duration::from_secs(120), cx).await {
+        fail(why, &mut code);
+        return code;
+    }
+    let Some(came) = window.update(cx, |editor, _, cx| what_it_holds(editor, cx)).ok().flatten() else {
+        fail("the view or its frame is gone".to_owned(), &mut code);
+        return code;
+    };
+    if let Some(problem) = came.problem {
+        fail(problem, &mut code);
+        return code;
+    }
+    let (Some(Accept::Layers), Some((_, piece))) = (came.accept, came.piece) else {
+        fail(format!("{} candidates came, none a layer over the picture", came.candidates), &mut code);
+        return code;
+    };
+    let sent = server
+        .bodies_at("/images/generations")
+        .first()
+        .and_then(|body| body["size"].as_str())
+        .unwrap_or("nothing")
+        .to_owned();
+    println!(
+        "split: 1 candidate came, {} x {}; the size sent {sent}, and it comes back the size of the frame: {}",
+        piece.w,
+        piece.h,
+        piece.w == width && piece.h == height
+    );
+    if (piece.w, piece.h) != (width, height) {
+        fail(format!("the candidate is {} x {}, and the frame is {width} x {height}", piece.w, piece.h), &mut code);
+    }
+    code |= shot_of_candidate(window, &parts, shot, verify, "part", cx).await;
+    let before = came.stack.len();
+    let after = match taken(window, &parts, cx).await {
+        Ok(after) => after,
+        Err(why) => {
+            fail(why, &mut code);
+            return code;
+        }
+    };
+    println!("split: taken: {} layers stand, the top called {:?}", after.stack.len(), after.stack.last().map(String::as_str).unwrap_or(""));
+    if after.stack.len() != before + 1 || after.stack.last().map(String::as_str) != Some(CHECK_THING) {
+        fail("the candidate was not taken as one layer called as the thing said".to_owned(), &mut code);
+    }
+    // A part inside a ring: the picture the service is shown has the ring in red, and only its inside is taken.
+    cx.update(|cx| ask_in_a_ring(&parts, Move::Circle, CHECK_THING, (width, height), cx));
+    if let Err(why) = parts_quiet(window, Duration::from_secs(120), cx).await {
+        fail(why, &mut code);
+        return code;
+    }
+    let Some(came) = window.update(cx, |editor, _, cx| what_it_holds(editor, cx)).ok().flatten() else {
+        fail("the view or its frame is gone".to_owned(), &mut code);
+        return code;
+    };
+    if let Some(problem) = came.problem {
+        fail(format!("asked for a part inside a ring: {problem}"), &mut code);
+        return code;
+    }
+    let ringed = server
+        .bodies_at("/images/generations")
+        .get(1)
+        .map(|body| sprite_ai::fake::shown_in(body, "/image"))
+        .map(|shown| shown.bgra.chunks_exact(4).filter(|pixel| pixel[..3] == [0, 0, 255] && pixel[3] > 0).count())
+        .unwrap_or(0);
+    println!("split: the ring is in the picture the service was shown: {} pixel(s) of red", ringed);
+    if ringed == 0 {
+        fail("no ring is in the picture the service was shown".to_owned(), &mut code);
+    }
+    let after_ring = match taken(window, &parts, cx).await {
+        Ok(after) => after,
+        Err(why) => {
+            fail(why, &mut code);
+            return code;
+        }
+    };
+    println!("split: taken: the ring's part as a layer; {} layers stand", after_ring.stack.len());
+    if after_ring.stack.len() != before + 2 {
+        fail(format!("{} layers stand, and {} should", after_ring.stack.len(), before + 2), &mut code);
+    }
+    // The frame split into layers: three of one asking, one step.
+    cx.update(|cx| {
+        parts.update(cx, |view, cx| {
+            view.set_moving(Move::Decompose, cx);
+            view.go(cx);
+        })
+    });
+    if let Err(why) = parts_quiet(window, Duration::from_secs(120), cx).await {
+        fail(why, &mut code);
+        return code;
+    }
+    let Some(came) = window.update(cx, |editor, _, cx| what_it_holds(editor, cx)).ok().flatten() else {
+        fail("the view or its frame is gone".to_owned(), &mut code);
+        return code;
+    };
+    if let Some(problem) = came.problem {
+        fail(format!("asked for the frame's layers: {problem}"), &mut code);
+        return code;
+    }
+    let asked_layers = server
+        .bodies_at("/images/generations")
+        .get(2)
+        .and_then(|body| body["layer_decomposition"].as_bool())
+        .unwrap_or(false);
+    let after_layers = match taken(window, &parts, cx).await {
+        Ok(after) => after,
+        Err(why) => {
+            fail(why, &mut code);
+            return code;
+        }
+    };
+    let laid: Vec<&str> = after_layers.stack.iter().map(String::as_str).collect();
+    println!("split: taken: the layers: {laid:?}; the split asked for: {asked_layers}");
+    if !asked_layers || laid[before + 2..] != ["the body as a base", "the head", "the staff"] {
+        fail("the layers came otherwise than the service stacked them, the base lowest".to_owned(), &mut code);
+    }
+    // Stopped while the service holds its answer: the view is free within a second, and says what a stop is.
+    cx.update(|cx| {
+        parts.update(cx, |view, cx| {
+            view.set_moving(Move::Keep, cx);
+            view.go(cx);
+        })
+    });
+    let until = Instant::now() + Duration::from_secs(10);
+    let asked_yet = loop {
+        let count = server.asked_at("/images/generations").len();
+        if count >= 4 || Instant::now() >= until {
+            break count;
+        }
+        cx.background_executor().timer(Duration::from_millis(20)).await;
+    };
+    cx.background_executor().timer(Duration::from_millis(200)).await;
+    let stopped = Instant::now();
+    let _ = cx.update(|cx| parts.update(cx, |view, cx| view.stop(cx)));
+    let mut free = false;
+    let mut said = None;
+    for _ in 0..100 {
+        cx.background_executor().timer(Duration::from_millis(20)).await;
+        let now = window.update(cx, |editor, _, cx| {
+            editor.parts().map(|view| (view.read(cx).asking_now(), view.read(cx).problem().map(|said| said.to_string())))
+        });
+        match now {
+            Ok(Some((false, problem))) => {
+                free = true;
+                said = problem;
+                break;
+            }
+            Ok(Some((true, _))) => {}
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    let stopped_said = cx.update(|cx| crate::i18n::text(cx, "ai.stopped_online").to_string());
+    println!(
+        "split: stopped while the service held its answer: the view free in {} ms, and it said {:?}",
+        stopped.elapsed().as_millis(),
+        said.as_deref().unwrap_or("nothing")
+    );
+    if !free || stopped.elapsed() >= Duration::from_secs(1) || asked_yet != 4 || said.as_deref() != Some(stopped_said.as_str()) {
+        fail("stopping did not free the view within a second, or the request did not go out, or the view said nothing of it".to_owned(), &mut code);
+    }
+    // What the service was asked: the key in the header alone, and the pictures fetched with none.
+    let asks = server.asked();
+    let with_key = asks.iter().filter(|ask| {
+        ask.method == "POST" && ask.header("authorization") == Some(format!("Bearer {KEY}").as_str())
+    }).count();
+    let fetched = asks.iter().filter(|ask| ask.method == "GET" && ask.header("authorization").is_none()).count();
+    let key_elsewhere = asks.iter().any(|ask| ask.method == "GET" && ask.header("authorization").is_some());
+    println!(
+        "split: the service was asked {} time(s) with the key in the header alone, and {fetched} picture(s) fetched with none",
+        with_key
+    );
+    if with_key != 4 || fetched != 5 || key_elsewhere {
+        fail("what the service was asked is not as it should be".to_owned(), &mut code);
+    }
+    // Three steps back: the source alone.
+    let undone = window.update(cx, |editor, _, cx| {
+        for _ in 0..3 {
+            editor.undo(cx);
+        }
+        layers(editor, cx)
+    });
+    match undone {
+        Ok(Some(count)) if count == before => println!("split: three steps back, {count} layer stands, the source alone"),
+        Ok(Some(count)) => fail(format!("three steps back leave {count} layers, and {before} should stand"), &mut code),
+        Ok(None) => fail("three steps back, and the frame is gone".to_owned(), &mut code),
+        Err(error) => fail(format!("the window is gone: {error}"), &mut code),
+    }
+    println!("split: {}", if code == 0 { "PASS" } else { "FAIL" });
+    code
+}
+
+/// Without the stand-in built in there is nothing to split by for free.
+#[cfg(not(feature = "stand-in"))]
+async fn splitting_online(
+    _window: &WindowHandle<Editor>,
+    _shot: Option<&Path>,
+    _verify: bool,
+    _cx: &mut gpui::AsyncApp,
+) -> i32 {
+    eprintln!(
+        "split: FAIL: this program was built without the stand-in service; build it with --features stand-in to check splitting by a service"
     );
     1
 }

@@ -4505,9 +4505,8 @@ impl Editor {
         Ok(true)
     }
 
-    /// For the screenshot check: makes a frame of the first slice, shows it, and opens the generating view over
-    /// it. The view, to be set up and asked in an update of its own.
-    pub fn studio_check(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<Entity<Studio>> {
+    /// For the screenshot check: makes a frame of the first slice and shows it.
+    fn frame_of_first_slice(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let name = self.frame_name_of(0, cx)?;
         let made: anyhow::Result<usize> = self.doc.update(cx, |doc, cx| {
             doc.checkpoint();
@@ -4517,10 +4516,24 @@ impl Editor {
             Ok(at)
         });
         self.show_frame(made?, cx);
+        Ok(())
+    }
+
+    /// For the screenshot check: makes a frame of the first slice, shows it, and opens the generating view over
+    /// it. The view, to be set up and asked in an update of its own.
+    pub fn studio_check(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<Entity<Studio>> {
+        self.frame_of_first_slice(cx)?;
         self.open_studio(window, cx);
         self.studio
             .clone()
             .context("the generating view did not open")
+    }
+
+    /// The same with the parts view over the frame.
+    pub fn parts_check(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<Entity<Parts>> {
+        self.frame_of_first_slice(cx)?;
+        self.open_parts(window, cx)?;
+        self.parts.clone().context("the parts view did not open")
     }
 
     /// The same with where `sd-cli` is to be asked beside the view: `cli` when given, else the stand-in beside

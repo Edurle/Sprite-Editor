@@ -51,6 +51,9 @@ const RING: i32 = 6;
 /// The seed asked of a model that takes one: the same each time, so that asking again makes the same.
 const SEED: i64 = 7;
 
+/// The part the screenshot check asks for.
+pub const CHECK_THING: &str = "her hair";
+
 /// The moves, each a way of getting a part out of the picture with a model, or without one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Move {
@@ -551,11 +554,55 @@ impl Parts {
             });
         }
         self.catalogue_again();
+        self.kept(cx);
+        cx.notify();
+    }
+
+    /// Asks with `profile` from now on, a model of this machine: it stands among the settings' models in place of
+    /// one of its name, or is added, and the editor keeps the settings so.
+    pub fn set_profile(&mut self, profile: crate::settings::Profile, cx: &mut Context<Self>) {
+        let name = profile.name.clone();
+        match self.generator.profiles.iter_mut().find(|mine| mine.name == name) {
+            Some(mine) => *mine = profile,
+            None => self.generator.profiles.push(profile),
+        }
+        self.catalogue_again();
+        // Asked of from now on, by its name in the catalogue.
+        self.model_id = name;
+        self.values.clear();
+        self.prompt_edited = false;
+        self.prompt_from_sentence(cx);
+        self.kept(cx);
+        cx.notify();
+    }
+
+    /// For the screenshot check: the view set to keep a part of the frame, and asked for it. `cli` is where
+    /// `sd-cli` is; with `model` a model of this machine is asked as the settings say it, else the first profile
+    /// the settings have. The part is [`CHECK_THING`]. The size of the picture the parts are cut from.
+    pub fn check_setup(
+        &mut self,
+        cli: PathBuf,
+        model: Option<crate::settings::Profile>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<(i32, i32)> {
+        self.set_cli(cli, cx);
+        if let Some(model) = model {
+            self.set_profile(model, cx);
+        }
+        anyhow::ensure!(self.model().is_some(), "no model is there to be asked");
+        let thing = self.thing.clone();
+        thing.update(cx, |input, cx| input.set_text(CHECK_THING, cx));
+        let size = (self.source.w, self.source.h);
+        self.go(cx);
+        Ok(size)
+    }
+
+    /// The settings' models as the view has them now, kept by the editor.
+    fn kept(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.editor.upgrade() {
             let generator = self.generator.clone();
             editor.update(cx, |editor, cx| editor.generator_kept(generator, cx));
         }
-        cx.notify();
     }
 
     /// What the parts are written as, one a part: the size of the pictures, and each part's file name and
