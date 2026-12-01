@@ -4460,3 +4460,68 @@ fn the_welcome_page_lists_the_files_opened_last_and_opens_the_one_asked_for(cx: 
     let _ = std::fs::remove_dir_all(two);
     let _ = std::fs::remove_dir_all(drawn.parent().unwrap());
 }
+
+#[gpui::test]
+fn the_welcome_page_stands_in_three_tiers_one_under_another(cx: &mut TestAppContext) {
+    let (_editor, cx) = keeping(
+        cx,
+        Args::default(),
+        Settings {
+            // Three files opened last, that the bottom tier be there to measure.
+            recent: (0..3).map(|n| scratch(&format!("lately-{n}.png"))).collect(),
+            ..Settings::default()
+        },
+        &scratch("welcome-tiers.json"),
+    );
+    draw(cx);
+    let laid_out = |cx: &mut VisualTestContext, what: &'static str| {
+        cx.debug_bounds(what).unwrap_or_else(|| panic!("{what} is laid out"))
+    };
+    let open = laid_out(cx, "welcome-open");
+    let browse = laid_out(cx, "welcome-browse");
+    let path = laid_out(cx, "welcome-path");
+    let lately = laid_out(cx, "welcome-recent");
+    // The middle tier: the button and the field on one line, the button before the field.
+    assert!(
+        f32::from(browse.right()) <= f32::from(path.left()),
+        "{browse:?} before {path:?}"
+    );
+    assert!(
+        (f32::from(browse.center().y) - f32::from(path.center().y)).abs() <= 1.0,
+        "{browse:?} beside {path:?}"
+    );
+    // The bottom tier stands under the middle one and as wide as it, not beside it as another
+    // action of the state would be. The files opened last are all within it, the first above
+    // the second.
+    assert!(lately.top() >= open.bottom(), "{lately:?} under {open:?}");
+    assert!(
+        (f32::from(lately.left()) - f32::from(open.left())).abs() <= 1.0
+            && (f32::from(lately.right()) - f32::from(open.right())).abs() <= 1.0,
+        "{lately:?} as wide as {open:?}"
+    );
+    let (one, two) = (laid_out(cx, "welcome-recent-0"), laid_out(cx, "welcome-recent-1"));
+    assert!(
+        lately.top() <= one.top()
+            && one.bottom() <= two.top()
+            && two.bottom() <= lately.bottom()
+            && lately.left() <= one.left()
+            && one.right() <= lately.right(),
+        "{one:?} and {two:?} within {lately:?}"
+    );
+    // Each name at the left under the caption and as wide as itself: a button stretched to the
+    // column would centre a short name over its folder.
+    assert!(
+        (f32::from(one.left()) - f32::from(lately.left())).abs() <= 1.0
+            && f32::from(one.right()) < f32::from(lately.right()),
+        "{one:?} at the left of {lately:?}, no wider than its name"
+    );
+    // The way in fits the window at its least width, 640 as `main` says of it.
+    cx.simulate_resize(size(px(640.0), px(420.0)));
+    cx.run_until_parked();
+    draw(cx);
+    let (open, lately) = (laid_out(cx, "welcome-open"), laid_out(cx, "welcome-recent"));
+    assert!(
+        f32::from(open.left()) >= 0.0 && f32::from(lately.right()) <= 640.0,
+        "{open:?} and {lately:?} within the window"
+    );
+}
