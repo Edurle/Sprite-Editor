@@ -468,7 +468,8 @@ pub struct Editor {
     studio: Option<Entity<Studio>>,
     /// Whether the generating view stands in place of the sheet and the columns.
     studio_open: bool,
-    /// The parts view over the frame on show, made each time it is opened; gone with the frame.
+    /// The parts view, made the first time it is opened and kept, with its pictures, until the
+    /// window goes.
     parts: Option<Entity<Parts>>,
     /// Whether the parts view stands in place of the sheet and the columns.
     parts_open: bool,
@@ -553,8 +554,8 @@ impl Editor {
             // The window's size is kept, to open as large the next time.
             cx.observe_window_bounds(window, |this, window, cx| this.resized(window, cx)),
             cx.subscribe(&canvas, |this, _, event: &CanvasEvent, cx| {
-                // While the parts view stands over the canvas, the pointer is the view's, and a tool key is a
-                // tool of the region.
+                // While the parts view stands over the canvas, the pointer is the view's, a tool
+                // key is a tool of the region, and a step is the view's document's.
                 if this.parts_open {
                     if let Some(parts) = &this.parts {
                         parts.update(cx, |parts, cx| parts.canvas_event(event, cx));
@@ -592,7 +593,7 @@ impl Editor {
                     CanvasEvent::TogglePlay => this.toggle_play(cx),
                     CanvasEvent::LeaveBatch => this.cancel_preview(cx),
                     CanvasEvent::Carry(dx, dy) => this.nudge_moment(*dx, *dy, cx),
-                    CanvasEvent::Draw(_) => {}
+                    CanvasEvent::Draw(_) | CanvasEvent::Step(_) => {}
                 }
             }),
             cx.subscribe(&path_input, |this, _, event: &InputEvent, cx| {
@@ -796,6 +797,17 @@ impl Editor {
         self.frame
     }
 
+    /// The frame on show as a picture of its own, showing every layer as they stand together: its
+    /// name and its pixels. `None` while an animation is on show or no frame is.
+    pub fn shown_frame_picture(&self, cx: &App) -> Option<(String, Arc<SheetImage>)> {
+        let index = self.frame.filter(|_| self.animation.is_none())?;
+        let doc = self.doc.read(cx);
+        let name = doc.frames.get(index)?.name.clone();
+        let shown = doc.frame_picture(index)?;
+        let image = SheetImage::from_bgra(shown.w, shown.h, shown.bgra).ok()?;
+        Some((name, Arc::new(image)))
+    }
+
     /// The animation on show in place of the sheet, by its place among the document's animations.
     pub fn animation(&self) -> Option<usize> {
         self.animation
@@ -958,11 +970,12 @@ impl Editor {
     pub fn readout(&self, cx: &App) -> Readout {
         let canvas = self.canvas.read(cx);
         let doc = self.doc.read(cx);
-        // With a frame on show the status bar names it and its size rather than the sheet's; over the generating
-        // view the canvas shows a picture that is neither, sized as it is.
+        // With a frame on show the status bar names it and its size rather than the sheet's; over a
+        // view that lays the canvas aside the canvas shows a picture that is neither, sized as it
+        // is.
         let frame = self
             .frame
-            .filter(|_| !self.studio_open)
+            .filter(|_| !self.studio_open && !self.parts_open)
             .and_then(|index| doc.frames.get(index))
             .map(|frame| (frame.name.clone(), (frame.w, frame.h)));
         Readout {
@@ -998,14 +1011,23 @@ impl Editor {
         }
     }
 
-    /// What the toolbar shows.
+    /// What the toolbar shows. While the parts view is open, the steps are its document's.
     fn bar(&self, cx: &App) -> Bar {
         let doc = self.doc.read(cx);
+        // A view that lays the canvas aside stands in the sheet's place, sheet or no sheet.
+        let sheet = self.has_image(cx) || self.studio_open || self.parts_open;
+        let (undo, redo) = match if self.parts_open { self.parts.as_ref() } else { None } {
+            Some(parts) => {
+                let parts = parts.read(cx);
+                (parts.can_undo(cx), parts.can_redo(cx))
+            }
+            None => (doc.can_undo(), doc.can_redo()),
+        };
         Bar {
-            sheet: self.has_image(cx) || self.studio_open,
+            sheet,
             sliced: self.sliced && !doc.slices.is_empty(),
-            undo: doc.can_undo(),
-            redo: doc.can_redo(),
+            undo,
+            redo,
             project: matches!(self.opened, Some(Opened::Project(_))),
             unsaved: doc.unsaved(),
             // Each recent file by its name, with its folder behind it to tell two of one name apart.
@@ -3128,16 +3150,26 @@ impl Editor {
         });
     }
 
-    /// Takes back the last step.
+    /// Takes back the last step: of the parts view's document while that view is open, else of the
+    /// open sheet's.
     pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if let Some(parts) = self.parts.as_ref().filter(|_| self.parts_open) {
+            parts.update(cx, |parts, cx| parts.undo(cx));
+            return;
+        }
         self.doc.update(cx, |doc, cx| {
             doc.undo();
             cx.notify();
         });
     }
 
-    /// Brings back a step that was taken back.
+    /// Brings back a step that was taken back: of the parts view's document while that view is
+    /// open, else of the open sheet's.
     pub fn redo(&mut self, cx: &mut Context<Self>) {
+        if let Some(parts) = self.parts.as_ref().filter(|_| self.parts_open) {
+            parts.update(cx, |parts, cx| parts.redo(cx));
+            return;
+        }
         self.doc.update(cx, |doc, cx| {
             doc.redo();
             cx.notify();
@@ -3256,7 +3288,8 @@ impl Editor {
                 self.settings.remember(&opening);
                 self.recent = self.settings.recent.clone();
                 self.save_settings();
-                // The generating view goes: what it laid aside was of the sheet that goes.
+                // Both views are laid aside again: what they laid aside was of the sheet that goes.
+                // What each keeps of its own stays with it.
                 self.close_studio(cx);
                 self.close_parts(cx);
                 // A frame of the sheet that was on show goes with the sheet.
@@ -4460,8 +4493,11 @@ impl Editor {
                     studio.update(cx, |studio, cx| studio.add_slices(picked, cx));
                 }
             }
-            // The parts view is given pictures in the step that makes its document its own.
-            Picker::Pictures => {}
+            Picker::Pictures => {
+                if let Some(parts) = &self.parts {
+                    parts.update(cx, |parts, cx| parts.add_slices(picked, cx));
+                }
+            }
         }
         cx.notify();
     }
@@ -4474,7 +4510,7 @@ impl Editor {
         }
         self.canvas.update(cx, |canvas, cx| {
             if canvas.laid_aside() {
-                canvas.hold(picture, cx);
+                canvas.hold(picture, Start::Fit, cx);
             } else {
                 canvas.aside(Some(picture), cx);
             }
@@ -4552,20 +4588,6 @@ impl Editor {
             .or(self.settings.last_dir.as_deref())
     }
 
-    /// For the screenshot check: makes a frame of the first slice and shows it.
-    fn frame_of_first_slice(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
-        let name = self.frame_name_of(0, cx)?;
-        let made: anyhow::Result<usize> = self.doc.update(cx, |doc, cx| {
-            doc.checkpoint();
-            let frame = doc.frame_from_slice(0, name)?;
-            let at = doc.add_frame(frame);
-            cx.notify();
-            Ok(at)
-        });
-        self.show_frame(made?, cx);
-        Ok(())
-    }
-
     /// For the screenshot check: opens the generating view over what is on show, the sheet with no
     /// frame made for it. The view, to be set up and asked in an update of its own.
     pub fn studio_check(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<Entity<Studio>> {
@@ -4575,11 +4597,20 @@ impl Editor {
             .context("the generating view did not open")
     }
 
-    /// The same with the parts view over the frame.
+    /// The same with the parts view, given the first slice as its picture, as it stands.
     pub fn parts_check(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<Entity<Parts>> {
-        self.frame_of_first_slice(cx)?;
         self.open_parts(window, cx)?;
-        self.parts.clone().context("the parts view did not open")
+        let parts = self.parts.clone().context("the parts view did not open")?;
+        let name = self.frame_name_of(0, cx)?;
+        let shown = self
+            .doc
+            .read(cx)
+            .slice_picture(0)
+            .context("the sheet has no slice to cut parts from")?;
+        let picture = Arc::new(SheetImage::from_bgra(shown.w, shown.h, shown.bgra)?);
+        let picked = vec![Picked { index: 0, name: name.into(), picture }];
+        parts.update(cx, |parts, cx| parts.add_slices(picked, cx));
+        Ok(parts)
     }
 
     /// The same with where `sd-cli` is to be asked beside the view: `cli` when given, else the stand-in beside
@@ -4643,30 +4674,24 @@ impl Editor {
         }
     }
 
-    /// The parts view over the frame on show: the lowest layer of the frame is the picture the parts are cut
-    /// from, and the layers above it the parts. With no frame on show, the whole sheet is made one first, as
-    /// the frame panel does it. What the canvas showed is laid aside for, to go back where it stood when the
-    /// view closes. A generating view open goes first: the canvas is laid aside for one view at a time.
+    /// The parts view in place of what the window shows, sheet or no sheet: a document of its own,
+    /// with the pictures it is given, and nothing of the open sheet's but what it is asked for. A
+    /// generating view open goes first: the canvas is laid aside for one view at a time. What the
+    /// canvas showed is laid aside for, to go back where it stood when the view closes. With no
+    /// sheet open and no picture in the view, the file dialog is asked for a picture at once;
+    /// cancelled, the view stays open with nothing in hand.
     pub fn open_parts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
-        if self.parts_open || !self.has_image(cx) {
+        if self.parts_open {
             return Ok(());
         }
-        if self.animation.is_some() {
-            self.show_sheet(cx);
-        }
-        if self.frame.is_none() {
-            self.make_frame_of_sheet(cx);
-        }
-        let Some(frame) = self.frame.filter(|index| self.doc.read(cx).frames.get(*index).is_some()) else {
-            return Ok(());
-        };
         self.close_studio(cx);
         self.leave_preview(cx);
-        let doc = self.doc.clone();
-        let editor = cx.weak_entity();
-        let generator = self.settings.generator.clone();
-        let source = self.source.clone();
-        self.parts = Some(cx.new(|cx| Parts::new(doc, editor, generator, source, frame, window, cx)));
+        if self.parts.is_none() {
+            let editor = cx.weak_entity();
+            let generator = self.settings.generator.clone();
+            let source = self.source.clone();
+            self.parts = Some(cx.new(|cx| Parts::new(editor, generator, source, window, cx)));
+        }
         self.canvas.update(cx, |canvas, cx| canvas.aside(None, cx));
         self.parts_open = true;
         self.show_canvas_as_asked(cx);
@@ -4674,35 +4699,48 @@ impl Editor {
         if let Some(parts) = &self.parts
             && let Some(held) = parts.read(cx).over()
         {
-            self.parts_hold(held, cx);
+            self.parts_hold(Some(held), cx);
+        }
+        // No sheet open and nothing in the view: a picture is asked for at once.
+        if self.opened.is_none()
+            && let Some(parts) = &self.parts
+            && !parts.read(cx).has_picture(cx)
+        {
+            parts.update(cx, |parts, cx| parts.pick_file(window, cx));
         }
         cx.notify();
         Ok(())
     }
 
-    /// The sheet and the columns back in the window, the canvas back as it stood.
+    /// The sheet and the columns back in the window, the canvas back as it stood. The view is kept,
+    /// with its pictures, until the window goes.
     pub fn close_parts(&mut self, cx: &mut Context<Self>) {
         if !self.parts_open {
             return;
         }
         self.parts_open = false;
-        self.parts = None;
         self.canvas.update(cx, |canvas, cx| canvas.back(cx));
         self.show_canvas_as_asked(cx);
         cx.notify();
     }
 
-    /// Shows `picture` on the canvas over what it showed before the parts view. Nothing comes of it with the
-    /// view closed.
-    pub fn parts_hold(&mut self, picture: Arc<SheetImage>, cx: &mut Context<Self>) {
+    /// Shows `picture` on the canvas over what it showed before the parts view, or nothing more
+    /// when it is `None`: a picture of another size goes on crisp, as large as the zoom steps
+    /// take it whole, as a frame taking the sheet's place does. Nothing comes of it with the view
+    /// closed.
+    pub fn parts_hold(&mut self, picture: Option<Arc<SheetImage>>, cx: &mut Context<Self>) {
         if !self.parts_open {
             return;
         }
-        self.canvas.update(cx, |canvas, cx| {
-            if canvas.laid_aside() {
-                canvas.hold(picture, cx);
-            } else {
+        self.canvas.update(cx, |canvas, cx| match picture {
+            Some(picture) if canvas.laid_aside() => {
+                canvas.hold(picture, Start::Crisp, cx);
+            }
+            Some(picture) => {
                 canvas.aside(Some(picture), cx);
+            }
+            None => {
+                canvas.unhold(cx);
             }
         });
     }
@@ -4808,8 +4846,9 @@ impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = self.root.clone();
         let toaster = self.toaster.clone();
-        // The generating view stands over what is open even before anything is held over the canvas.
-        let has_image = self.has_image(cx) || self.studio_open;
+        // A view that lays the canvas aside stands over what is open, sheet or no sheet, before
+        // anything is held.
+        let has_image = self.has_image(cx) || self.studio_open || self.parts_open;
         let bar = self.bar(cx);
         let readout = self.readout(cx);
         let path_input = self.path_input().clone();

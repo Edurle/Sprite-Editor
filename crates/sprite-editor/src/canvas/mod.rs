@@ -74,6 +74,9 @@ pub enum CanvasEvent {
     /// or was let go, in the picture's pixels, brought back onto the picture when it is off it. `erase` is the
     /// right button, which takes away where the left adds.
     Draw(Draw),
+    /// Ctrl+Z, or its shift, with a picture the view draws on ([`Options::drawn`]): the step is the
+    /// view's document's, back when true and forth again when not.
+    Step(bool),
 }
 
 /// What the pointer did on a picture the view draws on.
@@ -764,9 +767,9 @@ impl Canvas {
     }
 
     /// Shows `picture` where the picture laid over the canvas stands: where the one before it stood when it is of
-    /// the same size, fitted to the canvas when it is not, or there was none. Whether it went on show: nothing comes
-    /// of it with nothing laid aside.
-    pub fn hold(&mut self, picture: Arc<SheetImage>, cx: &mut Context<Self>) -> bool {
+    /// the same size, placed as `start` says when it is not, or there was none. Whether it went on show: nothing
+    /// comes of it with nothing laid aside.
+    pub fn hold(&mut self, picture: Arc<SheetImage>, start: Start, cx: &mut Context<Self>) -> bool {
         if self.aside.is_none() {
             return false;
         }
@@ -783,11 +786,25 @@ impl Canvas {
         }
         self.image = Some(picture);
         if !same {
-            self.place = Some(Start::Fit);
-            self.fitting = true;
+            self.place = Some(start);
+            self.fitting = start == Start::Fit;
             self.settled = false;
             self.arrived = Some(Instant::now());
         }
+        cx.notify();
+        true
+    }
+
+    /// Shows nothing more over what was laid aside, as right after [`Self::aside`] was asked for
+    /// nothing, until a picture is held again. Whether a picture went.
+    pub fn unhold(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.aside.is_none() || self.image.is_none() {
+            return false;
+        }
+        self.hover = None;
+        self.hover_slice = None;
+        self.press = None;
+        self.image = None;
         cx.notify();
         true
     }
@@ -2121,6 +2138,12 @@ impl Canvas {
 
     /// Takes back a step, or brings one back.
     fn step(&mut self, back: bool, cx: &mut Context<Self>) {
+        // On a picture a view draws on, the step is the view's document's, and the editor's to
+        // take.
+        if self.options.drawn {
+            cx.emit(CanvasEvent::Step(back));
+            return;
+        }
         // Nothing is taken back or brought again while a picture is over the frame: the picture is of the
         // document as it stands.
         if self.over.is_some() {

@@ -1,7 +1,10 @@
-//! The parts view: a frame of the document cut into parts that move on their own, each a layer over the picture
-//! it was cut from. The editor only says whether the view is open and hands the canvas what is to show; the
-//! region is drawn here from what the canvas tells of the pointer, the stack is the frame's layers, and what is
-//! asked of a model is asked through the model layer, one move at a time.
+//! The parts view: pictures of its own, each a frame of a document of its own, cut into parts that
+//! move on their own, each a layer over the picture it was cut from. Nothing goes into the editor's
+//! document: a picture is given from a file, from a slice of the open sheet or from the frame on
+//! show there, and stays here. The editor only says whether the view is open and hands the canvas
+//! what is to show; the region is drawn here from what the canvas tells of the pointer, the stack
+//! is the picture in hand's layers, and what is asked of a model is asked through the model layer,
+//! one move at a time.
 
 pub mod left;
 pub mod right;
@@ -19,7 +22,7 @@ use std::{
 
 use ely_core::forms::{InputEvent, TextInput};
 use gpui::{AnyElement, App, AppContext, ClickEvent, Context, Entity, SharedString, Task, WeakEntity, Window};
-use sprite_core::{Document, SheetImage, frame::Layer, mask, paint, parts, rect::Rect};
+use sprite_core::{Document, SheetImage, frame::{Frame, Layer}, mask, paint, parts, rect::Rect};
 use sprite_ai::{
     Cancel, Event, Input, Job, Kind as Blame, LayerPiece, Outcome, Stage,
     job::{Task as Doing, param},
@@ -29,6 +32,7 @@ use crate::{
     app::Editor,
     canvas::{CanvasEvent, Draw, Tool},
     i18n,
+    panels::pick::{Picked, Picker},
     settings::{Generator, Source},
     studio,
 };
@@ -288,13 +292,15 @@ pub struct Offered {
     pub can: bool,
 }
 
-/// The parts view. The editor opens and closes it; it shows the stack on the editor's canvas and asks the
-/// editor to take what came into the document.
+/// The parts view. The editor opens and closes it; it shows the stack on the editor's canvas, keeps
+/// a document of its own, and asks the editor to take what came into it.
 pub struct Parts {
+    /// The view's own document: its frames are the pictures, the lowest layer of each the picture
+    /// itself and the layers above it the parts.
     doc: Entity<Document>,
     /// The editor, which shows the canvas and keeps the settings and the keys; held weakly.
     editor: WeakEntity<Editor>,
-    /// The frame whose layers are the parts, by its place in the document's frames.
+    /// The picture in hand, by its place in the document's frames.
     frame: usize,
     /// The frame's number when the picture was last made: another one now, and it is made again.
     version: u64,
@@ -361,20 +367,25 @@ pub struct Parts {
     pub(super) notes: Vec<String>,
     failed: Option<PathBuf>,
     root: PathBuf,
+    // What the editor has to give, as it stood when it last said it changed: the editor cannot be
+    // read back while the window is drawn, which is when the view asks.
+    /// The editor's document, to pick slices of the open sheet from.
+    sheet: Option<Entity<Document>>,
+    /// The frame on show in the editor, to take as a picture; `None` while an animation is on show
+    /// or no frame is.
+    frame_on_show: Option<usize>,
 }
 
 /// A colour that shows whole, as the brush draws with on the region.
 const SOLID_DRAW: [u8; 4] = [0, 0, 0, 255];
 
 impl Parts {
-    /// A view over the layers of the frame at `frame` of `doc`, asking the models the settings and `source`
-    /// have. `window` is for the text fields.
+    /// A view over a document of its own, empty until a picture is given, asking the models the
+    /// settings and `source` have. `window` is for the text fields.
     pub fn new(
-        doc: Entity<Document>,
         editor: WeakEntity<Editor>,
         generator: Generator,
         source_of_models: Source,
-        frame: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -422,12 +433,18 @@ impl Parts {
             }
         })
         .detach();
-        // The document changed: the stack is the frame's layers as they stand now.
+        // The document changed: the stack is the picture in hand's layers as they stand now.
+        let doc = cx.new(|_| Document::empty());
         cx.observe(&doc, |this, _, cx| this.changed(cx)).detach();
+        // What the editor has to give is read whenever it says it changed, and kept: at a draw it
+        // cannot be read.
+        if let Some(editor) = editor.upgrade() {
+            cx.observe(&editor, |this, editor, cx| this.editor_changed(&editor, cx)).detach();
+        }
         let mut parts = Self {
             doc,
             editor,
-            frame,
+            frame: 0,
             version: 0,
             source: Arc::new(SheetImage::new(0, 0)),
             working: None,
@@ -477,6 +494,8 @@ impl Parts {
             notes: Vec::new(),
             failed: None,
             root: std::env::temp_dir().join("sprite-editor"),
+            sheet: None,
+            frame_on_show: None,
         };
         parts.catalogue_again();
         parts.changed(cx);
@@ -494,16 +513,241 @@ impl Parts {
         right::view(self, window, cx)
     }
 
-    // The frame and its layers.
+    // The pictures.
 
-    /// The frame whose layers are the parts, by its place in the document's frames.
+    /// The picture in hand, by its place among the view's pictures: the frames of its document.
     pub fn frame(&self) -> usize {
         self.frame
     }
 
-    /// The document the frame is of.
+    /// The view's own document: each of its frames is a picture, its lowest layer the picture and
+    /// the layers above it the parts.
     pub fn document(&self) -> &Entity<Document> {
         &self.doc
+    }
+
+    /// How many pictures the view holds.
+    pub fn pictures_len(&self, cx: &App) -> usize {
+        self.doc.read(cx).frames.len()
+    }
+
+    /// Whether a picture is in hand.
+    pub fn has_picture(&self, cx: &App) -> bool {
+        self.doc.read(cx).frames.get(self.frame).is_some()
+    }
+
+    /// What the picture at `at` is called; `None` when there is no such picture.
+    pub fn picture_name(&self, at: usize, cx: &App) -> Option<SharedString> {
+        self.doc.read(cx).frames.get(at).map(|frame| frame.name.clone().into())
+    }
+
+    /// Adds `pictures`, each called as it is given, as pictures of their own: the batch is one
+    /// step. The first ever added is the document's source, for a project file needs a valid sheet.
+    /// The last added is taken in hand, and its place is given back. A picture that cannot be a
+    /// frame is refused whole: nothing is added.
+    pub fn add_pictures(
+        &mut self,
+        pictures: Vec<(String, Arc<SheetImage>)>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<usize> {
+        anyhow::ensure!(
+            self.asking.is_none(),
+            "a model is being asked: the picture in hand stays until it has answered"
+        );
+        let made = pictures
+            .into_iter()
+            .map(|(name, image)| Ok((Frame::from_image(&image, name)?, image)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if made.is_empty() {
+            return Ok(self.frame);
+        }
+        let in_hand = self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            if doc.source.w == 0 && let Some((_, image)) = made.first() {
+                doc.source = image.clone();
+            }
+            let mut at = self.frame;
+            for (frame, _) in made {
+                at = doc.add_frame(frame);
+            }
+            doc.checkpoint();
+            cx.notify();
+            at
+        });
+        self.take_picture(in_hand, cx);
+        Ok(in_hand)
+    }
+
+    /// Takes the picture at `at` away, one step. The picture in hand is the one that took its
+    /// place, the last one when it was the last, or none. Nothing while a model is being asked.
+    pub fn remove_picture(&mut self, at: usize, cx: &mut Context<Self>) {
+        if self.asking.is_some() || at >= self.pictures_len(cx) {
+            return;
+        }
+        self.doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.remove_frame(at);
+            doc.checkpoint();
+            cx.notify();
+        });
+        let left = self.pictures_len(cx);
+        self.take_picture(at.min(left.saturating_sub(1)), cx);
+    }
+
+    /// The picture in hand becomes the one at `at`: its region is new, no layer is in hand and none
+    /// is hidden, and what an erasing left is forgotten, as is what came of a move, cut as it was
+    /// from the picture before. Nothing while a model is being asked of the picture in hand.
+    pub fn take_picture(&mut self, at: usize, cx: &mut Context<Self>) {
+        if self.asking.is_some() {
+            return;
+        }
+        self.frame = at;
+        self.forget();
+        self.changed(cx);
+    }
+
+    /// Everything of the picture that was in hand goes, and the picture is made again whatever its
+    /// number.
+    fn forget(&mut self) {
+        self.version = 0;
+        self.working = None;
+        self.drawing = None;
+        self.polygon.clear();
+        self.hand = None;
+        self.hidden.clear();
+        self.candidates.clear();
+        self.shown = None;
+        self.region = mask::Mask::new(0, 0);
+    }
+
+    // The steps back and forth again.
+
+    /// Takes back the last step of the view's document.
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, cx| {
+            doc.undo();
+            cx.notify();
+        });
+        self.changed(cx);
+    }
+
+    /// Brings back a step of the view's document that was taken back.
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, cx| {
+            doc.redo();
+            cx.notify();
+        });
+        self.changed(cx);
+    }
+
+    /// Whether a step of the view's document is there to take back.
+    pub fn can_undo(&self, cx: &App) -> bool {
+        self.doc.read(cx).can_undo()
+    }
+
+    /// Whether a step of the view's document is there to bring back.
+    pub fn can_redo(&self, cx: &App) -> bool {
+        self.doc.read(cx).can_redo()
+    }
+
+    // The ways a picture comes.
+
+    /// Takes the picture in `path`, called after its file's name. A file that cannot be read is
+    /// said of.
+    pub fn add_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.add_files(vec![path], cx);
+    }
+
+    /// Takes each picture in `paths` as [`Self::add_file`] takes one: the batch is one step.
+    fn add_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let loaded = paths.into_iter().map(loaded).collect::<anyhow::Result<Vec<_>>>();
+        match loaded.and_then(|pictures| self.add_pictures(pictures, cx)) {
+            Ok(_) => self.problem = None,
+            Err(error) => self.problem = Some(format!("{error:#}").into()),
+        }
+        cx.notify();
+    }
+
+    /// Opens the file dialog for pictures, several at a time, and takes what it picks; cancelled,
+    /// nothing.
+    pub fn pick_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(i18n::text(cx, "parts.add_file")),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match prompt.await {
+                Ok(Ok(Some(paths))) => paths,
+                _ => Vec::new(),
+            };
+            if !picked.is_empty() {
+                let _ = this.update(cx, |parts, cx| parts.add_files(picked, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Whether a frame is on show in the editor, to take as a picture.
+    pub fn can_add_frame(&self, cx: &App) -> bool {
+        let Some((sheet, at)) = self.sheet.as_ref().zip(self.frame_on_show) else {
+            return false;
+        };
+        sheet.read(cx).frames.get(at).is_some()
+    }
+
+    /// Takes the frame on show in the editor as a picture, as it stands now; with none on show, the
+    /// view says so.
+    pub fn add_frame(&mut self, cx: &mut Context<Self>) {
+        match self.editor.upgrade().and_then(|editor| editor.read(cx).shown_frame_picture(cx)) {
+            Some((name, picture)) => self.given(vec![(name, picture)], cx),
+            None => {
+                self.problem = Some(i18n::text(cx, "gen.no_frame"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Whether the open sheet has a slice to pick.
+    pub fn can_pick_slices(&self, cx: &App) -> bool {
+        self.sheet.as_ref().is_some_and(|sheet| !sheet.read(cx).slices.is_empty())
+    }
+
+    /// Opens the dialog that picks slices of the open sheet as pictures.
+    pub fn pick_slices(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.upgrade() {
+            editor.update(cx, |editor, cx| editor.pick_slices(Picker::Pictures, cx));
+        }
+    }
+
+    /// Takes each slice picked in the dialog as a picture, as it stood when picked: the batch is
+    /// one step.
+    pub fn add_slices(&mut self, picked: Vec<Picked>, cx: &mut Context<Self>) {
+        let pictures = picked.into_iter().map(|one| (one.name.to_string(), one.picture)).collect();
+        self.given(pictures, cx);
+    }
+
+    /// Adds `pictures` as [`Self::add_pictures`] does, and says of one that cannot be a picture.
+    fn given(&mut self, pictures: Vec<(String, Arc<SheetImage>)>, cx: &mut Context<Self>) {
+        match self.add_pictures(pictures, cx) {
+            Ok(_) => self.problem = None,
+            Err(error) => self.problem = Some(format!("{error:#}").into()),
+        }
+        cx.notify();
+    }
+
+    /// The editor changed: what it has to give is kept as it stands, its document and the frame on
+    /// show.
+    fn editor_changed(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        let editor = editor.read(cx);
+        let sheet = editor.doc().clone();
+        let frame_on_show = editor.frame().filter(|_| editor.animation().is_none());
+        if self.sheet.as_ref() != Some(&sheet) || self.frame_on_show != frame_on_show {
+            self.sheet = Some(sheet);
+            self.frame_on_show = frame_on_show;
+            cx.notify();
+        }
     }
 
     /// What keeps the model asked of from being asked now; `None` when nothing does.
@@ -574,9 +818,10 @@ impl Parts {
         cx.notify();
     }
 
-    /// For the screenshot check: the view set to keep `thing` of the frame, with `remove` named as what goes,
-    /// and asked for it. `cli` is where `sd-cli` is; with `model` a model of this machine is asked as the
-    /// settings say it, else the first profile the settings have. The size of the picture the parts are cut from.
+    /// For the screenshot check: the view set to keep `thing` of the picture in hand, with `remove`
+    /// named as what goes, and asked for it. `cli` is where `sd-cli` is; with `model` a model of
+    /// this machine is asked as the settings say it, else the first profile the settings have. The
+    /// size of the picture the parts are cut from.
     pub fn check_setup(
         &mut self,
         cli: PathBuf,
@@ -611,7 +856,7 @@ impl Parts {
     }
 
     /// What the parts are written as, one a part: the size of the pictures, and each part's file name and
-    /// pixels. Nothing when the frame is gone or has no part.
+    /// pixels. Nothing when no picture is in hand or it has no part.
     pub fn export_plan(&self, cx: &App) -> Option<((i32, i32), Vec<(String, Vec<u8>)>)> {
         let doc = self.doc.read(cx);
         let shown = doc.frames.get(self.frame)?;
@@ -677,14 +922,26 @@ impl Parts {
         .detach();
     }
 
-    /// The document changed: the source, the stack and the reading are the frame's as it stands now.
+    /// The document changed: with the picture in hand gone, the last picture is taken in hand, if
+    /// any; with none, nothing is held, on the canvas or in the columns. The source, the stack and
+    /// the reading are the picture's as it stands now.
     fn changed(&mut self, cx: &mut Context<Self>) {
+        let len = self.doc.read(cx).frames.len();
+        if self.frame >= len {
+            self.frame = len.saturating_sub(1);
+            self.forget();
+        }
         let Some(frame) = self.doc.read(cx).frames.get(self.frame) else {
-            // The frame is gone: the editor closes the view, once this update is over.
-            let editor = self.editor.clone();
-            cx.defer(move |cx| {
-                let _ = editor.update(cx, |editor, cx| editor.close_parts(cx));
-            });
+            self.source = Arc::new(SheetImage::new(0, 0));
+            self.region = mask::Mask::new(0, 0);
+            self.hand = None;
+            self.hidden.clear();
+            self.base = None;
+            self.over = None;
+            self.working = None;
+            self.reading = parts::Reading::default();
+            self.hold(cx);
+            cx.notify();
             return;
         };
         if frame.version != self.version {
@@ -709,12 +966,12 @@ impl Parts {
         cx.notify();
     }
 
-    /// How many layers the frame has, the source among them.
+    /// How many layers the picture in hand has, the source among them.
     pub fn layers_len(&self, cx: &App) -> usize {
         self.doc.read(cx).layers(self.frame).len()
     }
 
-    /// The layer at `at` of the frame; `None` when there is no such layer.
+    /// The layer at `at` of the picture in hand; `None` when there is no such layer.
     pub fn layer(&self, cx: &App, at: usize) -> Option<Layer> {
         self.doc.read(cx).layer(self.frame, at).cloned()
     }
@@ -924,11 +1181,23 @@ impl Parts {
         &self.region
     }
 
-    /// What the canvas said: the pointer's doings draw the region, a tool's key takes a tool, and where the
-    /// pointer is the status bar shows.
+    /// What the canvas said: the pointer's doings draw the region, a tool's key takes a tool, a
+    /// step's key steps the view's document, and where the pointer is the status bar shows. With no
+    /// picture in hand the pointer does nothing.
     pub fn canvas_event(&mut self, event: &CanvasEvent, cx: &mut Context<Self>) {
         match event {
-            CanvasEvent::Draw(draw) => self.drawn(*draw, cx),
+            CanvasEvent::Draw(draw) => {
+                if self.has_picture(cx) {
+                    self.drawn(*draw, cx);
+                }
+            }
+            CanvasEvent::Step(back) => {
+                if *back {
+                    self.undo(cx);
+                } else {
+                    self.redo(cx);
+                }
+            }
             CanvasEvent::Tool(tool) => {
                 if let Some(tool) = RegionTool::of_canvas(*tool) {
                     self.set_tool(tool, cx);
@@ -939,17 +1208,18 @@ impl Parts {
         }
     }
 
-    /// What the canvas shows over what it showed before the view was opened, when something does.
+    /// What the canvas shows over what it showed before the view was opened, when a picture is in
+    /// hand.
     pub fn over(&self) -> Option<Arc<SheetImage>> {
         self.over.clone()
     }
 
-    /// Hands the canvas what is to show. Deferred: the view is made inside the editor's own update, and the
-    /// editor is not updated again from within it.
+    /// Hands the canvas what is to show, or nothing when no picture is in hand. Deferred: the view
+    /// is made inside the editor's own update, and the editor is not updated again from within it.
     fn hold(&mut self, cx: &mut Context<Self>) {
         let (over, editor) = (self.over.clone(), self.editor.clone());
         cx.defer(move |cx| {
-            if let (Some(over), Some(editor)) = (over, editor.upgrade()) {
+            if let Some(editor) = editor.upgrade() {
                 editor.update(cx, |editor, cx| editor.parts_hold(over, cx));
             }
         });
@@ -2090,8 +2360,16 @@ impl Parts {
         }
     }
 
-    /// Puts what came of the asking at `asking` among the candidates and shows it.
+    /// Puts what came of the asking at `asking` among the candidates and shows it. What came is of
+    /// the picture that was in hand when it was asked for: with another in hand now, it is let go,
+    /// for it would not fit.
     fn take_came(&mut self, mut pieces: Vec<Piece>, notes: Vec<String>, asking: usize, cx: &mut Context<Self>) {
+        let fits = pieces
+            .iter()
+            .all(|piece| (piece.image.w, piece.image.h) == (self.source.w, self.source.h));
+        if !fits {
+            return;
+        }
         // The batch names what came of each asking by the line it was asked from; the keep and the body by the
         // thing said.
         match self.moving {
@@ -2322,6 +2600,14 @@ fn laid_lowest(layers: Vec<LayerPiece>) -> Vec<Piece> {
 /// What the layer at `at` of the frame is called, before it is changed.
 fn was_name(doc: &Document, frame: usize, at: usize) -> Option<String> {
     doc.layer(frame, at).and_then(|layer| layer.name.clone())
+}
+
+/// The picture in `path`, called after its file's name without what follows the last dot.
+fn loaded(path: PathBuf) -> anyhow::Result<(String, Arc<SheetImage>)> {
+    let name = path
+        .file_stem()
+        .map_or_else(|| path.display().to_string(), |stem| stem.to_string_lossy().into_owned());
+    Ok((name, Arc::new(SheetImage::load(&path)?)))
 }
 
 /// The region of the polygon whose corners are `points`, over the picture `whole`.

@@ -84,7 +84,8 @@ pub fn view(bar: &Bar, window: &mut Window, cx: &mut Context<Editor>) -> impl In
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_studio(window, cx))),
         )
         .child(
-            // Marked while the parts view is the one on show, as a tool in hand is.
+            // Marked while the parts view is the one on show, as a tool in hand is. It opens with
+            // no sheet open too: a picture to cut parts from can be a file of its own.
             Button::new("toolbar-split", i18n::text(cx, "toolbar.split"))
                 .icon(IconName::Layers)
                 .variant(if bar.parts {
@@ -93,7 +94,6 @@ pub fn view(bar: &Bar, window: &mut Window, cx: &mut Context<Editor>) -> impl In
                     ButtonVariant::Ghost
                 })
                 .size(ControlSize::Sm)
-                .disabled(!sheet)
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_parts(window, cx))),
         )
         .child(ToolbarSeparator)

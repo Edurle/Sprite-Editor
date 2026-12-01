@@ -8,8 +8,13 @@ use sprite_core::{Document, export};
 
 use crate::panels::thumbs;
 
+/// The place among the kept of a picture that is not the document's: it has no frame to be out of
+/// date against.
+const PICTURE: usize = usize::MAX - 1;
+
 /// One thumbnail kept from call to call.
 struct Thumb {
+    frame: usize,
     layer: usize,
     /// The frame's number when it was made: another one now, and it is out of date.
     version: u64,
@@ -18,7 +23,8 @@ struct Thumb {
     image: Arc<RenderImage>,
 }
 
-/// The thumbnails of a frame's layers, kept from one call to the next while the frame is the same.
+/// The thumbnails of a frame's layers, kept from one call to the next while the frame is the same;
+/// those of several frames are kept apart, as the pictures of the view are.
 #[derive(Default)]
 pub struct Thumbs {
     kept: Vec<Thumb>,
@@ -41,7 +47,8 @@ impl Thumbs {
         };
         let version = shown.version;
         self.kept.retain(|thumb| {
-            let stale = thumb.layer != usize::MAX - 1 && thumb.version != version;
+            let stale = thumb.layer != PICTURE
+                && doc.frames.get(thumb.frame).is_none_or(|frame| frame.version != thumb.version);
             if stale {
                 thumbs::release(&thumb.image, window);
             }
@@ -50,7 +57,7 @@ impl Thumbs {
         if let Some(thumb) = self
             .kept
             .iter()
-            .find(|thumb| thumb.layer == layer && thumb.size == size)
+            .find(|thumb| thumb.frame == frame && thumb.layer == layer && thumb.size == size)
         {
             return thumb.image.clone();
         }
@@ -68,6 +75,7 @@ impl Thumbs {
             .expect("the buffer holds the thumbnail");
         let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
         self.kept.push(Thumb {
+            frame,
             layer,
             version,
             size,
@@ -80,7 +88,7 @@ impl Thumbs {
     /// only when it is another picture.
     pub fn picture(&mut self, picture: &Arc<sprite_core::SheetImage>, size: (i32, i32), _window: &mut Window) -> Arc<RenderImage> {
         let of = Arc::as_ptr(picture) as usize;
-        if let Some(thumb) = self.kept.iter().find(|thumb| thumb.layer == usize::MAX - 1 && thumb.version == of as u64 && thumb.size == size) {
+        if let Some(thumb) = self.kept.iter().find(|thumb| thumb.layer == PICTURE && thumb.version == of as u64 && thumb.size == size) {
             return thumb.image.clone();
         }
         let whole = export::Picture {
@@ -93,7 +101,7 @@ impl Thumbs {
         let buffer = ImageBuffer::from_raw(small.w.max(0) as u32, small.h.max(0) as u32, small.bgra)
             .expect("the buffer holds the thumbnail");
         let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
-        self.kept.push(Thumb { layer: usize::MAX - 1, version: of as u64, size, image: image.clone() });
+        self.kept.push(Thumb { frame: 0, layer: PICTURE, version: of as u64, size, image: image.clone() });
         image
     }
 }

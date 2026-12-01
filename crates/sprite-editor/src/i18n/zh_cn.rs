@@ -485,4 +485,11 @@ pub const TABLE: &[(&str, &str)] = &[
     ("parts.again", "再来一次"),
     ("parts.cutting_from_answer", "现在从擦过的那张图里抠。"),
     ("parts.back_to_source", "回到原图"),
+    ("parts.pictures", "图片"),
+    ("parts.in_hand", "手头：{name}"),
+    ("parts.add_file", "加文件…"),
+    ("parts.add_slice", "从切片里挑…"),
+    ("parts.add_frame", "加当前帧"),
+    ("parts.remove_picture", "拿掉这张图"),
+    ("parts.no_pictures", "还没有图。加一个文件，或者从打开的图集的切片里挑。"),
 ];

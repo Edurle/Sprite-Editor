@@ -1,6 +1,7 @@
 //! The parts view with a window behind it, and a stand-in for `sd-cli` that runs as a real process, and a
-//! stand-in for the services on this machine: opened over a frame, the region drawn from the pointer, the stack
-//! changed one step at a time, and every move asked and taken.
+//! stand-in for the services on this machine: opened over a picture of its own in a document of its own, the
+//! region drawn from the pointer, the stack changed one step at a time, and every move asked and taken; the
+//! editor's document none the more for any of it.
 
 use std::{
     path::{Path, PathBuf},
@@ -20,6 +21,7 @@ use sprite_editor::{
     canvas::Canvas,
     i18n,
     keys,
+    panels::pick::Picked,
     parts::{Accept, Move, Parts, RegionTool, Wear},
 };
 
@@ -135,8 +137,11 @@ fn over(editor: &Entity<Editor>, cx: &mut VisualTestContext, sx: f32, sy: f32) -
     point(origin.x + px(x / by), origin.y + px(y / by))
 }
 
-/// An editor with a frame made of the first slice on show, each of its pixels `scale` device pixels wide.
-fn frame_open<'a>(
+/// An editor with the sheet of [`framed`] open, `scale` device pixels to a pixel of it, the parts view opened
+/// over nothing, and the first slice's picture given to the view and in hand, as the dialog gives one: held
+/// on the canvas as it is when first held, fitted. The editor's document has no frame: the picture is a frame
+/// of the view's own document.
+fn slices_open<'a>(
     cx: &'a mut TestAppContext,
     name: &str,
     scale: f32,
@@ -146,16 +151,13 @@ fn frame_open<'a>(
     cx.run_until_parked();
     draw(cx);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    let at = over(&editor, cx, 8.5, 7.5);
-    cx.simulate_click(at, Modifiers::default());
-    cx.run_until_parked();
-    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame(cx)));
-    cx.run_until_parked();
-    draw(cx);
+    let parts = open(&editor, cx);
+    first_slice(&editor, &parts, cx);
     (editor, cx)
 }
 
-/// An editor with the one frame of [`one_frame`], `w x h`, on show, each of its pixels `scale` device pixels wide.
+/// An editor with the sheet of [`one_frame`] open, its one frame `w x h`, the parts view opened over nothing,
+/// and the slice's picture in hand, as [`slices_open`] has the first slice's.
 fn sized_open<'a>(
     cx: &'a mut TestAppContext,
     name: &str,
@@ -168,13 +170,24 @@ fn sized_open<'a>(
     cx.run_until_parked();
     draw(cx);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    let at = over(&editor, cx, 3.5 + w as f32 / 2.0, 3.5 + h as f32 / 2.0);
-    cx.simulate_click(at, Modifiers::default());
-    cx.run_until_parked();
-    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame(cx)));
+    let parts = open(&editor, cx);
+    first_slice(&editor, &parts, cx);
+    (editor, cx)
+}
+
+/// Gives the view the first slice of `editor`'s sheet as a picture, as the dialog gives one, and lets the canvas
+/// take it.
+fn first_slice(editor: &Entity<Editor>, parts: &Entity<Parts>, cx: &mut VisualTestContext) {
+    let (w, h, bgra) = editor.read_with(cx, |editor, cx| {
+        let shown = editor.doc().read(cx).slice_picture(0).expect("the sheet was cut into slices");
+        (shown.w, shown.h, shown.bgra)
+    });
+    let picture = SheetImage::from_bgra(w, h, bgra).expect("the slice's picture");
+    parts.update(cx, |parts, cx| {
+        parts.add_slices(vec![Picked { index: 0, name: "Slice 1".into(), picture: Arc::new(picture) }], cx)
+    });
     cx.run_until_parked();
     draw(cx);
-    (editor, cx)
 }
 
 /// What the view says for a key of its words.
@@ -182,17 +195,26 @@ fn said(cx: &VisualTestContext, key: &str) -> String {
     cx.read(|cx| i18n::text(cx, key)).to_string()
 }
 
-/// How many frames the document holds.
+/// How many frames the editor's document holds.
 fn frames(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> usize {
     editor.read_with(cx, |editor, cx| editor.doc().read(cx).frames.len())
 }
 
-/// The layers of the frame on show, each as what it is called and its pixels.
-fn layers(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<(Option<String>, Vec<u8>)> {
-    editor.read_with(cx, |editor, cx| {
-        let doc = editor.doc().read(cx);
-        let frame = editor.frame().expect("a frame on show");
-        doc.layers(frame)
+/// What the picture at `at` of the parts view is called.
+fn name(parts: &Entity<Parts>, at: usize, cx: &mut VisualTestContext) -> Option<String> {
+    parts.read_with(cx, |parts, cx| parts.picture_name(at, cx).map(|name| name.to_string()))
+}
+
+/// The pictures the parts view holds, and the place of the one in hand: a place past the last is no picture.
+fn held(parts: &Entity<Parts>, cx: &mut VisualTestContext) -> (usize, usize) {
+    parts.read_with(cx, |parts, cx| (parts.pictures_len(cx), parts.frame()))
+}
+
+/// The layers of the picture in hand in the parts view, each as what it is called and its pixels.
+fn layers(parts: &Entity<Parts>, cx: &mut VisualTestContext) -> Vec<(Option<String>, Vec<u8>)> {
+    parts.read_with(cx, |parts, cx| {
+        let doc = parts.document().read(cx);
+        doc.layers(parts.frame())
             .iter()
             .map(|layer| (layer.name.clone(), layer.bgra.clone()))
             .collect()
@@ -217,7 +239,7 @@ fn fake(mode: &str) -> PathBuf {
     called
 }
 
-/// Opens the parts view over `editor`; the view.
+/// Opens the parts view of `editor`, with nothing in hand; the view.
 fn open(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Entity<Parts> {
     cx.update(|window, cx| editor.update(cx, |editor, cx| editor.open_parts(window, cx).expect("opened")));
     cx.run_until_parked();
@@ -286,47 +308,82 @@ fn rows(mask: &Mask) -> Vec<String> {
         .collect()
 }
 
-/// A frame's layer of 10 x 8 over the source, transparent but for a block of red in its top-left quarter.
-fn red_over(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
-    cx.cx.update(|cx| {
-        editor.update(cx, |editor, cx| {
-            let doc = editor.doc();
-            let frame = editor.frame().expect("a frame on show");
-            doc.update(cx, |doc, cx| {
-                doc.checkpoint();
-                let mut bgra = vec![0u8; 10 * 8 * 4];
-                for y in 1..4 {
-                    for x in 1..4 {
-                        let at = ((y * 10 + x) * 4) as usize;
-                        bgra[at..at + 4].copy_from_slice(&[0, 0, 255, 255]);
-                    }
-                }
-                doc.add_layer(frame, usize::MAX, sprite_core::frame::Layer { bgra, name: Some("red".to_owned()) });
-                doc.checkpoint();
-                cx.notify();
-            });
+/// A layer of 10 x 8 over the picture in hand of the parts view, of `bgra` and called `name`: one step of the
+/// view's document, as the taking of what came is.
+fn a_layer(parts: &Entity<Parts>, bgra: Vec<u8>, name: &str, cx: &mut VisualTestContext) {
+    parts.update(cx, |parts, cx| {
+        let doc = parts.document().clone();
+        let frame = parts.frame();
+        doc.update(cx, |doc, cx| {
+            doc.checkpoint();
+            doc.add_layer(frame, usize::MAX, sprite_core::frame::Layer { bgra, name: Some(name.to_owned()) });
+            doc.checkpoint();
             cx.notify();
-        })
+        });
+        cx.notify();
     });
     cx.run_until_parked();
 }
 
+/// A layer over the picture in hand of the parts view, 10 x 8, transparent but for a block of red in its
+/// top-left quarter.
+fn red_over(parts: &Entity<Parts>, cx: &mut VisualTestContext) {
+    let mut bgra = vec![0u8; 10 * 8 * 4];
+    for y in 1..4 {
+        for x in 1..4 {
+            let at = ((y * 10 + x) * 4) as usize;
+            bgra[at..at + 4].copy_from_slice(&[0, 0, 255, 255]);
+        }
+    }
+    a_layer(parts, bgra, "red", cx);
+}
+
+/// The centre of what is found by its name for the checks; it has to be laid out.
+fn centre(cx: &mut VisualTestContext, name: &'static str) -> Point<Pixels> {
+    cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is laid out")).center()
+}
+
+/// Clicks what is found by `name`, and lets the window settle.
+fn press(cx: &mut VisualTestContext, name: &'static str) {
+    let at = centre(cx, name);
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+}
+
 #[gpui::test]
-fn the_parts_view_opens_over_the_frame_and_closes_back_to_where_it_stood(cx: &mut TestAppContext) {
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
+fn the_parts_view_opens_with_a_picture_of_its_own_and_closes_back_to_where_it_stood(cx: &mut TestAppContext) {
+    let path = framed("parts.png");
+    let (editor, cx) = editor(cx, args(&path, 8.0));
+    cx.run_until_parked();
+    draw(cx);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
     let canvas = canvas(&editor, cx);
     let stood = canvas.read_with(cx, |canvas, _| (canvas.shows_frame(), canvas.percent(), canvas.viewport()));
     let parts = open(&editor, cx);
     assert!(editor.read_with(cx, |editor, _| editor.parts_open()));
+    assert!(!parts.read_with(cx, |parts, cx| parts.has_picture(cx)), "opened over nothing");
+    assert_eq!(parts.read_with(cx, |parts, _| parts.over()), None, "and nothing is held on the canvas");
+    first_slice(&editor, &parts, cx);
     let canvas_state = canvas.read_with(cx, |canvas, _| {
         (canvas.laid_aside(), canvas.shows_frame(), canvas.options().drawn, canvas.options().locked)
     });
     assert_eq!(canvas_state, (true, None, true, false), "the picture is the view's to draw on, and the keys are the canvas's");
-    // The canvas shows the source: the frame's lowest layer, alone, with no part over it yet.
+    // The canvas shows the picture: the lowest layer of the view's frame, alone, with no part over it yet.
     let (w, h) = canvas.read_with(cx, |canvas, _| canvas.image().map(|image| (image.w, image.h))).expect("a picture");
     assert_eq!((w, h), (10, 8));
     assert_eq!(parts.read_with(cx, |parts, _| parts.frame()), 0);
     assert_eq!(cx.update(|_, cx| parts.read_with(cx, |parts, cx| parts.layers_len(cx))), 1, "the source alone");
+    // The picture is a frame of a document of the view's own: the editor's has none, and nothing to undo.
+    assert!(
+        editor.read_with(cx, |editor, cx| {
+            let doc = editor.doc().read(cx);
+            parts.read(cx).document().entity_id() != editor.doc().entity_id()
+                && doc.frames.is_empty()
+                && !doc.can_undo()
+        }),
+        "nothing of it is the editor's"
+    );
+    assert_eq!(frames(&editor, cx), 0);
     // A tool key is a tool of the region, and the keys of the sheet do nothing.
     canvas.update(cx, |canvas, _| canvas.ask_for_focus());
     cx.run_until_parked();
@@ -337,6 +394,17 @@ fn the_parts_view_opens_over_the_frame_and_closes_back_to_where_it_stood(cx: &mu
     cx.run_until_parked();
     let slices = editor.read_with(cx, |editor, cx| editor.doc().read(cx).slices.len());
     assert_eq!(slices, 3, "no slice went");
+    // Ctrl+Z steps the view's document, not the editor's: the picture was a step there, and goes; and comes back.
+    cx.simulate_keystrokes("ctrl-z");
+    cx.run_until_parked();
+    assert_eq!(held(&parts, cx), (0, 0), "the picture was one step of the view's document, and none is in hand");
+    assert_eq!(parts.read_with(cx, |parts, _| parts.over()), None, "nothing is held any more");
+    assert!(canvas.read_with(cx, |canvas, _| canvas.image().is_none()), "and the canvas shows nothing of the view's");
+    cx.simulate_keystrokes("ctrl-shift-z");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(held(&parts, cx), (1, 0));
+    assert!(canvas.read_with(cx, |canvas, _| canvas.image().is_some()), "the picture is held again");
     // Ctrl+K closes it, and the canvas is back where it stood.
     cx.simulate_keystrokes("ctrl-k");
     cx.run_until_parked();
@@ -344,33 +412,152 @@ fn the_parts_view_opens_over_the_frame_and_closes_back_to_where_it_stood(cx: &mu
     assert!(!editor.read_with(cx, |editor, _| editor.parts_open()));
     let back = canvas.read_with(cx, |canvas, _| (canvas.shows_frame(), canvas.percent(), canvas.viewport()));
     assert_eq!(back, stood);
-    assert_eq!(frames(&editor, cx), 1);
+    assert_eq!(frames(&editor, cx), 0);
+    // Opened again, it is the same view, with its picture still in hand.
+    cx.simulate_keystrokes("ctrl-k");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(editor.read_with(cx, |editor, _| editor.parts_open()));
+    let again = view(&editor, cx);
+    assert_eq!(again.entity_id(), parts.entity_id(), "kept, not made again");
+    assert_eq!(held(&parts, cx), (1, 0), "its picture still in hand");
 }
 
 #[gpui::test]
-fn with_no_frame_on_show_the_whole_sheet_is_made_one_and_the_view_opens_over_it(cx: &mut TestAppContext) {
+fn with_no_sheet_open_the_view_opens_with_no_picture_and_a_file_makes_one(cx: &mut TestAppContext) {
+    let (editor, cx) = editor(cx, Args::default());
+    cx.run_until_parked();
+    draw(cx);
+    // The welcome page: no sheet, and the view opens from it, asking for a file at once.
+    assert_eq!(frames(&editor, cx), 0);
+    let parts = open(&editor, cx);
+    assert!(cx.cx.did_prompt_for_paths(), "with no sheet open and nothing in the view, the file dialog is asked");
+    assert_eq!(held(&parts, cx), (0, 0));
+
+    assert_eq!(frames(&editor, cx), 0, "the editor's document has no frames");
+    // A file given: one picture, in hand and held on the canvas; the editor's document none the more.
+    let path = one_frame("added.png", 10, 8);
+    parts.update(cx, |parts, cx| parts.add_file(path.clone(), cx));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(held(&parts, cx), (1, 0));
+    assert_eq!(name(&parts, 0, cx), Some("added".to_owned()), "called after its file");
+    assert_eq!(parts.read_with(cx, |parts, _| parts.source().pixel(0, 0)), Some([0x66, 0xFF, 0x66, 255]));
+
+    assert!(parts.read_with(cx, |parts, _| parts.over().is_some()), "held on the canvas");
+    let shown = shown(&editor, cx);
+    assert_eq!((shown.w, shown.h), (16, 14), "the canvas shows the file whole, the paper round the frame with it");
+    // A small picture goes on crisp, as large as the zoom steps take it whole, as a frame did.
+    for _ in 0..8 {
+        draw(cx);
+    }
+    assert!(
+        canvas(&editor, cx).read_with(cx, |canvas, _| canvas.percent()) > 100,
+        "a small picture is not left at one pixel a point"
+    );
+    assert_eq!(frames(&editor, cx), 0, "and the editor's document still has none");
+    assert!(editor.read_with(cx, |editor, cx| !editor.doc().read(cx).can_undo()));
+    // What the dialog brings goes in the same way: two files, one step.
+    let (one, two) = (one_frame("one.png", 10, 8), one_frame("two.png", 12, 9));
+    cx.cx.simulate_path_prompt_response(|_| Some(vec![one.clone(), two.clone()]));
+    cx.run_until_parked();
+    assert_eq!(held(&parts, cx), (3, 2), "the last brought is in hand");
+    let names: Vec<_> = (0..3).map(|at| name(&parts, at, cx)).collect();
+    assert_eq!(names, ["added", "one", "two"].map(|name| Some(name.to_owned())));
+    // Two steps back: the files, then the first picture; nothing in hand, and the canvas blank again.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.run_until_parked();
+    assert_eq!(held(&parts, cx), (1, 0));
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(held(&parts, cx), (0, 0));
+    assert_eq!(parts.read_with(cx, |parts, _| parts.over()), None, "nothing in hand, nothing held");
+    assert!(canvas(&editor, cx).read_with(cx, |canvas, _| canvas.image().is_none()), "nothing held on the canvas");
+    // Cancelled, the dialog adds nothing: opened again with nothing in hand, it is asked again, and a cancelled
+    // dialog leaves the view open and empty.
+    cx.simulate_keystrokes("ctrl-k");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-k");
+    cx.run_until_parked();
+    assert!(cx.cx.did_prompt_for_paths(), "asked again, for the view holds no picture");
+    assert!(editor.read_with(cx, |editor, _| editor.parts_open()), "the view stays open, the dialog cancelled or not");
+    cx.cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(held(&parts, cx), (0, 0), "nothing came of it");
+    assert!(cx.debug_bounds("parts-no-pictures").is_some(), "the column says there is no picture");
+    assert!(cx.debug_bounds("parts-picture-0").is_none(), "and lays out no picture");
+    for path in [path, one, two] {
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[gpui::test]
+fn three_pictures_each_keep_their_own_layers_and_the_editor_s_document_none(cx: &mut TestAppContext) {
     let path = framed("parts.png");
     let (editor, cx) = editor(cx, args(&path, 1.0));
     cx.run_until_parked();
     draw(cx);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    assert_eq!(frames(&editor, cx), 0);
+    // What the editor's document stands at, to be the same from start to end.
+    let stood = |cx: &mut VisualTestContext| {
+        editor.read_with(cx, |editor, cx| {
+            let doc = editor.doc().read(cx);
+            (doc.frames.len(), doc.layers(0).len(), doc.can_undo(), doc.can_redo())
+        })
+    };
+    let before = stood(cx);
     let parts = open(&editor, cx);
-    assert_eq!(frames(&editor, cx), 1, "a frame of the whole sheet, as a step");
-    assert_eq!(parts.read_with(cx, |parts, _| parts.frame()), 0);
-    let size = canvas(&editor, cx).read_with(cx, |canvas, _| canvas.image().map(|image| (image.w, image.h))).expect("a picture");
-    assert_eq!(size, (50, 20));
-    // Undoing takes the frame away, and the view with it.
+    // Two slices through the dialog, as the generating view takes its references.
+    cx.update(|window, cx| parts.update(cx, |parts, cx| parts.pick_slices(window, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(editor.read_with(cx, |editor, _| editor.picker().is_some()));
+    for name in ["pick-check-0", "pick-check-2"] {
+        press(cx, name);
+    }
+    press(cx, "pick-add");
+    assert!(editor.read_with(cx, |editor, _| editor.picker().is_none()), "the dialog is gone");
+    assert_eq!(held(&parts, cx), (2, 1), "two pictures, the last ticked in hand");
+    assert_eq!(stood(cx), before, "the dialog made no frame of the editor's");
+    // And one of a file: a third, in hand, with its small picture in the column.
+    let file = one_frame("added.png", 12, 9);
+    parts.update(cx, |parts, cx| parts.add_file(file.clone(), cx));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(held(&parts, cx), (3, 2));
+    assert!(cx.debug_bounds("parts-picture-2").is_some(), "the third is laid out");
+    // A part over the first: a layer of its own, one step of the view's document.
+    parts.update(cx, |parts, cx| parts.take_picture(0, cx));
+    red_over(&parts, cx);
+    let names = |cx: &mut VisualTestContext| layers(&parts, cx).iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(cx), vec![None, Some("red".to_owned())]);
+    // The second, taken in hand by a click on its small picture: its own stack, the source alone, and nothing
+    // of the first in hand.
+    press(cx, "parts-picture-1");
+    assert_eq!((parts.read_with(cx, |parts, _| parts.frame()), name(&parts, 1, cx)), (1, Some("Slice 3".to_owned())));
+    assert_eq!(layers(&parts, cx).len(), 1, "the stack shown is the second picture's");
+    assert_eq!(parts.read_with(cx, |parts, _| parts.hand()), None);
+    // And the first again: its part where it was.
+    press(cx, "parts-picture-0");
+    assert_eq!(names(cx), vec![None, Some("red".to_owned())]);
+    // The picture in hand taken away is one step: the one after it is in hand meanwhile, and one back brings it.
+    press(cx, "parts-remove-picture");
+    assert_eq!(held(&parts, cx), (2, 0));
+    assert_eq!(layers(&parts, cx).len(), 1, "the second picture, where the first stood");
     cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
     cx.run_until_parked();
-    assert_eq!(frames(&editor, cx), 0);
-    assert!(!editor.read_with(cx, |editor, _| editor.parts_open()), "the frame is gone, and the view goes");
+    assert_eq!(held(&parts, cx), (3, 0), "back, and in hand again");
+    assert_eq!(names(cx), vec![None, Some("red".to_owned())], "with its part");
+    assert_eq!(stood(cx), before, "the editor's document never changed");
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
 }
 
 #[gpui::test]
 fn a_drag_on_the_canvas_draws_the_region_and_the_right_button_takes_out(cx: &mut TestAppContext) {
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
     parts.update(cx, |parts, cx| parts.set_tool(RegionTool::Box, cx));
     // A box from (2, 2) to (5, 5): the picture point 6.5 is the pixel 6, so to its near corner.
     drag(&editor, cx, (2.5, 2.5), (5.5, 5.5), MouseButton::Left);
@@ -400,14 +587,14 @@ fn a_drag_on_the_canvas_draws_the_region_and_the_right_button_takes_out(cx: &mut
     let slices = editor.read_with(cx, |editor, cx| editor.doc().read(cx).slices.len());
     drag(&editor, cx, (-3.5, -3.5), (12.5, 9.5), MouseButton::Left);
     assert_eq!(slices, 3);
-    assert_eq!(frames(&editor, cx), 1);
+    assert_eq!(frames(&editor, cx), 0, "and the editor's document has no frame");
 }
 
 #[gpui::test]
 fn the_wand_the_lasso_and_the_polygon_take_their_shapes_in(cx: &mut TestAppContext) {
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    red_over(&editor, cx);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
+    red_over(&parts, cx);
     // The wand reads the layer in hand, the red one: on the red block it takes every pixel of it that shows.
     parts.update(cx, |parts, cx| parts.take_in_hand(Some(1), cx));
     parts.update(cx, |parts, cx| parts.set_tool(RegionTool::Wand, cx));
@@ -440,7 +627,7 @@ fn the_wand_the_lasso_and_the_polygon_take_their_shapes_in(cx: &mut TestAppConte
     cx.simulate_mouse_move(a, None, Modifiers::default());
     cx.simulate_mouse_down(a, MouseButton::Left, Modifiers::default());
     // The first move past the window's threshold for a drag, two points, only starts the drag; the drag's
-    // moves are told from the second on. Half a pixel of the picture is four.
+    // moves are told from the second on, and this one, four points on, adds no corner.
     let near = point(a.x + px(4.0), a.y + px(4.0));
     cx.simulate_mouse_move(near, Some(MouseButton::Left), Modifiers::default());
     cx.simulate_mouse_move(b, Some(MouseButton::Left), Modifiers::default());
@@ -491,9 +678,9 @@ fn the_wand_the_lasso_and_the_polygon_take_their_shapes_in(cx: &mut TestAppConte
 
 #[gpui::test]
 fn splitting_the_layer_in_hand_along_the_region_is_one_step(cx: &mut TestAppContext) {
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    red_over(&editor, cx);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
+    red_over(&parts, cx);
     // The red layer in hand, and the region its left half.
     parts.update(cx, |parts, cx| parts.take_in_hand(Some(1), cx));
     parts.update(cx, |parts, cx| parts.set_tool(RegionTool::Box, cx));
@@ -501,7 +688,7 @@ fn splitting_the_layer_in_hand_along_the_region_is_one_step(cx: &mut TestAppCont
     assert_eq!(parts.read_with(cx, |parts, _| parts.region().count()), 24);
     parts.update(cx, |parts, cx| parts.set_moving(Move::Split, cx));
     parts.update(cx, |parts, cx| parts.go(cx));
-    let split = layers(&editor, cx);
+    let split = layers(&parts, cx);
     assert_eq!(split.len(), 3, "the source, the back, the front");
     assert_eq!(
         split.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
@@ -519,7 +706,7 @@ fn splitting_the_layer_in_hand_along_the_region_is_one_step(cx: &mut TestAppCont
     // One step back: the layer as it was.
     cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
     cx.run_until_parked();
-    let undone = layers(&editor, cx);
+    let undone = layers(&parts, cx);
     assert_eq!(undone.len(), 2);
     assert_eq!(undone[1].1, {
         let mut whole = front.clone();
@@ -533,26 +720,27 @@ fn splitting_the_layer_in_hand_along_the_region_is_one_step(cx: &mut TestAppCont
     });
     cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.redo(cx)));
     cx.run_until_parked();
-    assert_eq!(layers(&editor, cx).len(), 3);
+    assert_eq!(layers(&parts, cx).len(), 3);
 }
 
 #[gpui::test]
 fn what_is_done_with_no_model_is_one_step_each_and_undone(cx: &mut TestAppContext) {
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    red_over(&editor, cx);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
+    red_over(&parts, cx);
     parts.update(cx, |parts, cx| parts.take_in_hand(Some(1), cx));
     // The red block drawn otherwise than the source has it: the source there is blue ink.
     parts.update(cx, |parts, cx| parts.recolour(cx));
-    let recoloured = layers(&editor, cx);
+    let recoloured = layers(&parts, cx);
     let source = parts.read_with(cx, |parts, _| parts.source());
     assert_eq!(&recoloured[1].1[(2 * 10 + 2) * 4..(2 * 10 + 2) * 4 + 4], &pixel(&source, 2, 2), "the source's colour where the layer shows");
     cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
     cx.run_until_parked();
-    assert_eq!(layers(&editor, cx)[1].1[(2 * 10 + 2) * 4..(2 * 10 + 2) * 4 + 4], [0, 0, 255, 255], "red again");
+    assert_eq!(layers(&parts, cx)[1].1[(2 * 10 + 2) * 4..(2 * 10 + 2) * 4 + 4], [0, 0, 255, 255], "red again");
     // One bit of alpha: a pixel at 7 shows nothing, one at 8 stays.
-    editor.update(cx, |editor, cx| {
-        editor.doc().update(cx, |doc, cx| {
+    parts.update(cx, |parts, cx| {
+        let doc = parts.document().clone();
+        doc.update(cx, |doc, cx| {
             doc.edit_layer(0, 1, |edit| {
                 use sprite_core::paint::Surface;
                 edit.set(0, 0, [0, 0, 255, 7]);
@@ -562,7 +750,7 @@ fn what_is_done_with_no_model_is_one_step_each_and_undone(cx: &mut TestAppContex
         });
     });
     parts.update(cx, |parts, cx| parts.one_bit(cx));
-    let floored = layers(&editor, cx);
+    let floored = layers(&parts, cx);
     assert_eq!(&floored[1].1[3..4], &[0], "under the mark: nothing");
     assert_eq!(&floored[1].1[((7 * 10 + 9) * 4 + 3)..((7 * 10 + 9) * 4 + 4)], &[8], "at the mark: as it was");
     // Called by the field, carried up, and taken away.
@@ -570,21 +758,21 @@ fn what_is_done_with_no_model_is_one_step_each_and_undone(cx: &mut TestAppContex
     name.update(cx, |input, cx| input.set_text("staff".to_owned(), cx));
     cx.run_until_parked();
     parts.update(cx, |parts, cx| parts.rename(cx));
-    assert_eq!(layers(&editor, cx)[1].0.as_deref(), Some("staff"));
+    assert_eq!(layers(&parts, cx)[1].0.as_deref(), Some("staff"));
     assert_eq!(parts.read_with(cx, |parts, _| parts.reading().source), 16, "the ink block shows; the key colour does not");
     // Merge down is refused over the source, and the view says so.
     parts.update(cx, |parts, cx| parts.merge_down(cx));
     assert!(parts.read_with(cx, |parts, _| parts.problem()).is_some(), "nothing under it to merge into");
     parts.update(cx, |parts, cx| parts.delete_in_hand(cx));
-    assert_eq!(layers(&editor, cx).len(), 1);
+    assert_eq!(layers(&parts, cx).len(), 1);
     assert_eq!(parts.read_with(cx, |parts, _| parts.hand()), None);
 }
 
 #[gpui::test]
 fn a_kept_part_comes_back_from_the_stand_in_and_is_taken_as_a_layer(cx: &mut TestAppContext) {
     let cli = fake("ok");
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
     parts.update(cx, |parts, cx| parts.set_cli(cli.clone(), cx));
     // Nothing said of the part: the view says so, and nothing is asked.
     parts.update(cx, |parts, cx| parts.go(cx));
@@ -594,21 +782,21 @@ fn a_kept_part_comes_back_from_the_stand_in_and_is_taken_as_a_layer(cx: &mut Tes
     assert_eq!(parts.read_with(cx, |parts, _| parts.problem()), None, "it came");
     assert_eq!(parts.read_with(cx, |parts, _| parts.candidates_len()), 1);
     assert_eq!(parts.read_with(cx, |parts, _| parts.accept().cloned()), Some(Accept::Layers));
-    assert_eq!(layers(&editor, cx).len(), 1, "not taken yet");
+    assert_eq!(layers(&parts, cx).len(), 1, "not taken yet");
     // The prompt is the sentence with the part's name in it.
     let prompt = parts.read_with(cx, |parts, cx| parts.prompt().read(cx).text().to_owned());
     assert!(prompt.starts_with("Keep only the skull-topped staff."), "{prompt}");
     assert!(!prompt.contains("Remove ."), "nothing asked to be removed, and so nothing said of it: {prompt}");
     parts.update(cx, |parts, cx| parts.take(cx));
-    let taken = layers(&editor, cx);
+    let taken = layers(&parts, cx);
     assert_eq!(taken.len(), 2);
     assert_eq!(taken[1].0.as_deref(), Some("the skull-topped staff"));
     assert_eq!(&taken[1].1[..4], &[0, 0, 7, 255], "the stand-in's colour of the seed");
     assert_eq!(parts.read_with(cx, |parts, _| parts.hand()), Some(1));
     cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
     cx.run_until_parked();
-    assert_eq!(layers(&editor, cx).len(), 1, "one step");
-    assert_eq!(frames(&editor, cx), 1);
+    assert_eq!(layers(&parts, cx).len(), 1, "one step");
+    assert_eq!((held(&parts, cx), frames(&editor, cx)), ((1, 0), 0), "the picture stands; the editor's has no frame");
 }
 
 #[gpui::test]
@@ -621,8 +809,8 @@ fn the_ring_is_shown_to_the_model_and_only_the_inside_of_it_is_taken(cx: &mut Te
         ] } }] } }))],
     );
     server.script().with("/tos/", vec![Reply::flat(10, 8, [30, 20, 10, 255])]);
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
     editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(&server)), cx));
     cx.run_until_parked();
     parts.update(cx, |parts, cx| {
@@ -644,7 +832,7 @@ fn the_ring_is_shown_to_the_model_and_only_the_inside_of_it_is_taken(cx: &mut Te
     assert!(body["input"]["messages"][0]["content"][1]["text"].as_str().unwrap().contains("inside the red circle"));
     // What came is cut to the ring's inside: the service's colour there, and nothing outside.
     parts.update(cx, |parts, cx| parts.take(cx));
-    let taken = layers(&editor, cx);
+    let taken = layers(&parts, cx);
     assert_eq!(taken.len(), 2);
     let inside = &taken[1].1[((4 * 10 + 5) * 4)..((4 * 10 + 5) * 4 + 4)];
     assert_eq!(inside, &[30, 20, 10, 255], "the middle of the picture: the service's");
@@ -655,8 +843,8 @@ fn the_ring_is_shown_to_the_model_and_only_the_inside_of_it_is_taken(cx: &mut Te
 #[gpui::test]
 fn erasing_makes_the_picture_to_cut_from_next_and_no_layer(cx: &mut TestAppContext) {
     let cli = fake("ok");
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
     parts.update(cx, |parts, cx| parts.set_cli(cli.clone(), cx));
     parts.update(cx, |parts, cx| {
         parts.set_moving(Move::Erase, cx);
@@ -667,7 +855,7 @@ fn erasing_makes_the_picture_to_cut_from_next_and_no_layer(cx: &mut TestAppConte
     assert_eq!(parts.read_with(cx, |parts, _| parts.problem()), None);
     assert_eq!(parts.read_with(cx, |parts, _| parts.accept().cloned()), Some(Accept::Working));
     parts.update(cx, |parts, cx| parts.take(cx));
-    assert_eq!(layers(&editor, cx).len(), 1, "nothing in the document");
+    assert_eq!(layers(&parts, cx).len(), 1, "nothing in the document");
     assert!(parts.read_with(cx, |parts, _| parts.cutting_from_answer()));
     // Inside the region the stand-in's colour: the picture to cut from has the thing drawn over.
     let from = parts.read_with(cx, |parts, _| parts.cutting_from());
@@ -683,9 +871,9 @@ fn erasing_makes_the_picture_to_cut_from_next_and_no_layer(cx: &mut TestAppConte
 #[gpui::test]
 fn filling_a_hole_puts_the_answer_into_the_layer_in_hand_and_nothing_else(cx: &mut TestAppContext) {
     let cli = fake("ok");
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    red_over(&editor, cx);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
+    red_over(&parts, cx);
     parts.update(cx, |parts, cx| parts.set_cli(cli.clone(), cx));
     parts.update(cx, |parts, cx| parts.take_in_hand(Some(1), cx));
     // The hole is the clear of the layer: the wand in it.
@@ -705,7 +893,7 @@ fn filling_a_hole_puts_the_answer_into_the_layer_in_hand_and_nothing_else(cx: &m
     assert_eq!(parts.read_with(cx, |parts, _| parts.problem()), None, "it came");
     assert_eq!(parts.read_with(cx, |parts, _| parts.accept().cloned()), Some(Accept::InPlaceOf { at: 1 }));
     parts.update(cx, |parts, cx| parts.take(cx));
-    let filled = layers(&editor, cx);
+    let filled = layers(&parts, cx);
     // Inside the hole the stand-in's colour; the red block as it was; and the hole's pixels are the layer's now.
     assert_eq!(&filled[1].1[(6 * 10 + 6) * 4..(6 * 10 + 6) * 4 + 4], &[0, 0, 7, 255], "the hole filled");
     assert_eq!(&filled[1].1[(2 * 10 + 2) * 4..(2 * 10 + 2) * 4 + 4], &[0, 0, 255, 255], "the red as it was");
@@ -713,7 +901,7 @@ fn filling_a_hole_puts_the_answer_into_the_layer_in_hand_and_nothing_else(cx: &m
     assert!(parts.read_with(cx, |parts, _| parts.region().is_empty()));
     cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
     cx.run_until_parked();
-    assert_eq!(&layers(&editor, cx)[1].1[(6 * 10 + 6) * 4..(6 * 10 + 6) * 4 + 4], &[0, 0, 0, 0], "the hole again");
+    assert_eq!(&layers(&parts, cx)[1].1[(6 * 10 + 6) * 4..(6 * 10 + 6) * 4 + 4], &[0, 0, 0, 0], "the hole again");
 }
 
 #[gpui::test]
@@ -730,8 +918,8 @@ fn the_split_into_layers_lays_them_into_the_stack_with_their_names_and_the_base_
     server.script().with("/tos/staff.png", vec![Reply::flat(10, 8, [1, 2, 3, 255])]);
     server.script().with("/tos/base.png", vec![Reply::flat(10, 8, [4, 5, 6, 255])]);
     server.script().with("/tos/head.png", vec![Reply::flat(10, 8, [7, 8, 9, 255])]);
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
     editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(&server)), cx));
     cx.run_until_parked();
     parts.update(cx, |parts, cx| {
@@ -746,7 +934,7 @@ fn the_split_into_layers_lays_them_into_the_stack_with_their_names_and_the_base_
     assert_eq!(parts.read_with(cx, |parts, _| parts.pieces().len()), 3);
     assert_eq!(server.bodies_at("/images/generations")[0]["layer_decomposition"], json!(true));
     parts.update(cx, |parts, cx| parts.take(cx));
-    let laid = layers(&editor, cx);
+    let laid = layers(&parts, cx);
     assert_eq!(laid.len(), 4, "the source and three layers");
     assert_eq!(
         laid.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
@@ -767,8 +955,8 @@ fn a_batch_asks_once_for_each_name_after_the_number_was_said(cx: &mut TestAppCon
         ] } }] } }))],
     );
     server.script().with("/tos/", vec![Reply::flat(10, 8, [30, 20, 10, 255])]);
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
     editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(&server)), cx));
     cx.run_until_parked();
     parts.update(cx, |parts, cx| {
@@ -814,20 +1002,20 @@ fn a_batch_asks_once_for_each_name_after_the_number_was_said(cx: &mut TestAppCon
     assert_eq!(parts.read_with(cx, |parts, _| parts.candidates_len()), 3);
     // Taken one by one or all at once: all at once is one step.
     parts.update(cx, |parts, cx| parts.take_all(cx));
-    let taken = layers(&editor, cx);
+    let taken = layers(&parts, cx);
     assert_eq!(taken.len(), 4);
     assert_eq!(taken[1].0.as_deref(), Some("the staff"));
     assert_eq!(taken[3].0.as_deref(), Some("the back hair"));
     cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
     cx.run_until_parked();
-    assert_eq!(layers(&editor, cx).len(), 1, "one step");
+    assert_eq!(layers(&parts, cx).len(), 1, "one step");
 }
 
 #[gpui::test]
 fn the_parts_are_written_under_their_number_in_the_stack_and_their_name(cx: &mut TestAppContext) {
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    red_over(&editor, cx);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
+    red_over(&parts, cx);
     parts.update(cx, |parts, cx| parts.take_in_hand(Some(1), cx));
     let name = parts.read_with(cx, |parts, _| parts.name_input().clone());
     name.update(cx, |input, cx| input.set_text("staff/top".to_owned(), cx));
@@ -842,7 +1030,7 @@ fn the_parts_are_written_under_their_number_in_the_stack_and_their_name(cx: &mut
     assert_eq!(plan.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), vec!["01-法杖.png"], "the lowest part is 01");
     assert_eq!(plan[0].1.len(), 10 * 8 * 4);
     // A second part over it, and both written as the view writes them, to a folder of the test's.
-    red_over(&editor, cx);
+    red_over(&parts, cx);
     let (_, plan) = parts.read_with(cx, |parts, cx| parts.export_plan(cx)).expect("a plan");
     assert_eq!(plan.len(), 2);
     let dir = scratch("exported");
@@ -864,9 +1052,9 @@ fn the_parts_are_written_under_their_number_in_the_stack_and_their_name(cx: &mut
 
 #[gpui::test]
 fn the_reading_says_how_far_the_stack_stands_from_the_source_and_what_is_hidden_is_not_read(cx: &mut TestAppContext) {
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    red_over(&editor, cx);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
+    red_over(&parts, cx);
     let reading = parts.read_with(cx, |parts, _| parts.reading().clone());
     // The source shows the ink block alone, the key colour being clear; the red block covers four of its pixels
     // and stands from them, and the other twelve are uncovered.
@@ -897,8 +1085,8 @@ fn online_parts<'a>(
     model: &str,
     key: &str,
 ) -> (Entity<Editor>, Entity<Parts>, &'a mut VisualTestContext) {
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
     editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(server)), cx));
     cx.run_until_parked();
     parts.update(cx, |parts, cx| {
@@ -922,8 +1110,8 @@ fn bailian_answer(server: &Server, colour: [u8; 4]) {
 #[gpui::test]
 fn the_body_layer_is_asked_for_in_a_sentence_that_keeps_its_clothing(cx: &mut TestAppContext) {
     let cli = fake("ok");
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
     parts.update(cx, |parts, cx| {
         parts.set_cli(cli, cx);
         parts.set_moving(Move::Body, cx);
@@ -944,7 +1132,7 @@ fn the_body_layer_is_asked_for_in_a_sentence_that_keeps_its_clothing(cx: &mut Te
     ask(&parts, cx, "the body");
     assert_eq!(parts.read_with(cx, |parts, _| parts.problem()), None, "it came");
     parts.update(cx, |parts, cx| parts.take(cx));
-    let taken = layers(&editor, cx);
+    let taken = layers(&parts, cx);
     assert_eq!(taken.len(), 2);
     assert_eq!(taken[1].0.as_deref(), Some("the body"));
 }
@@ -995,7 +1183,7 @@ fn an_erasing_shows_the_service_a_flat_red_patch_and_the_next_part_is_cut_from_w
     let from = parts.read_with(cx, |parts, _| parts.cutting_from());
     assert_eq!(pixel(&from, 3, 3), CAME, "inside");
     assert_eq!(pixel(&from, 0, 0), pixel(&source, 0, 0), "outside, solid as the service was shown it");
-    assert_eq!(layers(&editor, cx).len(), 1, "and no layer of the document");
+    assert_eq!(layers(&parts, cx).len(), 1, "and no layer of the document");
     // The next part is cut from that, and comes back over the source as a layer.
     parts.update(cx, |parts, cx| parts.set_moving(Move::Keep, cx));
     ask(&parts, cx, "the staff");
@@ -1010,7 +1198,7 @@ fn an_erasing_shows_the_service_a_flat_red_patch_and_the_next_part_is_cut_from_w
         }
     }
     parts.update(cx, |parts, cx| parts.take(cx));
-    let taken = layers(&editor, cx);
+    let taken = layers(&parts, cx);
     assert_eq!(taken.len(), 2);
     assert_eq!(taken[1].0.as_deref(), Some("the staff"));
 }
@@ -1021,7 +1209,7 @@ fn a_hole_is_shown_to_a_service_as_a_flat_red_patch_and_only_the_hole_takes_what
     let server = Server::start(Default::default());
     bailian_answer(&server, CAME);
     let (editor, parts, cx) = online_parts(cx, &server, "qwen-2.1-turbo", "sk-b");
-    red_over(&editor, cx);
+    red_over(&parts, cx);
     parts.update(cx, |parts, cx| parts.take_in_hand(Some(1), cx));
     // The hole is the clear of the layer: the wand in it.
     parts.update(cx, |parts, cx| parts.set_tool(RegionTool::Wand, cx));
@@ -1046,7 +1234,7 @@ fn a_hole_is_shown_to_a_service_as_a_flat_red_patch_and_only_the_hole_takes_what
     assert!(text.contains("Replace the flat red patch completely with hair"), "{text}");
     // Only the hole is the service's.
     parts.update(cx, |parts, cx| parts.take(cx));
-    let filled = layers(&editor, cx);
+    let filled = layers(&parts, cx);
     assert_eq!(&filled[1].1[(6 * 10 + 6) * 4..(6 * 10 + 6) * 4 + 4], &CAME, "the hole filled");
     assert_eq!(&filled[1].1[(2 * 10 + 2) * 4..(2 * 10 + 2) * 4 + 4], &[0, 0, 255, 255], "the red as it was");
 }
@@ -1069,7 +1257,7 @@ fn a_small_picture_goes_out_grown_and_the_part_comes_back_in_its_place(cx: &mut 
     }
     server.script().with("/tos/", vec![Reply::png(&came)]);
     let (editor, cx) = sized_open(cx, "parts.png", 96, 128, 2.0);
-    let parts = open(&editor, cx);
+    let parts = view(&editor, cx);
     editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(&server)), cx));
     cx.run_until_parked();
     parts.update(cx, |parts, cx| {
@@ -1091,7 +1279,7 @@ fn a_small_picture_goes_out_grown_and_the_part_comes_back_in_its_place(cx: &mut 
     }
     // Back: the size of the picture again, and the part where it was.
     parts.update(cx, |parts, cx| parts.take(cx));
-    let taken = layers(&editor, cx);
+    let taken = layers(&parts, cx);
     assert_eq!(taken.len(), 2);
     let layer = SheetImage::from_bgra(96, 128, taken[1].1.clone()).expect("a layer is its frame's size");
     assert_eq!(pixel(&layer, 10, 20), CAME, "the block's pixel, and only it");
@@ -1102,8 +1290,8 @@ fn a_small_picture_goes_out_grown_and_the_part_comes_back_in_its_place(cx: &mut 
 #[gpui::test]
 fn the_models_are_listed_with_what_keeps_each_from_being_asked_and_what_it_can_do(cx: &mut TestAppContext) {
     let server = Server::start(Default::default());
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
     editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(&server)), cx));
     cx.run_until_parked();
     // Only the services that keep the place of what they draw, and change a picture from one shown: each
@@ -1147,7 +1335,7 @@ fn what_a_service_says_in_refusing_is_said_in_the_view_s_words_and_a_stop_at_onc
         "/images/generations",
         vec![Reply::refused(404, "ModelNotOpen", "The model `doubao-seedream-5-5-261028` has not been activated")],
     );
-    let (editor, parts, cx) = online_parts(cx, &server, "qwen-2.1-turbo", "sk-wrong");
+    let (_, parts, cx) = online_parts(cx, &server, "qwen-2.1-turbo", "sk-wrong");
     // The key is not taken: said so, with what the service said and its mark of the request; the key never.
     ask(&parts, cx, "the staff");
     let problem = parts.read_with(cx, |parts, _| parts.problem()).expect("refused").to_string();
@@ -1187,32 +1375,19 @@ fn what_a_service_says_in_refusing_is_said_in_the_view_s_words_and_a_stop_at_onc
         parts.read_with(cx, |parts, _| (parts.candidates_len(), parts.problem())),
         (0, Some(said(cx, "ai.stopped_online").into()))
     );
-    assert_eq!(layers(&editor, cx).len(), 1, "nothing came into the document");
+    assert_eq!(layers(&parts, cx).len(), 1, "nothing came into the document");
 }
 
-/// A frame's second layer over the red one: blue in a block one pixel to the right, called "blue".
-fn blue_over(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
-    cx.cx.update(|cx| {
-        editor.update(cx, |editor, cx| {
-            let doc = editor.doc();
-            let frame = editor.frame().expect("a frame on show");
-            doc.update(cx, |doc, cx| {
-                doc.checkpoint();
-                let mut bgra = vec![0u8; 10 * 8 * 4];
-                for y in 1..4 {
-                    for x in 2..5 {
-                        let at = ((y * 10 + x) * 4) as usize;
-                        bgra[at..at + 4].copy_from_slice(&[255, 0, 0, 255]);
-                    }
-                }
-                doc.add_layer(frame, usize::MAX, sprite_core::frame::Layer { bgra, name: Some("blue".to_owned()) });
-                doc.checkpoint();
-                cx.notify();
-            });
-            cx.notify();
-        })
-    });
-    cx.run_until_parked();
+/// A second layer over the red one, 10 x 8, blue in a block one pixel to the right, called "blue".
+fn blue_over(parts: &Entity<Parts>, cx: &mut VisualTestContext) {
+    let mut bgra = vec![0u8; 10 * 8 * 4];
+    for y in 1..4 {
+        for x in 2..5 {
+            let at = ((y * 10 + x) * 4) as usize;
+            bgra[at..at + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+    }
+    a_layer(parts, bgra, "blue", cx);
 }
 
 /// What the canvas shows, as a picture.
@@ -1222,12 +1397,12 @@ fn shown(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Arc<SheetImage>
 
 #[gpui::test]
 fn a_layer_in_hand_is_carried_up_and_down_and_goes_into_the_one_under_it_each_one_step(cx: &mut TestAppContext) {
-    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
-    red_over(&editor, cx);
-    blue_over(&editor, cx);
-    let parts = open(&editor, cx);
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
+    red_over(&parts, cx);
+    blue_over(&parts, cx);
     let names = |cx: &mut VisualTestContext| {
-        layers(&editor, cx).iter().map(|(name, _)| name.clone()).collect::<Vec<_>>()
+        layers(&parts, cx).iter().map(|(name, _)| name.clone()).collect::<Vec<_>>()
     };
     assert_eq!(names(cx), vec![None, Some("red".to_owned()), Some("blue".to_owned())]);
     // Nothing in hand goes nowhere, and the top one goes no higher.
@@ -1280,7 +1455,7 @@ fn a_layer_in_hand_is_carried_up_and_down_and_goes_into_the_one_under_it_each_on
     parts.update(cx, |parts, cx| parts.take_in_hand(Some(2), cx));
     parts.update(cx, |parts, cx| parts.merge_down(cx));
     assert_eq!(names(cx), vec![None, Some("blue".to_owned())], "called as the one under it is");
-    let merged = &layers(&editor, cx)[1].1;
+    let merged = &layers(&parts, cx)[1].1;
     assert_eq!(&merged[(1 * 10 + 1) * 4..(1 * 10 + 1) * 4 + 4], &RED, "the red alone where only it is");
     assert_eq!(&merged[(1 * 10 + 2) * 4..(1 * 10 + 2) * 4 + 4], &RED, "the red over the blue");
     assert_eq!(&merged[(1 * 10 + 4) * 4..(1 * 10 + 4) * 4 + 4], &BLUE, "the blue alone");

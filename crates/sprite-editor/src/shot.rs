@@ -295,8 +295,9 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
             )
             .await;
         }
-        // A frame is split into parts in the parts view, asked of a model, and what comes is taken and undone.
-        // With a picture asked for, it is of the view with what came on show, kept by the check itself.
+        // The first slice's picture, in the parts view's own document, is cut into parts, asked of
+        // a model, and what comes is taken and undone. With a picture asked for, it is of the view
+        // with what came on show, kept by the check itself.
         let split = args.split;
         if split {
             // What is asked for, as a case file says or as the check asks by default.
@@ -1070,15 +1071,20 @@ struct Came {
     piece: Option<(Option<String>, SheetImage)>,
     /// What the canvas shows.
     shown: Arc<SheetImage>,
-    /// The layers of the frame, the source first, and what each is called.
+    /// The layers of the picture in hand, the source first, and what each is called.
     stack: Vec<String>,
 }
 
-/// What the parts view holds, read once an asking has ended; `None` when the view or its frame is gone.
+/// What the parts view holds, read once an asking has ended; `None` when the view or its picture is
+/// gone.
 fn what_it_holds(editor: &Editor, cx: &gpui::App) -> Option<Came> {
     let view = editor.parts()?.read(cx);
-    let doc = editor.doc().read(cx);
-    let stack = doc.layers(editor.frame()?).iter().map(|layer| layer.name.clone().unwrap_or_default()).collect();
+    let doc = view.document().read(cx);
+    let stack = doc
+        .layers(view.frame())
+        .iter()
+        .map(|layer| layer.name.clone().unwrap_or_default())
+        .collect();
     Some(Came {
         problem: view.problem().map(|said| said.to_string()),
         candidates: view.candidates_len(),
@@ -1092,10 +1098,10 @@ fn what_it_holds(editor: &Editor, cx: &gpui::App) -> Option<Came> {
     })
 }
 
-/// The frame under the parts view: how many layers it has.
+/// The picture in hand in the parts view: how many layers it has.
 fn layers(editor: &Editor, cx: &gpui::App) -> Option<usize> {
-    let doc = editor.doc().read(cx);
-    Some(doc.layers(editor.frame()?).len())
+    let view = editor.parts()?.read(cx);
+    Some(view.document().read(cx).layers(view.frame()).len())
 }
 
 /// The models file of `--gen-models` as the settings say a model; `None` when none was given. Said, with `what`
@@ -1126,7 +1132,7 @@ async fn taken(window: &WindowHandle<Editor>, parts: &Entity<Parts>, cx: &mut gp
     window
         .update(cx, |editor, _, cx| what_it_holds(editor, cx))
         .map_err(|error| format!("the window is gone: {error}"))?
-        .ok_or_else(|| "the view or its frame is gone".to_owned())
+        .ok_or_else(|| "the view or its picture is gone".to_owned())
 }
 
 /// What the split check asks for on the picture it is given, as the parts view's fields say it.
@@ -1270,13 +1276,15 @@ async fn window_held(window: &WindowHandle<Editor>, shot: Option<&Path>, verify:
     0
 }
 
-/// For the checks on splitting a frame into parts with `sd-cli`, the stand-in beside the editor or the real one
-/// as `--gen-cli` and `--gen-models` say: the parts view opens over a frame of the first slice, and asks for a
-/// part of the frame, for the part inside a ring, and to take the thing away from the frame. What comes of the
-/// first two is taken, each a step, and undone; what comes of the third is the picture to cut from next, and
-/// goes. Each candidate is kept beside `shot`; the picture of the window is of the view with the first on show,
-/// and with `--verify` the window is held against it. A candidate that shows nothing fails the check: there is
-/// nothing to hold the window against, and no part in it. The status is 0 when all of this holds.
+/// For the checks on splitting a picture into parts with `sd-cli`, the stand-in beside the editor
+/// or the real one as `--gen-cli` and `--gen-models` say: the parts view opens with the first slice
+/// as its picture, in a document of its own, and asks for a part of it, for the part inside a ring,
+/// and to take the thing away from it. What comes of the first two is taken, each a step, and
+/// undone; what comes of the third is the picture to cut from next, and goes. Each candidate is
+/// kept beside `shot`; the picture of the window is of the view with the first on show, and with
+/// `--verify` the window is held against it. A candidate that shows nothing fails the check: there
+/// is nothing to hold the window against, and no part in it. The status is 0 when all of this
+/// holds.
 async fn splitting(
     window: &WindowHandle<Editor>,
     shot: Option<&Path>,
@@ -1335,7 +1343,7 @@ async fn splitting(
         return fail(why, &mut code);
     }
     let Some(came) = window.update(cx, |editor, _, cx| what_it_holds(editor, cx)).ok().flatten() else {
-        return fail("the view or its frame is gone".to_owned(), &mut code);
+        return fail("the view or its picture is gone".to_owned(), &mut code);
     };
     if let Some(problem) = came.problem {
         // What a failed run left for looking into stays after the check does.
@@ -1400,7 +1408,7 @@ async fn splitting(
         return fail(why, &mut code);
     }
     let Some(came) = window.update(cx, |editor, _, cx| what_it_holds(editor, cx)).ok().flatten() else {
-        return fail("the view or its frame is gone".to_owned(), &mut code);
+        return fail("the view or its picture is gone".to_owned(), &mut code);
     };
     if let Some(problem) = came.problem {
         return fail(format!("asked for the part inside a ring: {problem}"), &mut code);
@@ -1425,7 +1433,7 @@ async fn splitting(
         return fail(why, &mut code);
     }
     let Some(came) = window.update(cx, |editor, _, cx| what_it_holds(editor, cx)).ok().flatten() else {
-        return fail("the view or its frame is gone".to_owned(), &mut code);
+        return fail("the view or its picture is gone".to_owned(), &mut code);
     };
     if let Some(problem) = came.problem {
         return fail(format!("asked to take the thing away: {problem}"), &mut code);
@@ -1596,7 +1604,7 @@ async fn splitting_online(
         return code;
     }
     let Some(came) = window.update(cx, |editor, _, cx| what_it_holds(editor, cx)).ok().flatten() else {
-        fail("the view or its frame is gone".to_owned(), &mut code);
+        fail("the view or its picture is gone".to_owned(), &mut code);
         return code;
     };
     if let Some(problem) = came.problem {
@@ -1655,7 +1663,7 @@ async fn splitting_online(
         return code;
     }
     let Some(came) = window.update(cx, |editor, _, cx| what_it_holds(editor, cx)).ok().flatten() else {
-        fail("the view or its frame is gone".to_owned(), &mut code);
+        fail("the view or its picture is gone".to_owned(), &mut code);
         return code;
     };
     if let Some(problem) = came.problem {
@@ -1699,7 +1707,7 @@ async fn splitting_online(
         return code;
     }
     let Some(came) = window.update(cx, |editor, _, cx| what_it_holds(editor, cx)).ok().flatten() else {
-        fail("the view or its frame is gone".to_owned(), &mut code);
+        fail("the view or its picture is gone".to_owned(), &mut code);
         return code;
     };
     if let Some(problem) = came.problem {

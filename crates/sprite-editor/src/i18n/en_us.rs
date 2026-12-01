@@ -519,4 +519,11 @@ pub const TABLE: &[(&str, &str)] = &[
     ("parts.again", "Again"),
     ("parts.cutting_from_answer", "Cutting from the erased picture now."),
     ("parts.back_to_source", "Back to the source"),
+    ("parts.pictures", "Pictures"),
+    ("parts.in_hand", "In hand: {name}"),
+    ("parts.add_file", "Add file…"),
+    ("parts.add_slice", "Pick slices…"),
+    ("parts.add_frame", "Add frame"),
+    ("parts.remove_picture", "Take this picture away"),
+    ("parts.no_pictures", "No picture yet. Add a file, or pick from the slices of the open sheet."),
 ];

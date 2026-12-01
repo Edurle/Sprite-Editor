@@ -1,5 +1,6 @@
-//! The column right of the canvas in the parts view: the stack of parts, the reading of it against the source,
-//! the region's tools, and what came of a move.
+//! The column right of the canvas in the parts view: the pictures the view holds, the stack of
+//! parts of the one in hand, the reading of it against the source, the region's tools, and what
+//! came of a move.
 
 use std::sync::Arc;
 
@@ -20,7 +21,8 @@ use sprite_core::SheetImage;
 use super::{Accept, Parts, RegionTool, chosen, clicked, clicked_value, left, to_parts};
 use crate::{i18n, panels::thumbs as small};
 
-/// The column, showing `parts`.
+/// The column, showing `parts`. With no picture in hand, only the pictures are spoken of: the
+/// stack, the reading, the region and what came are of a picture.
 pub fn view(parts: &mut Parts, window: &mut Window, cx: &mut Context<Parts>) -> AnyElement {
     let subtle = cx.theme().colors.fg_subtle;
     let mut column = v_stack().size_full().gap_3().p_3();
@@ -39,13 +41,20 @@ pub fn view(parts: &mut Parts, window: &mut Window, cx: &mut Context<Parts>) -> 
                 ),
         );
     }
+    let in_hand = parts.has_picture(cx);
     // Each boxed as it is made: a view borrows the context until it is an element of its own.
-    let stack = stack(parts, window, cx).into_any_element();
-    let reading = reading(parts, cx).into_any_element();
-    let region = region(parts, cx).into_any_element();
-    let came = came(parts, window, cx).into_any_element();
-    let scrolling = v_stack().size_full().gap_3().child(stack).child(reading).child(region).child(came);
+    let pictures = pictures(parts, window, cx).into_any_element();
+    let scrolling = if in_hand {
+        let stack = stack(parts, window, cx).into_any_element();
+        let reading = reading(parts, cx).into_any_element();
+        let region = region(parts, cx).into_any_element();
+        let came = came(parts, window, cx).into_any_element();
+        v_stack().size_full().gap_3().child(stack).child(reading).child(region).child(came)
+    } else {
+        v_stack().size_full()
+    };
     column
+        .child(pictures)
         .child(ScrollArea::new("parts-right-scroll").child(scrolling))
         .into_any_element()
 }
@@ -53,6 +62,102 @@ pub fn view(parts: &mut Parts, window: &mut Window, cx: &mut Context<Parts>) -> 
 /// A thing with its name on it for the checks, which find it in the window and press it.
 fn named(name: &'static str, thing: impl IntoElement) -> gpui::Div {
     div().debug_selector(move || name.into()).child(thing)
+}
+
+/// The pictures the view holds, each a small picture of itself: the one in hand is marked, and one
+/// is taken in hand by a click on it. Under them the ways a picture comes and the way one goes.
+/// With none, that is said.
+fn pictures(parts: &mut Parts, _window: &mut Window, cx: &mut Context<Parts>) -> AnyElement {
+    let theme = cx.theme();
+    let (mark, subtle) = (theme.colors.focus, theme.colors.fg_subtle);
+    let busy = parts.asking_now();
+    let count = parts.pictures_len(cx);
+    let in_hand = parts.frame();
+    let mut body = v_stack().gap_2().p_3();
+    if count == 0 {
+        body = body.child(named(
+            "parts-no-pictures",
+            Caption::new(i18n::text(cx, "parts.no_pictures")).text_color(subtle),
+        ));
+    } else {
+        let this = cx.entity();
+        let doc = parts.document().clone();
+        let mut row = h_stack().flex_wrap().gap_2();
+        for at in 0..count {
+            let (this, doc) = (this.clone(), doc.clone());
+            let picture = small::view(
+                0,
+                move |_, size, window, cx| {
+                    this.update(cx, |parts, cx| {
+                        let doc = doc.read(cx);
+                        parts.thumbs.get(doc, at, 0, size, window)
+                    })
+                },
+                cx,
+            );
+            let take = clicked_value(cx, |parts, at, cx| parts.take_picture(at, cx));
+            row = row.child(
+                div()
+                    .id(ElementId::from(("parts-picture", at)))
+                    .debug_selector(move || format!("parts-picture-{at}"))
+                    .rounded_sm()
+                    .border_2()
+                    .border_color(if at == in_hand { mark } else { gpui::transparent_black() })
+                    .child(picture)
+                    .on_click(move |event, window, cx| take(at, event, window, cx)),
+            );
+        }
+        let name = parts.picture_name(in_hand, cx).unwrap_or_default();
+        body = body.child(row).child(
+            Caption::new(i18n::text_with(cx, "parts.in_hand", &[("name", name.as_ref())]))
+                .text_color(subtle),
+        );
+    }
+    let add_file = clicked_in(cx, |parts, window, cx| parts.pick_file(window, cx));
+    let add_slice = clicked_in(cx, |parts, window, cx| parts.pick_slices(window, cx));
+    let add_frame = clicked(cx, |parts, cx| parts.add_frame(cx));
+    let remove = clicked(cx, |parts, cx| parts.remove_picture(parts.frame(), cx));
+    body = body
+        .child(named(
+            "parts-add-file",
+            Button::new("parts-add-file-button", i18n::text(cx, "parts.add_file"))
+                .icon(IconName::FolderOpen)
+                .size(ControlSize::Sm)
+                .full_width()
+                .disabled(busy)
+                .on_click(add_file),
+        ))
+        .child(named(
+            "parts-add-slice",
+            Button::new("parts-add-slice-button", i18n::text(cx, "parts.add_slice"))
+                .icon(IconName::LayoutGrid)
+                .size(ControlSize::Sm)
+                .full_width()
+                .disabled(busy || !parts.can_pick_slices(cx))
+                .on_click(add_slice),
+        ))
+        .child(named(
+            "parts-add-frame",
+            Button::new("parts-add-frame-button", i18n::text(cx, "parts.add_frame"))
+                .icon(IconName::Image)
+                .size(ControlSize::Sm)
+                .full_width()
+                .disabled(busy || !parts.can_add_frame(cx))
+                .on_click(add_frame),
+        ))
+        .child(named(
+            "parts-remove-picture",
+            Button::new("parts-remove-picture-button", i18n::text(cx, "parts.remove_picture"))
+                .icon(IconName::Trash2)
+                .size(ControlSize::Sm)
+                .full_width()
+                .disabled(busy || count == 0)
+                .on_click(remove),
+        ));
+    Panel::new(i18n::text(cx, "parts.pictures"))
+        .flex_none()
+        .child(body)
+        .into_any_element()
 }
 
 /// The stack of parts: the topmost first, the source fixed at the bottom; each with a small picture of what it
