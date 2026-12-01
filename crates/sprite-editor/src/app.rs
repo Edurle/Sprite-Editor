@@ -4649,9 +4649,7 @@ impl Editor {
     }
 
     fn split_action(&mut self, _: &Split, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(error) = self.open_parts(window, cx) {
-            self.toast(format!("{error:#}").into(), cx);
-        }
+        self.toggle_parts(window, cx);
     }
 
     /// The columns between the toolbar and the status bar.

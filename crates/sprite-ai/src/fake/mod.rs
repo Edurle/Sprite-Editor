@@ -51,6 +51,18 @@ impl Reply {
     }
 }
 
+/// The picture a request carries, at the JSON `pointer` in its body, read back out of its data address; for
+/// whoever holds what was asked and wants to see what the service was shown.
+pub fn shown_in(request: &Value, pointer: &str) -> SheetImage {
+    let address = request
+        .pointer(pointer)
+        .and_then(|value| value.as_str())
+        .expect("a picture in the request");
+    let bytes = crate::backend::online::from_base64(address.trim_start_matches("data:image/png;base64,"))
+        .expect("the picture as base64");
+    SheetImage::from_png(&bytes).expect("the picture as a PNG")
+}
+
 /// A picture `w x h` of one colour.
 pub fn flat(w: i32, h: i32, bgra: [u8; 4]) -> SheetImage {
     let mut image = SheetImage::new(w, h);

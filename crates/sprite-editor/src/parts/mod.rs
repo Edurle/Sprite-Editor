@@ -45,7 +45,7 @@ const OFF: u8 = 40;
 /// Under what alpha a pixel of a part shows nothing.
 const CLEAR_UNDER: u8 = 8;
 
-/// How wide the ring about a region is, in pixels of the picture sent.
+/// How wide the ring about a region is, in pixels of the picture sent, at most.
 const RING: i32 = 6;
 
 /// The seed asked of a model that takes one: the same each time, so that asking again makes the same.
@@ -124,7 +124,7 @@ impl Move {
 
     /// Whether the thing's name is what the move says.
     pub const fn wants_thing(self) -> bool {
-        matches!(self, Move::Keep | Move::Body | Move::Circle | Move::Erase | Move::Batch)
+        matches!(self, Move::Keep | Move::Body | Move::Circle | Move::Erase)
     }
 
     /// All the moves, in the order the list has them.
@@ -303,6 +303,8 @@ pub struct Parts {
     working: Option<Arc<SheetImage>>,
     /// The stack as it shows, without the region over it; made again when the frame or what is shown changes.
     base: Option<Arc<SheetImage>>,
+    /// What the canvas is to show: the base with the region, and what is being drawn, over it.
+    over: Option<Arc<SheetImage>>,
     reading: parts::Reading,
     /// The region, and what draws it.
     region: mask::Mask,
@@ -427,6 +429,7 @@ impl Parts {
             source: Arc::new(SheetImage::new(0, 0)),
             working: None,
             base: None,
+            over: None,
             reading: parts::Reading::default(),
             region: mask::Mask::new(0, 0),
             tool: RegionTool::Brush,
@@ -534,15 +537,29 @@ impl Parts {
         self.go(cx);
     }
 
-    /// Opens the dialog for a folder, and writes every part there as its own picture, on a thread of its own:
-    /// the parts are the frame's layers over the source, each as large as the source, called by its number in
-    /// the stack and its name.
-    pub fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Says where `sd-cli` is; the models of this machine can be asked from now on. Kept as the settings have it.
+    pub fn set_cli(&mut self, cli: PathBuf, cx: &mut Context<Self>) {
+        self.generator.cli = Some(cli);
+        if self.generator.profiles.is_empty() {
+            // Nothing was ever said: one profile to say it in, as the generating view has it.
+            self.generator.profiles.push(crate::settings::Profile {
+                name: i18n::text(cx, "gen.profile_first").to_string(),
+                ..Default::default()
+            });
+        }
+        self.catalogue_again();
+        if let Some(editor) = self.editor.upgrade() {
+            let generator = self.generator.clone();
+            editor.update(cx, |editor, cx| editor.generator_kept(generator, cx));
+        }
+        cx.notify();
+    }
+
+    /// What the parts are written as, one a part: the size of the pictures, and each part's file name and
+    /// pixels. Nothing when the frame is gone or has no part.
+    pub fn export_plan(&self, cx: &App) -> Option<((i32, i32), Vec<(String, Vec<u8>)>)> {
         let doc = self.doc.read(cx);
-        let Some(shown) = doc.frames.get(self.frame) else {
-            return;
-        };
-        let (w, h) = (shown.w, shown.h);
+        let shown = doc.frames.get(self.frame)?;
         let plan: Vec<(String, Vec<u8>)> = shown
             .layers
             .iter()
@@ -550,9 +567,16 @@ impl Parts {
             .skip(1)
             .map(|(at, layer)| (parts::export_name(at - 1, layer.name.as_deref()), layer.bgra.clone()))
             .collect();
-        if plan.is_empty() {
+        (!plan.is_empty()).then_some(((shown.w, shown.h), plan))
+    }
+
+    /// Opens the dialog for a folder, and writes every part there as its own picture, on a thread of its own:
+    /// the parts are the frame's layers over the source, each as large as the source, called by its number in
+    /// the stack and its name.
+    pub fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(((w, h), plan)) = self.export_plan(cx) else {
             return;
-        }
+        };
         let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
             directories: true,
@@ -677,7 +701,7 @@ impl Parts {
     }
 
     /// Calls the layer in hand what the field says. One step.
-    fn rename(&mut self, cx: &mut Context<Self>) {
+    pub fn rename(&mut self, cx: &mut Context<Self>) {
         let Some(at) = self.hand else {
             return;
         };
@@ -802,20 +826,17 @@ impl Parts {
                     parts::stacked_rows(&rows, w, h)
                 }
                 None => {
+                    // The parts over the source, as the frame shows them with the hidden ones left out; with the
+                    // shadow on, the source under them is a shadow, and what the parts leave shows less.
                     let layers = self.shown_layers(cx);
                     let rows: Vec<&SheetImage> = layers.iter().collect();
                     if self.difference {
                         parts::difference(&rows, &self.source, OFF)
-                    } else if layers.is_empty() {
-                        if self.shadow { (*self.source).clone() } else { SheetImage::new(w, h) }
                     } else {
-                        let stack = parts::stacked(&rows);
-                        if self.shadow {
-                            let faint = parts::faded(&self.source, 128);
-                            parts::stacked_rows(&[faint.bgra.as_slice(), stack.bgra.as_slice()], w, h)
-                        } else {
-                            stack
-                        }
+                        let ground = if self.shadow { parts::faded(&self.source, 128) } else { (*self.source).clone() };
+                        let mut all: Vec<&[u8]> = vec![ground.bgra.as_slice()];
+                        all.extend(layers.iter().map(|layer| layer.bgra.as_slice()));
+                        parts::stacked_rows(&all, w, h)
                     }
                 }
             };
@@ -824,10 +845,8 @@ impl Parts {
         let base = self.base.clone().expect("made just above");
         // What is being drawn shows as it would stand, over the region as it stands.
         let preview = self.preview();
-        let over = Arc::new(parts::shaded(&base, &preview, TINT));
-        if let Some(editor) = self.editor.upgrade() {
-            editor.update(cx, |editor, cx| editor.parts_hold(over, cx));
-        }
+        self.over = Some(Arc::new(parts::shaded(&base, &preview, TINT)));
+        self.hold(cx);
     }
 
     /// What the stack comes to against the source, as it stands.
@@ -871,7 +890,18 @@ impl Parts {
 
     /// What the canvas shows over what it showed before the view was opened, when something does.
     pub fn over(&self) -> Option<Arc<SheetImage>> {
-        self.base.as_ref().map(|base| Arc::new(parts::shaded(base, &self.region, TINT)))
+        self.over.clone()
+    }
+
+    /// Hands the canvas what is to show. Deferred: the view is made inside the editor's own update, and the
+    /// editor is not updated again from within it.
+    fn hold(&mut self, cx: &mut Context<Self>) {
+        let (over, editor) = (self.over.clone(), self.editor.clone());
+        cx.defer(move |cx| {
+            if let (Some(over), Some(editor)) = (over, editor.upgrade()) {
+                editor.update(cx, |editor, cx| editor.parts_hold(over, cx));
+            }
+        });
     }
 
     /// Takes the tool in hand.
@@ -890,10 +920,22 @@ impl Parts {
             Draw::Down { erase, .. } | Draw::Move { erase, .. } | Draw::Up { erase, .. } => erase,
         };
         // The eraser takes away where the brush adds; the right button turns whichever way round.
-        let add = ((self.tool != RegionTool::Eraser) != self.adding) != erase;
+        let add = (self.adding != (self.tool == RegionTool::Eraser)) != erase;
         match what {
             Draw::Down { at, .. } => match self.tool {
-                RegionTool::Wand => self.take_in(mask::alike(&self.cutting_from(), at, self.tolerance), add, cx),
+                RegionTool::Wand => {
+                    // The pixels of the layer in hand, else of the stack as it shows: a hole is clear in the layer.
+                    let picture = self
+                        .hand
+                        .and_then(|at| self.doc.read(cx).layer(self.frame, at))
+                        .map(|layer| {
+                            SheetImage::from_bgra(self.source.w, self.source.h, layer.bgra.clone())
+                                .expect("a layer is its frame's size")
+                        })
+                        .or_else(|| self.base.as_ref().map(|base| (**base).clone()))
+                        .unwrap_or_else(|| (*self.source).clone());
+                    self.take_in(mask::alike(&picture, at, self.tolerance), add, cx)
+                }
                 RegionTool::Polygon => {
                     // A click on the first corner closes the polygon; any other adds a corner.
                     if self.polygon.len() >= 3
@@ -1272,11 +1314,16 @@ impl Parts {
         );
         self.catalog = catalog;
         self.faults = faults;
-        if self.model().is_none() {
+        // A model asked of that is gone gives way to the first that can be asked now, else to the first there is;
+        // and so does one that cannot be asked now, while another can.
+        let askable = |model: &&sprite_ai::Model| self.asks_of(model) && self.catalog.missing(model).is_none();
+        let model = self.catalog.model(&self.model_id);
+        let gone = model.is_none_or(|model| !self.asks_of(model) || self.catalog.missing(model).is_some());
+        if gone {
             self.model_id = self
                 .catalog
                 .models()
-                .find(|model| self.asks_of(model) && self.catalog.missing(model).is_none())
+                .find(|model| askable(&model))
                 .or_else(|| self.catalog.models().next())
                 .map_or_else(String::new, |model| model.id.clone());
             self.values.clear();
@@ -1526,7 +1573,15 @@ impl Parts {
     fn filled(&self, sentence: &str, thing: &str, cx: &App) -> String {
         let said = |input: &Entity<TextInput>| input.read(cx).text().trim().to_owned();
         let (remove, behind, into) = (said(&self.remove), said(&self.behind), said(&self.into));
+        // A sentence that asks for a thing not said is left out whole: "Remove ." says nothing. The thing is
+        // never left out: it is what the move is about, and the view says so when it is not said.
+        let said = |part: &str| {
+            !(remove.is_empty() && part.contains("{remove}")) && !(behind.is_empty() && part.contains("{behind}"))
+        };
         sentence
+            .split_inclusive(". ")
+            .filter(|part| said(part))
+            .collect::<String>()
             .replace("{thing}", thing)
             .replace("{remove}", &remove)
             .replace("{behind}", &behind)
@@ -1560,6 +1615,12 @@ impl Parts {
             .collect()
     }
 
+    /// How wide the ring about a region is drawn, in pixels of the picture: six, and a quarter of the picture's
+    /// short side at most, so that a small picture keeps an inside to take.
+    pub fn ring(&self) -> i32 {
+        RING.min((self.source.w.min(self.source.h) / 4).max(1))
+    }
+
     /// How many askings the move in hand takes.
     pub fn askings(&self, cx: &App) -> usize {
         match self.moving {
@@ -1575,7 +1636,10 @@ impl Parts {
         let Some(model) = self.model() else {
             return Err(i18n::text(cx, "ai.no_model"));
         };
-        let prompt = self.prompt.read(cx).text().trim().to_owned();
+        // The prompt as typed, unless the thing is filled in where the sentence has its place: the batch's
+        // lines each fill it, and the sentence is taken whole for them.
+        let typed = self.prompt.read(cx).text().trim().to_owned();
+        let prompt = if typed.contains("{thing}") || thing.is_empty() { typed } else { self.sentence() };
         let size = (self.source.w, self.source.h);
         let mut params = serde_json::Map::new();
         if model.is_local() {
@@ -1630,7 +1694,7 @@ impl Parts {
             Move::Circle => {
                 params.insert(param::REGION_WAY.to_owned(), "paint".into());
                 params.insert(param::CUE_STYLE.to_owned(), "outline".into());
-                params.insert(param::CUE_WIDTH.to_owned(), serde_json::json!(RING));
+                params.insert(param::CUE_WIDTH.to_owned(), serde_json::json!(self.ring()));
                 (vec![Input::Base((*from).clone())], Some(region), true)
             }
             Move::Erase => {
@@ -1872,7 +1936,7 @@ impl Parts {
                         Move::Decompose => pieces.extend(laid_lowest(layers)),
                         // Only what is inside the ring's inside is the part: the rest is the picture shown.
                         Move::Circle => {
-                            let kept = self.region.eroded(RING / 2 + 1);
+                            let kept = self.region.eroded(self.ring() / 2 + 1);
                             pieces.extend(pictures.into_iter().map(|picture| Piece {
                                 name: None,
                                 image: Arc::new(parts::keep(&picture.image, &kept)),

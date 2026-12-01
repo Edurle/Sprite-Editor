@@ -777,7 +777,10 @@ impl Canvas {
             .is_some_and(|image| (image.w, image.h) == size);
         self.hover = None;
         self.hover_slice = None;
-        self.press = None;
+        // A press the view draws with goes on: the picture changes under it as the view draws, stroke by stroke.
+        if !matches!(self.press, Some(Press::Drawn { .. })) {
+            self.press = None;
+        }
         self.image = Some(picture);
         if !same {
             self.place = Some(Start::Fit);
@@ -1658,9 +1661,9 @@ impl Canvas {
             _ if self.options.locked => Some(Press::Pan { last: at }),
             // A picture the view draws on: where the press is, is told to the view.
             _ if self.options.drawn => self.sheet_pixel_near(at).map(|at| {
-                cx.emit(CanvasEvent::Draw(Draw::Down { at, erase: false }));
-                Press::Drawn { erase: false }
-            }),
+                    cx.emit(CanvasEvent::Draw(Draw::Down { at, erase: false }));
+                    Press::Drawn { erase: false }
+                }),
             // While a picture is over the frame only the selection works: the eyedropper reads nothing off it.
             _ if self.over.is_some() && self.options.tool != Tool::Marquee => None,
             Tool::Eyedropper => Some(Press::Pick { key: false }),

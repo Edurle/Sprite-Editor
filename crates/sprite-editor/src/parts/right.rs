@@ -206,14 +206,14 @@ fn reading(parts: &mut Parts, cx: &mut Context<Parts>) -> AnyElement {
         ],
     );
     let mut body = v_stack().gap_1().p_3().child(Caption::new(whole).text_color(subtle));
-    let count = parts.layers_len(cx);
-    for (shown, at) in (1..count).rev().filter(|at| parts.shows(*at)).zip(0..) {
-        let _ = shown;
+    // The layers showing, the topmost first; each is read by its place among them, the lowest first.
+    let showing: Vec<usize> = (1..parts.layers_len(cx)).filter(|at| parts.shows(*at)).collect();
+    for (place, &at) in showing.iter().enumerate().rev() {
         let name: SharedString = parts
             .layer(cx, at)
             .and_then(|layer| layer.name)
             .map_or_else(|| i18n::text(cx, "parts.unnamed"), |name| name.into());
-        let off = reading.over.get(at - 1).copied().unwrap_or(0);
+        let off = reading.over.get(place).copied().unwrap_or(0);
         let line = i18n::text_with(cx, "parts.reading_layer", &[("name", &name), ("n", &off.to_string())]);
         body = body.child(Caption::new(line).text_color(subtle));
     }
