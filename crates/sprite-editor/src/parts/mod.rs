@@ -4,7 +4,8 @@
 //! show there, and stays here. The editor only says whether the view is open and hands the canvas
 //! what is to show; the region is drawn here from what the canvas tells of the pointer, the stack
 //! is the picture in hand's layers, and what is asked of a model is asked through the model layer,
-//! one move at a time.
+//! one move at a time. The pictures and their parts are kept in a project file, the editor's own
+//! format, and read back from one.
 
 pub mod left;
 pub mod right;
@@ -12,7 +13,7 @@ pub(crate) mod thumbs;
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -20,9 +21,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ely_core::forms::{InputEvent, TextInput};
+use ely_core::{feedback::Toast, forms::{InputEvent, TextInput}, primitives::Severity};
+use anyhow::Context as _;
 use gpui::{AnyElement, App, AppContext, ClickEvent, Context, Entity, SharedString, Task, WeakEntity, Window};
-use sprite_core::{Document, SheetImage, frame::{Frame, Layer}, mask, paint, parts, rect::Rect};
+use sprite_core::{
+    Document, ExportOptions, SheetImage,
+    export,
+    frame::{Frame, Layer},
+    mask,
+    paint,
+    parts,
+    project,
+    rect::Rect,
+};
 use sprite_ai::{
     Cancel, Event, Input, Job, Kind as Blame, LayerPiece, Outcome, Stage,
     job::{Task as Doing, param},
@@ -34,6 +45,7 @@ use crate::{
     i18n,
     panels::pick::{Picked, Picker},
     settings::{Generator, Source},
+    slice::sheet_names,
     studio,
 };
 
@@ -366,6 +378,10 @@ pub struct Parts {
     pub(super) note: Option<SharedString>,
     pub(super) notes: Vec<String>,
     failed: Option<PathBuf>,
+    /// The file the pictures were last kept in, or opened from; `None` until either.
+    file: Option<PathBuf>,
+    /// The writing of a file under way; nothing more is written while one is.
+    writing: Option<Task<()>>,
     root: PathBuf,
     // What the editor has to give, as it stood when it last said it changed: the editor cannot be
     // read back while the window is drawn, which is when the view asks.
@@ -493,6 +509,8 @@ impl Parts {
             note: None,
             notes: Vec::new(),
             failed: None,
+            file: None,
+            writing: None,
             root: std::env::temp_dir().join("sprite-editor"),
             sheet: None,
             frame_on_show: None,
@@ -539,6 +557,17 @@ impl Parts {
     /// What the picture at `at` is called; `None` when there is no such picture.
     pub fn picture_name(&self, at: usize, cx: &App) -> Option<SharedString> {
         self.doc.read(cx).frames.get(at).map(|frame| frame.name.clone().into())
+    }
+
+    /// Whether the view's document stands otherwise than when its file was last written or read;
+    /// the caption of the picture in hand says so.
+    pub fn unsaved(&self, cx: &App) -> bool {
+        self.doc.read(cx).unsaved()
+    }
+
+    /// The file the pictures were last kept in, or opened from; `None` until either.
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
     }
 
     /// Adds `pictures`, each called as it is given, as pictures of their own: the batch is one
@@ -735,6 +764,242 @@ impl Parts {
             Err(error) => self.problem = Some(format!("{error:#}").into()),
         }
         cx.notify();
+    }
+
+    // The file.
+
+    /// Saves the pictures and their parts where they were last kept, or opened from; where a
+    /// place is chosen now, when never.
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.file.clone() {
+            Some(path) => self.saved_to(path, cx),
+            None => self.save_as(window, cx),
+        }
+    }
+
+    /// Asks where to keep the pictures and their parts, and writes them there.
+    pub fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_picture(cx) {
+            return;
+        }
+        let kept = self.file.clone();
+        let folder = kept
+            .as_ref()
+            .and_then(|file| file.parent().map(Path::to_path_buf))
+            .or_else(|| {
+                self.editor
+                    .upgrade()
+                    .and_then(|editor| editor.read(cx).last_dir().map(Path::to_path_buf))
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        // Kept before, under the same name as then; never, under the first picture's name, as the
+        // editor keeps a sheet under its own.
+        let suggested = match kept.as_ref().and_then(|file| file.file_name()) {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => {
+                let stem = self
+                    .picture_name(0, cx)
+                    .filter(|name| !name.is_empty())
+                    .map_or_else(|| "parts".to_owned(), |name| name.to_string());
+                format!("{stem}.{}", project::EXTENSION)
+            }
+        };
+        let prompt = cx.prompt_for_new_path(&folder, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match prompt.await {
+                Ok(Ok(Some(mut path))) => {
+                    // A name with no extension gets the project's own.
+                    if path.extension().is_none() {
+                        path.set_extension(project::EXTENSION);
+                    }
+                    Some(path)
+                }
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    log::error!("parts: the file dialog failed: {error:#}");
+                    None
+                }
+                Err(error) => {
+                    log::error!("parts: the file dialog was dropped: {error}");
+                    None
+                }
+            };
+            if let Some(path) = picked {
+                let _ = this.update(cx, |parts, cx| parts.saved_to(path, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Writes the pictures and their parts to `path` as a project file, on a thread of its own:
+    /// each picture a frame of the view's document, the picture its lowest layer and the parts
+    /// the layers over it, and the picture in hand what the file says was on show. When it is
+    /// written the document stands as saved, the file is the one to save to again, and it is
+    /// said of; a writing that fails is said of in the view. Why nothing could be written, when
+    /// no picture is in hand.
+    pub fn save_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.has_picture(cx), "there is no picture in hand to keep in a file");
+        // Nothing is written while something else is being written.
+        if self.writing.is_some() {
+            return Ok(());
+        }
+        // Where the document stands in its steps as the copy is taken is the place it is saved
+        // at, whatever is done to it while the file is written.
+        let (place, plan) = {
+            self.doc.update(cx, |doc, _| doc.settle());
+            let doc = self.doc.read(cx);
+            (doc.standing(), self.plan(doc, &path))
+        };
+        let written = path.clone();
+        let writer = cx.background_spawn(async move { project::write(&plan, &written) });
+        self.writing = Some(cx.spawn(async move |this, cx| {
+            let written = writer.await;
+            let _ = this.update(cx, |parts, cx| parts.saved(written, place, path, cx));
+        }));
+        cx.notify();
+        Ok(())
+    }
+
+    /// The view's document as a project file's writer takes it, called after `path` as a sheet
+    /// is after its own file, with the picture in hand as what was on show.
+    fn plan(&self, doc: &Document, path: &Path) -> project::Plan {
+        let (file, stem) = sheet_names(path);
+        let name = export::SheetName { file: &file, stem: &stem };
+        project::Plan::of(doc, name, &ExportOptions::default())
+            .showing(project::View {
+                show: project::Shown::Frame { frame: self.frame },
+                list: project::Listing::Frames,
+                ..project::View::default()
+            })
+    }
+
+    /// Writes to `path` as [`Self::save_to`] does; why nothing was, when nothing was, is said
+    /// in the view.
+    fn saved_to(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Err(error) = self.save_to(path, cx) {
+            self.problem = Some(format!("{error:#}").into());
+            cx.notify();
+        }
+    }
+
+    /// A writing came to its end: the document stands as saved where it stood when the copy was
+    /// taken, the file is the one to save to again, and the keeping is said of in a toast.
+    fn saved(
+        &mut self,
+        written: anyhow::Result<usize>,
+        place: u64,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.writing = None;
+        match written {
+            Ok(bytes) => {
+                log::info!("parts: {bytes} bytes written to {}", path.display());
+                self.file = Some(path.clone());
+                self.doc.update(cx, |doc, cx| {
+                    doc.saved_at(place);
+                    cx.notify();
+                });
+                self.problem = None;
+                let path = path.display().to_string();
+                let said = i18n::text_with(cx, "parts.saved_to", &[("path", &path)]);
+                self.toast(said, Severity::Success, cx);
+            }
+            Err(error) => {
+                log::error!("parts: {error:#}");
+                let why = format!("{error:#}");
+                self.problem = Some(i18n::text_with(cx, "parts.not_written", &[("message", &why)]));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens the file dialog for a project file, and opens what it picks; cancelled, nothing.
+    pub fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(i18n::text(cx, "parts.open")),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match prompt.await {
+                Ok(Ok(Some(paths))) => paths,
+                _ => Vec::new(),
+            };
+            if let Some(path) = picked.into_iter().find(|path| path.is_file()) {
+                let _ = this.update(cx, |parts, cx| parts.open_file(path, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Reads the project file at `path` on a thread of its own, and its pictures and their
+    /// parts become the view's whole, the picture it says was in hand in hand. Nothing of what
+    /// stood is left to step back to: opening a file is no step, as the editor's is none. A file
+    /// that is no project file, or that cannot be read, is said of, and nothing changes. Nothing
+    /// while a model is being asked.
+    pub fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.asking.is_some() {
+            return;
+        }
+        let reading = cx.background_spawn({
+            let path = path.clone();
+            async move { project_in(&path) }
+        });
+        cx.spawn(async move |this, cx| {
+            let read = reading.await;
+            let _ = this.update(cx, |parts, cx| parts.opened(read, path, cx));
+        })
+        .detach();
+    }
+
+    /// A file was read: its project is the view's document now, as it stood when it was
+    /// written, with the picture it says was on show in hand and the rest as
+    /// [`Self::take_picture`] leaves it; or why it is none, said in the view.
+    fn opened(
+        &mut self,
+        read: anyhow::Result<Option<project::Opened>>,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        match read {
+            Ok(Some(opened)) => {
+                log::info!("parts: opened {}", path.display());
+                let in_hand = match opened.view.show {
+                    project::Shown::Frame { frame } => frame,
+                    _ => 0,
+                };
+                self.doc.update(cx, |doc, cx| {
+                    *doc = opened.document;
+                    cx.notify();
+                });
+                self.file = Some(path);
+                self.problem = None;
+                self.take_picture(in_hand, cx);
+            }
+            Ok(None) => {
+                let name = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                self.problem = Some(i18n::text_with(cx, "parts.not_a_file", &[("name", &name)]));
+            }
+            Err(error) => {
+                log::error!("parts: open: {error:#}");
+                self.problem = Some(format!("{error:#}").into());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Says `said` of the view in a toast of the editor's, as the editor says of a keeping of
+    /// its own.
+    fn toast(&mut self, said: SharedString, severity: Severity, cx: &mut Context<Self>) {
+        let toaster = self.editor.upgrade().map(|editor| editor.read(cx).toaster().clone());
+        if let Some(toaster) = toaster {
+            toaster.update(cx, |toaster, cx| toaster.push(Toast::new(said).severity(severity), cx));
+        }
     }
 
     /// The editor changed: what it has to give is kept as it stands, its document and the frame on
@@ -2608,6 +2873,16 @@ fn loaded(path: PathBuf) -> anyhow::Result<(String, Arc<SheetImage>)> {
         .file_stem()
         .map_or_else(|| path.display().to_string(), |stem| stem.to_string_lossy().into_owned());
     Ok((name, Arc::new(SheetImage::load(&path)?)))
+}
+
+/// The project in the file at `path`: `None` when the file is no project file at all, told by
+/// its first bytes as the editor tells one; and why it could not be read, when it could not.
+fn project_in(path: &Path) -> anyhow::Result<Option<project::Opened>> {
+    let bytes = std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    if !project::is_project(&bytes) {
+        return Ok(None);
+    }
+    project::read(&bytes).map(Some)
 }
 
 /// The region of the polygon whose corners are `points`, over the picture `whole`.

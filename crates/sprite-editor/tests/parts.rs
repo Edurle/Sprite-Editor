@@ -1,7 +1,8 @@
 //! The parts view with a window behind it, and a stand-in for `sd-cli` that runs as a real process, and a
 //! stand-in for the services on this machine: opened over a picture of its own in a document of its own, the
 //! region drawn from the pointer, the stack changed one step at a time, and every move asked and taken; the
-//! editor's document none the more for any of it.
+//! pictures kept in a project file and opened back from one, in the view or in the editor; and the
+//! editor's document none the more for any of it but when it opens one.
 
 use std::{
     path::{Path, PathBuf},
@@ -9,14 +10,15 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use ely_core::primitives::Severity;
 use gpui::{
     Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
 };
 use serde_json::json;
 use sprite_ai::fake::{Reply, server::Server};
-use sprite_core::{Mask, Rect, SheetImage};
+use sprite_core::{Mask, Rect, SheetImage, project};
 use sprite_editor::{
-    app::Editor,
+    app::{Editor, Opened},
     args::Args,
     canvas::Canvas,
     i18n,
@@ -193,6 +195,11 @@ fn first_slice(editor: &Entity<Editor>, parts: &Entity<Parts>, cx: &mut VisualTe
 /// What the view says for a key of its words.
 fn said(cx: &VisualTestContext, key: &str) -> String {
     cx.read(|cx| i18n::text(cx, key)).to_string()
+}
+
+/// What the view says for a key of its words, each place filled.
+fn said_with(cx: &VisualTestContext, key: &str, args: &[(&str, &str)]) -> String {
+    cx.read(|cx| i18n::text_with(cx, key, args)).to_string()
 }
 
 /// How many frames the editor's document holds.
@@ -1463,4 +1470,246 @@ fn a_layer_in_hand_is_carried_up_and_down_and_goes_into_the_one_under_it_each_on
     cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
     cx.run_until_parked();
     assert_eq!(names(cx), vec![None, Some("blue".to_owned()), Some("red".to_owned())], "one step");
+}
+
+/// The pictures of the view as the editor's document would hold them: each frame's name, and
+/// the name and pixels of each of its layers, the lowest first.
+fn frames_of(doc: &sprite_core::Document) -> Vec<(String, Vec<(Option<String>, Vec<u8>)>)> {
+    doc.frames
+        .iter()
+        .map(|frame| {
+            (
+                frame.name.clone(),
+                frame.layers.iter().map(|layer| (layer.name.clone(), layer.bgra.clone())).collect(),
+            )
+        })
+        .collect()
+}
+
+/// An editor with the parts view over the sheet of [`slices_open`], a second picture of a file in
+/// the view, and a part over the first called "法杖": the editor, the view, the first picture's
+/// pixels as they were with no part over them, and the file the second picture came from.
+fn two_pictures<'a>(
+    cx: &'a mut TestAppContext,
+) -> (Entity<Editor>, Entity<Parts>, &'a mut VisualTestContext, Vec<u8>, PathBuf) {
+    let (editor, cx) = slices_open(cx, "parts.png", 8.0);
+    let parts = view(&editor, cx);
+    let file = one_frame("added.png", 12, 9);
+    parts.update(cx, |parts, cx| parts.add_file(file.clone(), cx));
+    cx.run_until_parked();
+    assert_eq!(held(&parts, cx), (2, 1));
+    // A part over the first, and named.
+    parts.update(cx, |parts, cx| parts.take_picture(0, cx));
+    let picture = layers(&parts, cx)[0].1.clone();
+    red_over(&parts, cx);
+    parts.update(cx, |parts, cx| parts.take_in_hand(Some(1), cx));
+    let name = parts.read_with(cx, |parts, _| parts.name_input().clone());
+    name.update(cx, |input, cx| input.set_text("法杖".to_owned(), cx));
+    cx.run_until_parked();
+    parts.update(cx, |parts, cx| parts.rename(cx));
+    assert_eq!(
+        layers(&parts, cx).iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
+        vec![None, Some("法杖".to_owned())]
+    );
+    (editor, parts, cx, picture, file)
+}
+
+/// The toasts on show, each as what it says and how much it matters.
+fn said_of(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<(String, Option<Severity>)> {
+    let toaster = editor.read_with(cx, |editor, _| editor.toaster().clone());
+    toaster
+        .read_with(cx, |toaster, _| toaster.shown())
+        .into_iter()
+        .map(|(said, severity)| (said.to_string(), severity))
+        .collect()
+}
+
+#[gpui::test]
+fn a_picture_and_its_parts_are_saved_as_a_file_and_opened_back(cx: &mut TestAppContext) {
+    let (editor, parts, cx, picture, file) = two_pictures(cx);
+    let unsaved = |cx: &mut VisualTestContext| parts.read_with(cx, |parts, cx| parts.unsaved(cx));
+    let kept_file = |cx: &mut VisualTestContext| {
+        parts.read_with(cx, |parts, _| parts.file().map(Path::to_path_buf))
+    };
+    assert!(unsaved(cx), "nothing was kept yet: the caption says so");
+    assert_eq!(kept_file(cx), None, "and no file is known");
+    // Kept: the file is a project file, the caption is plain again, the file is the one to save to
+    // again, and the keeping is said of.
+    let path = scratch("parts.sprite");
+    parts.update(cx, |parts, cx| parts.save_to(path.clone(), cx).expect("a picture in hand"));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    let bytes = std::fs::read(&path).expect("written");
+    assert!(project::is_project(&bytes), "a project file, as the editor's own are");
+    assert!(!unsaved(cx), "kept: the caption is plain again");
+    assert_eq!(kept_file(cx), Some(path.clone()));
+    assert_eq!(
+        said_of(&editor, cx),
+        vec![(
+            said_with(cx, "parts.saved_to", &[("path", &path.display().to_string())]),
+            Some(Severity::Success)
+        )],
+        "said of as a keeping"
+    );
+    // A writing that fails is said of in the view, and is no file to save to again.
+    let nowhere = scratch("nowhere/parts.sprite");
+    parts.update(cx, |parts, cx| parts.save_to(nowhere.clone(), cx).expect("a picture in hand"));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    let problem = parts.read_with(cx, |parts, _| parts.problem()).expect("said of");
+    let not_written = said_with(cx, "parts.not_written", &[("message", "")]);
+    assert!(problem.starts_with(&not_written), "{problem}");
+    assert_eq!(kept_file(cx), Some(path.clone()));
+    assert!(!nowhere.exists());
+    // All the pictures taken away: nothing in hand, and nothing to keep.
+    parts.update(cx, |parts, cx| parts.remove_picture(0, cx));
+    parts.update(cx, |parts, cx| parts.remove_picture(0, cx));
+    assert_eq!(held(&parts, cx), (0, 0));
+    let nothing = scratch("nothing.sprite");
+    assert!(
+        parts.update(cx, |parts, cx| parts.save_to(nothing.clone(), cx)).is_err(),
+        "nothing in hand, nothing to keep"
+    );
+    assert!(!nothing.exists());
+    // Opened back: the two pictures with their names, the first with its part as it was kept,
+    // called as it was, the picture's pixels to the byte under it; in hand, as the file says was
+    // on show; and nothing unsaved, nor to step back to.
+    parts.update(cx, |parts, cx| parts.open_file(path.clone(), cx));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(held(&parts, cx), (2, 0));
+    let names: Vec<_> = (0..2).map(|at| name(&parts, at, cx)).collect();
+    assert_eq!(names, ["Slice 1", "added"].map(|name| Some(name.to_owned())));
+    let opened = layers(&parts, cx);
+    let called: Vec<_> = opened.iter().map(|(name, _)| name.clone()).collect();
+    assert_eq!(called, vec![None, Some("法杖".to_owned())]);
+    assert_eq!(opened[0].1, picture, "the picture's pixels, to the byte");
+    assert_eq!(kept_file(cx), Some(path.clone()));
+    assert!(!unsaved(cx), "as it was kept");
+    assert!(!parts.read_with(cx, |parts, cx| parts.can_undo(cx)), "opening is no step");
+    let shown = shown(&editor, cx);
+    assert_eq!((shown.w, shown.h), (10, 8), "the picture in hand is held on the canvas");
+    // A picture's file is no parts file: the button asks for one, and the file picked is said of;
+    // nothing changes.
+    draw(cx);
+    assert!(
+        cx.debug_bounds("parts-save").is_some() && cx.debug_bounds("parts-open").is_some(),
+        "the buttons are in the column"
+    );
+    assert!(!cx.did_prompt_for_paths());
+    press(cx, "parts-open");
+    assert!(cx.did_prompt_for_paths(), "asked for a file");
+    cx.cx.simulate_path_prompt_response(|_| Some(vec![file.clone()]));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(
+        parts.read_with(cx, |parts, _| parts.problem()),
+        Some(said_with(cx, "parts.not_a_file", &[("name", "added.png")]).into())
+    );
+    assert_eq!(held(&parts, cx), (2, 0));
+    assert_eq!(layers(&parts, cx), opened);
+    // An edit, and the caption says unsaved again; the button keeps where it was kept, with no
+    // dialog asked, and it is plain again.
+    blue_over(&parts, cx);
+    assert!(unsaved(cx), "an edit: unsaved again");
+    assert!(!cx.did_prompt_for_new_path());
+    press(cx, "parts-save");
+    assert!(!cx.did_prompt_for_new_path(), "kept where it was, without asking");
+    cx.run_until_parked();
+    assert!(!unsaved(cx));
+    let again = project::read(&std::fs::read(&path).expect("written again")).expect("a project");
+    assert_eq!(again.document.frames[0].layers.len(), 3, "the file holds the edit");
+    assert_eq!(parts.read_with(cx, |parts, _| parts.problem()), None, "the keeping went");
+    // Under another name: asked where, in the folder of the file kept, always; a name with no
+    // extension of its own gets the project's.
+    let chosen = scratch("other").with_extension("sprite");
+    cx.update(|window, cx| parts.update(cx, |parts, cx| parts.save_as(window, cx)));
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_new_path(), "asked where");
+    let folder = path.parent().expect("the folder kept in").to_path_buf();
+    let picked = chosen.clone();
+    cx.simulate_new_path_selection(move |directory| {
+        assert_eq!(directory, folder, "asked in the folder of the file kept");
+        Some(picked.clone())
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert!(project::is_project(&std::fs::read(&chosen).expect("written")), "kept where chosen");
+    assert_eq!(kept_file(cx), Some(chosen.clone()));
+    assert!(!unsaved(cx));
+    // The button opens a file kept: asked for one, and it comes back as it was kept, the picture
+    // in hand included.
+    parts.update(cx, |parts, cx| parts.take_picture(1, cx));
+    press(cx, "parts-open");
+    assert!(cx.did_prompt_for_paths(), "asked for a file");
+    cx.cx.simulate_path_prompt_response(|_| Some(vec![chosen.clone()]));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(kept_file(cx), Some(chosen.clone()));
+    assert_eq!(held(&parts, cx), (2, 0), "the picture the file says was in hand");
+    assert_eq!(layers(&parts, cx).len(), 3, "as it was kept, the blue over the rest");
+    assert!(!unsaved(cx));
+    // With no picture in hand there is nothing to save: the button does nothing, and asks for
+    // nowhere.
+    parts.update(cx, |parts, cx| parts.remove_picture(0, cx));
+    parts.update(cx, |parts, cx| parts.remove_picture(0, cx));
+    draw(cx);
+    press(cx, "parts-save");
+    assert!(
+        !cx.did_prompt_for_new_path() && !cx.did_prompt_for_paths(),
+        "nothing to keep, nowhere asked"
+    );
+    for path in [path, chosen, file] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[gpui::test]
+fn the_parts_file_opens_in_the_editor_with_the_parts_as_layers_of_frames(cx: &mut TestAppContext) {
+    let (editor, parts, cx, picture, file) = two_pictures(cx);
+    let kept = parts.read_with(cx, |parts, cx| frames_of(&parts.document().read(cx)));
+    // The second picture in hand when the file is kept: what the file says was on show.
+    parts.update(cx, |parts, cx| parts.take_picture(1, cx));
+    let path = scratch("parts.sprite");
+    parts.update(cx, |parts, cx| parts.save_to(path.clone(), cx).expect("a picture in hand"));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    // The editor opens it as any project file of its own: the pictures are its frames, the parts
+    // the layers of each, and the first picture its sheet, showing the picture that was in hand.
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.open_path(path.clone(), cx)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        matches!(
+            editor.read_with(cx, |editor, _| editor.opened().cloned()),
+            Some(Opened::Project(opened)) if opened == path
+        ),
+        "opened as a project, without complaint"
+    );
+    assert_eq!(
+        said_of(&editor, cx),
+        vec![(
+            said_with(cx, "parts.saved_to", &[("path", &path.display().to_string())]),
+            Some(Severity::Success)
+        )],
+        "nothing said of the opening beyond the keeping's own"
+    );
+    assert_eq!(
+        editor.read_with(cx, |editor, _| editor.frame()),
+        Some(1),
+        "showing what was in hand"
+    );
+    editor.read_with(cx, |editor, _| editor.doc().clone()).read_with(cx, |doc, _| {
+        assert_eq!(frames_of(doc), kept, "a frame a picture, its parts the layers of it, as kept");
+        assert_eq!((doc.source.w, doc.source.h), (10, 8), "the first picture is the sheet");
+        assert_eq!(doc.source.bgra, picture, "its pixels, to the byte");
+        assert!(doc.slices.is_empty() && !doc.unsaved() && !doc.can_undo());
+    });
+    // The view is closed by the opening, kept with what it held.
+    assert!(!editor.read_with(cx, |editor, _| editor.parts_open()));
+    assert_eq!(held(&parts, cx), (2, 1));
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
 }

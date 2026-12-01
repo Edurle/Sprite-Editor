@@ -65,14 +65,16 @@ fn named(name: &'static str, thing: impl IntoElement) -> gpui::Div {
 }
 
 /// The pictures the view holds, each a small picture of itself: the one in hand is marked, and one
-/// is taken in hand by a click on it. Under them the ways a picture comes and the way one goes.
-/// With none, that is said.
+/// is taken in hand by a click on it; under them its name, saying so while anything stands
+/// otherwise than saved. Under them the ways a picture comes, the way one goes, and the ways they
+/// are all kept in a file and one is opened. With none, that is said.
 fn pictures(parts: &mut Parts, _window: &mut Window, cx: &mut Context<Parts>) -> AnyElement {
     let theme = cx.theme();
     let (mark, subtle) = (theme.colors.focus, theme.colors.fg_subtle);
     let busy = parts.asking_now();
     let count = parts.pictures_len(cx);
     let in_hand = parts.frame();
+    let unsaved = parts.unsaved(cx);
     let mut body = v_stack().gap_2().p_3();
     if count == 0 {
         body = body.child(named(
@@ -109,14 +111,20 @@ fn pictures(parts: &mut Parts, _window: &mut Window, cx: &mut Context<Parts>) ->
         }
         let name = parts.picture_name(in_hand, cx).unwrap_or_default();
         body = body.child(row).child(
-            Caption::new(i18n::text_with(cx, "parts.in_hand", &[("name", name.as_ref())]))
-                .text_color(subtle),
+            Caption::new(i18n::text_with(
+                cx,
+                if unsaved { "parts.in_hand_unsaved" } else { "parts.in_hand" },
+                &[("name", name.as_ref())],
+            ))
+            .text_color(subtle),
         );
     }
     let add_file = clicked_in(cx, |parts, window, cx| parts.pick_file(window, cx));
     let add_slice = clicked_in(cx, |parts, window, cx| parts.pick_slices(window, cx));
     let add_frame = clicked(cx, |parts, cx| parts.add_frame(cx));
     let remove = clicked(cx, |parts, cx| parts.remove_picture(parts.frame(), cx));
+    let save = clicked_in(cx, |parts, window, cx| parts.save(window, cx));
+    let open = clicked_in(cx, |parts, window, cx| parts.prompt_open(window, cx));
     body = body
         .child(named(
             "parts-add-file",
@@ -153,6 +161,24 @@ fn pictures(parts: &mut Parts, _window: &mut Window, cx: &mut Context<Parts>) ->
                 .full_width()
                 .disabled(busy || count == 0)
                 .on_click(remove),
+        ))
+        .child(named(
+            "parts-save",
+            Button::new("parts-save-button", i18n::text(cx, "parts.save"))
+                .icon(IconName::Save)
+                .size(ControlSize::Sm)
+                .full_width()
+                .disabled(count == 0)
+                .on_click(save),
+        ))
+        .child(named(
+            "parts-open",
+            Button::new("parts-open-button", i18n::text(cx, "parts.open"))
+                .icon(IconName::FolderOpen)
+                .size(ControlSize::Sm)
+                .full_width()
+                .disabled(busy)
+                .on_click(open),
         ));
     Panel::new(i18n::text(cx, "parts.pictures"))
         .flex_none()
