@@ -13,8 +13,8 @@
 # the checks leave nothing in anyone's own:
 #
 #   - the stand-in is asked for a picture from the generating view, from the seed 7: what came
-#     is kept beside the picture of the window, made a frame and undone, and the window is held
-#     against the picture twice, with the view on show and with the frame on show;
+#     is kept beside the picture of the window and saved as the view saves it, and the window is
+#     held against the picture, with the view on show;
 #   - what is not there fails for its own reason: an sd-cli that is not there, and a file of a
 #     model that is not there, each said so by the check;
 #   - with SD-CLI and MODEL, the real model is asked the same way, and the record inside the
@@ -78,13 +78,14 @@ if [[ -z "$blue" ]]; then
     status=1
 else
     log="$out/m7-stand-in.log"
-    echo "== the stand-in asked for a picture from the generating view; what came kept, made a frame, undone, and the window held against it twice"
+    echo "== the stand-in asked for a picture from the generating view; what came kept and saved, nothing made a frame, and the window held against it"
     timeout "$timeout" "${through_xwayland[@]}" "$binary" "$blue" --generate \
         --shot "$out/m7-stand-in.png" --verify > "$log" 2>&1 || status=1
     grep -E '^(generate|verify|shot):' "$log" | sed 's/^/   /'
     said "$log" "generate: asked the stand-in beside the editor" 1
-    # Each of the two holds ends its line with PASS; anything else there, FAIL included, is not counted.
-    said "$log" '^verify: .*: PASS$' 2
+    # The hold ends its line with PASS; anything else there, FAIL included, is not counted.
+    said "$log" '^verify: .*: PASS$' 1
+    said "$log" '^generate: the picture saved to .*, with the picture.s pixels to the byte$' 1
     said "$log" '^generate: PASS$' 1
 
     echo "== an sd-cli that is not there: failed, and said so"
@@ -113,7 +114,7 @@ else
         cargo test -p sprite-gen --test real -- --nocapture | grep -E 'real sd-cli|test result' | sed 's/^/   /'
     else
         log="$out/m7-real.log"
-        echo "== the real model asked for a picture from the generating view; what came kept, made a frame, undone"
+        echo "== the real model asked for a picture from the generating view; what came kept and saved, nothing made a frame"
         timeout "$timeout" "${through_xwayland[@]}" "$binary" "$blue" --generate \
             --gen-cli "$cli" --gen-models "$model" --shot "$out/m7-real.png" --verify > "$log" 2>&1 || status=1
         grep -E '^(generate|verify|shot):|gen: sd-cli ended' "$log" | sed 's/^/   /'
@@ -123,7 +124,7 @@ else
         if grep -q -F -e 'not held against the window' "$log"; then
             echo "== the picture is not whole on the screen at a whole scale: the window is not held against it, as said"
         else
-            said "$log" '^verify: .*: PASS$' 2
+            said "$log" '^verify: .*: PASS$' 1
         fi
 
         echo "== the record inside the picture, read by sd-cli, which is not ours"

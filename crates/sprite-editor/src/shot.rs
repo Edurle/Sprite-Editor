@@ -20,6 +20,7 @@ use crate::{
     canvas::{Draw, PerfReport, Verify},
     parts::{Move, Parts, RegionTool},
     settings::Profile,
+    studio::Studio,
 };
 
 /// How long to wait for the sheet to come on screen.
@@ -61,6 +62,47 @@ fn painted(shot: &Path) -> PathBuf {
         .and_then(|stem| stem.to_str())
         .unwrap_or("frame");
     shot.with_file_name(format!("{stem}-frame.png"))
+}
+
+/// Where a check on generating keeps the picture it saves as the view does: beside the picture of
+/// the window, `-saved` after its stem, or in the temporary folder when there is none.
+fn saved_to(shot: Option<&Path>, check: &str) -> PathBuf {
+    shot.map_or_else(
+        || std::env::temp_dir().join(format!("sprite-editor-{check}-{}.png", std::process::id())),
+        |shot| beside(shot, "saved"),
+    )
+}
+
+/// Saves the result at `at` of the generating view as its button saves it, reads it back and holds
+/// its pixels against `picture`'s, to the byte; said under `what`. The status is 0 when it is
+/// written and is the picture.
+fn saved_as_it_came(
+    studio: &Entity<Studio>,
+    at: usize,
+    path: &Path,
+    picture: &SheetImage,
+    what: &str,
+    cx: &mut gpui::AsyncApp,
+) -> i32 {
+    let wrote = cx.update(|cx| studio.update(cx, |view, cx| view.save_to(path.into(), at, cx)));
+    match wrote.and_then(|()| SheetImage::load(path)) {
+        Ok(back) => {
+            let same = (back.w, back.h) == (picture.w, picture.h) && back.bgra == picture.bgra;
+            println!(
+                "{what}: the picture saved to {}, {} the picture's pixels to the byte",
+                path.display(),
+                if same { "with" } else { "WITHOUT" }
+            );
+            i32::from(!same)
+        }
+        Err(error) => {
+            eprintln!(
+                "{what}: FAIL: the picture could not be saved to {} and read back: {error:#}",
+                path.display()
+            );
+            1
+        }
+    }
 }
 
 /// Runs the checks `args` asks for, then closes the editor. The exit status is 0 when they pass.
@@ -235,9 +277,9 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
         if let Some(path) = &args.png {
             code |= indexed_png(&window, path, cx).await;
         }
-        // A picture is asked of sd-cli from the generating view, made a frame and shown. With a picture asked
-        // for, it is of the view with what came on show, kept by the check itself, and what came is held against
-        // the window.
+        // A picture is asked of sd-cli from the generating view, shown, and saved as the view saves
+        // it. With a picture asked for, it is of the view with what came on show, kept by the
+        // check itself, and what came is held against the window.
         let generated = args.generate;
         if generated && args.online {
             // Asked of a stand-in for a service inside the program, and nothing of `sd-cli`.
@@ -566,13 +608,14 @@ async fn screenshot(
     i32::from(!(flat && close && entire))
 }
 
-/// For the checks on generating. A frame of the first slice is made and the generating view opened over it;
-/// `sd-cli` at `cli` (the stand-in beside the editor when `None`) is asked for a picture from the seed 7 as the
-/// model in `models` says, a file as the settings are written (a made-up model when `None`, which only the
-/// stand-in takes for one, with the frame as the reference). What comes is written beside the picture of the
-/// window as `sd-cli` wrote it; with the view on show, the window is held against the picture when the picture is
-/// whole on the screen at a whole scale, and said not held when it is not. The picture is made a frame, and the
-/// frame's pixels held against it; undone, the frame is gone. The status is 0 when all of this holds.
+/// For the checks on generating. The generating view is opened over the sheet, with no frame made
+/// for it. `sd-cli` at `cli` (the stand-in beside the editor when `None`) is asked for a picture
+/// from the seed 7 as the model in `models` says, a file as the settings are written (a made-up
+/// model when `None`, which only the stand-in takes for one). What comes is written beside the
+/// picture of the window as `sd-cli` wrote it; with the view on show, the window is held against
+/// the picture when it is whole on the screen at a whole scale, and said not held when it is
+/// not. The picture is then saved as the view saves it, beside the picture of the window, read
+/// back and held against it as it came, to the byte. The status is 0 when all of this holds.
 async fn generating(
     window: &WindowHandle<Editor>,
     shot: Option<&Path>,
@@ -598,6 +641,9 @@ async fn generating(
         None => None,
     };
     let said = cli.map_or_else(|| "the stand-in beside the editor".to_string(), |cli| cli.display().to_string());
+    // The view writes nothing into the document: the frames standing are counted before it is
+    // opened, and again at the end.
+    let stood = frames_standing(window, cx);
     let opened = window.update(cx, |editor, window, cx| {
         editor.generate_check(cli.map(Path::to_path_buf), window, cx)
     });
@@ -730,92 +776,52 @@ async fn generating(
     if verify {
         code |= held(window, &picture, "the picture as it came, the view on show", not_whole, cx).await;
     }
-    // Made a frame: its pixels are the picture's, to the byte, and it is on show with the view closed. Asked of
-    // the view in an update of its own, as its button asks it: from there the editor is asked, and neither looks
-    // the other up while the other is being updated.
-    let before = window.update(cx, |editor, _, cx| editor.doc().read(cx).frames.len());
-    cx.update(|cx| studio.update(cx, |view, cx| view.make_frame(cx)));
-    // The canvas shows the new frame from its next painting on: that is waited for before it is asked.
-    if !repainted(window, cx).await {
-        eprintln!("generate: the frame did not come on screen in time. {COVERED}");
-        code |= 1;
-    }
-    let stood = window.update(cx, |editor, _, cx| {
-        let doc = editor.doc().read(cx);
-        let frame = doc.frames.last()?;
-        Some((
-            doc.frames.len(),
-            frame.w == picture.w && frame.h == picture.h && frame.top()?.bgra == picture.bgra,
-            editor.studio_open(),
-            editor.canvas().read(cx).shows_frame(),
-            editor.studio().and_then(|view| view.read(cx).problem()),
-        ))
-    });
-    let mut made = 0;
-    let mut frames_before = None;
-    match (before, stood) {
-        (Ok(before), Ok(Some((after, same, open, shown, None)))) => {
-            println!(
-                "generate: a frame made of the picture, {} the picture's pixels to the byte; the view {}, the frame on show {}",
-                if same { "with" } else { "WITHOUT" },
-                if open { "still open" } else { "closed" },
-                if shown == Some(after - 1) { "as it should be" } else { "is not" }
-            );
-            if after != before + 1 || !same || open || shown != Some(after - 1) {
-                made = 1;
-            }
-            frames_before = Some(before);
-        }
-        (_, Ok(Some((.., Some(problem))))) => {
-            eprintln!("generate: FAIL: the frame could not be made: {problem}");
-            made = 1;
-        }
-        (before, after) => {
-            eprintln!(
-                "generate: FAIL: the frame could not be made: before {}, after {}",
-                match before { Ok(before) => before.to_string(), Err(error) => format!("the window is gone: {error}") },
-                match after { Ok(Some((after, ..))) => format!("{after} frames"), Ok(None) => "no frame".to_string(), Err(error) => format!("the window is gone: {error}") },
-            );
-            made = 1;
-        }
-    }
-    code |= made;
-    if verify && code == 0 {
-        // The frame is shown as large as it stands; it is held against the picture when whole on the screen,
-        // asked once the canvas has painted with the frame on show.
-        if !repainted(window, cx).await {
-            eprintln!("generate: the frame did not come on screen in time. {COVERED}");
-            return code | 1;
-        }
-        let not_whole = window
-            .update(cx, |editor, _, cx| not_whole_on_screen(editor, picture.w, picture.h, cx))
-            .unwrap_or_else(|error| Some(format!("the window is gone: {error}")));
-        code |= held(window, &picture, "the picture made a frame, the frame on show", not_whole, cx).await;
-    }
-    // Undone, the frame is gone, as nothing had been generated: the frame of the first slice stands alone.
-    let undone = window.update(cx, |editor, _, cx| {
-        editor.undo(cx);
-        Some(editor.doc().read(cx).frames.len())
-    });
-    match (undone, frames_before) {
-        (Ok(Some(frames)), Some(before)) if frames == before => {
-            println!("generate: undone, {frames} frame stands, as before the picture was made a frame");
-        }
-        _ => {
-            eprintln!("generate: FAIL: the frame made of the picture was not undone");
-            code |= 1;
-        }
-    }
+    // Saved as the view's button saves it, read back and held against the picture as it came, to
+    // the byte. Asked of the view in an update of its own, as its button asks it.
+    let saved = saved_to(shot, "generated");
+    code |= saved_as_it_came(&studio, 0, &saved, &picture, "generate", cx);
+    code |= nothing_went_in(stood, window, "generate", cx);
     println!("generate: {}", if code == 0 { "PASS" } else { "FAIL" });
     code
 }
 
-/// Whether the picture `w x h` on the canvas is whole on the screen, at a whole number of device pixels to a
-/// pixel: only then does a capture of the window show each of its pixels as a block of one colour.
-/// For the checks on asking a service: one stands in inside the program, on this machine, and answers the
-/// generating view asked of Seedream 5.5 with a key said in the view. Nothing leaves the machine and nothing is
-/// paid for. What comes is kept beside the picture of the window, made a frame, and undone. The status is 0 when
-/// all of this holds.
+/// How many frames the document holds, read through the window; `None` when the window is gone.
+fn frames_standing(window: &WindowHandle<Editor>, cx: &mut gpui::AsyncApp) -> Option<usize> {
+    window
+        .update(cx, |editor, _, cx| editor.doc().read(cx).frames.len())
+        .ok()
+}
+
+/// Whether as many frames stand as `stood` before the view was opened, said under `what`: the view
+/// writes nothing into the document. The status is 0 when so.
+fn nothing_went_in(
+    stood: Option<usize>,
+    window: &WindowHandle<Editor>,
+    what: &str,
+    cx: &mut gpui::AsyncApp,
+) -> i32 {
+    match (stood, frames_standing(window, cx)) {
+        (Some(before), Some(after)) if before == after => {
+            println!("{what}: {after} frame(s) stand, as before: nothing went into the document");
+            0
+        }
+        (before, after) => {
+            eprintln!(
+                "{what}: FAIL: frames before {}, after {}",
+                before.map_or("no window".to_string(), |n| n.to_string()),
+                after.map_or("no window".to_string(), |n| n.to_string())
+            );
+            1
+        }
+    }
+}
+
+/// For the checks on asking a service: one stands in inside the program, on this machine, and
+/// answers the generating view asked of Seedream 5.5 with a key said in the view. Nothing leaves
+/// the machine and nothing is paid for. What comes is kept beside the picture of the window as
+/// the service gave it; with the view on show, the window is held against the picture, and then
+/// the picture is saved as the view saves it, read back and held against it, to the byte. The
+/// status is 0 when all of this holds.
 #[cfg(feature = "stand-in")]
 async fn online(
     window: &WindowHandle<Editor>,
@@ -850,6 +856,9 @@ async fn online(
         r#"{{"providers": {{"volcengine": {{"base_url": "{}", "timeout": 30}}}}}}"#,
         server.url
     );
+    // The view writes nothing into the document: the frames standing are counted before it is
+    // opened, and again at the end.
+    let stood = frames_standing(window, cx);
     let opened = window.update(cx, |editor, window, cx| -> anyhow::Result<_> {
         let studio = editor.studio_check(window, cx)?;
         editor.set_models_text(Some(models.clone()), cx);
@@ -1009,80 +1018,10 @@ async fn online(
     if verify {
         code |= held(window, &picture, "the picture the service gave, the view on show", not_whole, cx).await;
     }
-    // Made a frame: its pixels are the picture's, to the byte, and it is on show with the view closed.
-    let before = window.update(cx, |editor, _, cx| editor.doc().read(cx).frames.len()).ok();
-    cx.update(|cx| studio.update(cx, |view, cx| view.make_frame(cx)));
-    if !repainted(window, cx).await {
-        eprintln!("online: the frame did not come on screen in time. {COVERED}");
-        return code | 1;
-    }
-    let stood = window.update(cx, |editor, _, cx| {
-        let doc = editor.doc().read(cx);
-        let frame = doc.frames.last()?;
-        Some((
-            doc.frames.len(),
-            frame.w == picture.w && frame.h == picture.h && frame.top()?.bgra == picture.bgra,
-            editor.studio_open(),
-            editor.canvas().read(cx).shows_frame(),
-        ))
-    });
-    let mut made = 0;
-    match (before, stood) {
-        (Some(before), Ok(Some((after, same, open, shown)))) => {
-            println!(
-                "online: a frame made of the picture, {} the picture's pixels to the byte; the view {}, the frame on show {}",
-                if same { "with" } else { "WITHOUT" },
-                if open { "still open" } else { "closed" },
-                if shown == Some(after - 1) { "as it should be" } else { "is not" }
-            );
-            if after != before + 1 || !same || open || shown != Some(after - 1) {
-                made = 1;
-            }
-        }
-        (before, stood) => {
-            eprintln!(
-                "online: FAIL: the frame could not be made: before {}, after {}",
-                before.map_or_else(|| "no window".to_string(), |before| before.to_string()),
-                match stood {
-                    Ok(Some((after, ..))) => format!("{after} frames"),
-                    Ok(None) => "no frame".to_string(),
-                    Err(error) => format!("the window is gone: {error}"),
-                },
-            );
-            made = 1;
-        }
-    }
-    code |= made;
-    if verify && made == 0 {
-        // The frame is shown as large as it stands; it is held against the picture when whole on the screen,
-        // asked once the canvas has painted with the frame on show.
-        if !repainted(window, cx).await {
-            eprintln!("online: the frame did not come on screen in time. {COVERED}");
-            return code | 1;
-        }
-        let not_whole = window
-            .update(cx, |editor, _, cx| not_whole_on_screen(editor, picture.w, picture.h, cx))
-            .unwrap_or_else(|error| Some(format!("the window is gone: {error}")));
-        code |= held(window, &picture, "the picture made a frame, the frame on show", not_whole, cx).await;
-    }
-    // Undone, the frame is gone, as nothing had been asked.
-    let undone = window.update(cx, |editor, _, cx| {
-        editor.undo(cx);
-        editor.doc().read(cx).frames.len()
-    });
-    match undone {
-        Ok(frames) if Some(frames) == before => {
-            println!("online: undone, {frames} frame stands, as before the picture was made a frame");
-        }
-        Ok(frames) => {
-            eprintln!("online: FAIL: the frame made of the picture was not undone: {frames} frames stand");
-            code |= 1;
-        }
-        Err(error) => {
-            eprintln!("online: FAIL: the window is gone: {error}");
-            code |= 1;
-        }
-    }
+    // Saved as the view's button saves it, read back and held against the picture, to the byte.
+    let saved = saved_to(shot, "online");
+    code |= saved_as_it_came(&studio, 0, &saved, &picture, "online", cx);
+    code |= nothing_went_in(stood, window, "online", cx);
     println!("online: {}", if code == 0 { "PASS" } else { "FAIL" });
     code
 }

@@ -27,7 +27,7 @@ use gpui::{
 };
 
 use sprite_core::{
-    DEFAULT_TEMPLATE, Document, ExportOptions, Frame, FrameSize, Rect, SheetImage, Skin, SliceMode,
+    DEFAULT_TEMPLATE, Document, ExportOptions, FrameSize, Rect, SheetImage, Skin, SliceMode,
     SliceParams, SliceRun, Viewport,
     animation::{Animation, DEFAULT_MS, FARTHEST, LEAST_MS, MOST_MS, Moment},
     background::Background,
@@ -4336,12 +4336,14 @@ impl Editor {
         }
     }
 
-    /// The generating view in place of what the window shows. What the canvas showed is laid aside for, to go
-    /// back where it stood when the view closes.
+    /// The generating view in place of what the window shows, sheet or no sheet. A parts view open
+    /// goes first: the canvas is laid aside for one view at a time. What the canvas showed is laid
+    /// aside for, to go back where it stood when the view closes.
     pub fn open_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.studio_open || !self.has_image(cx) {
+        if self.studio_open {
             return;
         }
+        self.close_parts(cx);
         if self.studio.is_none() {
             let doc = self.doc.clone();
             let editor = cx.weak_entity();
@@ -4349,8 +4351,8 @@ impl Editor {
             let source = self.source.clone();
             self.studio = Some(cx.new(|cx| Studio::new(doc, editor, generator, source, window, cx)));
         }
-        // The frame on show now is the view's to follow, to put a result in and to take a picture from; the
-        // view keeps it rather than reading the editor back while the window is drawn.
+        // The frame on show now is the view's to follow and to take a picture from; the view keeps
+        // it rather than reading the editor back while the window is drawn.
         let frame = self
             .frame
             .filter(|_| self.animation.is_none())
@@ -4550,49 +4552,6 @@ impl Editor {
             .or(self.settings.last_dir.as_deref())
     }
 
-    /// Makes a frame of `picture`, named after the sheet, shows it in place of the generating view, and leaves the
-    /// view. One step. The frame's place among the frames.
-    pub fn generated_frame(&mut self, picture: &SheetImage, cx: &mut Context<Self>) -> anyhow::Result<usize> {
-        let stem = self.sheet.1.clone();
-        let made: anyhow::Result<usize> = self.doc.update(cx, |doc, cx| {
-            let taken: Vec<&str> = doc.frames.iter().map(|frame| frame.name.as_str()).collect();
-            let name = (1..)
-                .map(|n| format!("{stem}_gen{n:03}"))
-                .find(|name| !taken.contains(&name.as_str()))
-                .context("the names run out before the numbers do")?;
-            doc.checkpoint();
-            let at = doc.add_frame(Frame::from_image(picture, name)?);
-            cx.notify();
-            Ok(at)
-        });
-        let at = made?;
-        self.close_studio(cx);
-        self.show_frame(at, cx);
-        Ok(at)
-    }
-
-    /// Puts `picture` in place of the pixels of the frame on show, when it is as large as that frame. One step.
-    /// Whether it was: not when there is no frame on show, or the picture is of another size.
-    pub fn replaced_frame(&mut self, picture: &SheetImage, cx: &mut Context<Self>) -> anyhow::Result<bool> {
-        let Some(index) = self.frame else {
-            return Ok(false);
-        };
-        let Some(frame) = self.doc.read(cx).frames.get(index) else {
-            return Ok(false);
-        };
-        if (frame.w, frame.h) != (picture.w, picture.h) {
-            return Ok(false);
-        }
-        let into = Frame::from_image(picture, frame.name.clone())?;
-        self.doc.update(cx, |doc, cx| {
-            doc.checkpoint();
-            doc.clear(index, into.rect(), None);
-            doc.paste(index, &into, (0, 0));
-            cx.notify();
-        });
-        Ok(true)
-    }
-
     /// For the screenshot check: makes a frame of the first slice and shows it.
     fn frame_of_first_slice(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let name = self.frame_name_of(0, cx)?;
@@ -4607,10 +4566,9 @@ impl Editor {
         Ok(())
     }
 
-    /// For the screenshot check: makes a frame of the first slice, shows it, and opens the generating view over
-    /// it. The view, to be set up and asked in an update of its own.
+    /// For the screenshot check: opens the generating view over what is on show, the sheet with no
+    /// frame made for it. The view, to be set up and asked in an update of its own.
     pub fn studio_check(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<Entity<Studio>> {
-        self.frame_of_first_slice(cx)?;
         self.open_studio(window, cx);
         self.studio
             .clone()

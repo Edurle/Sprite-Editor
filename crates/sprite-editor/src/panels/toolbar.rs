@@ -71,7 +71,8 @@ pub fn view(bar: &Bar, window: &mut Window, cx: &mut Context<Editor>) -> impl In
         .child(ToolbarSeparator)
         .child(project)
         .child(
-            // Marked while the generating view is the one on show, as a tool in hand is.
+            // Marked while the generating view is the one on show, as a tool in hand is. It opens
+            // with no sheet open too: a picture asked of a model needs none.
             Button::new("toolbar-generate", i18n::text(cx, "toolbar.generate"))
                 .icon(IconName::Sparkles)
                 .variant(if bar.studio {
@@ -80,7 +81,6 @@ pub fn view(bar: &Bar, window: &mut Window, cx: &mut Context<Editor>) -> impl In
                     ButtonVariant::Ghost
                 })
                 .size(ControlSize::Sm)
-                .disabled(!sheet)
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_studio(window, cx))),
         )
         .child(

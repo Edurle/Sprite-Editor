@@ -1,6 +1,8 @@
-//! The generating view: pictures asked of a model from a prompt, on this machine or online, shown on the canvas in
-//! place of the document, and made into frames of it. The editor only says whether the view is open and hands the
-//! canvas what is to show; everything asked and answered is here, and the model layer does the asking.
+//! The generating view: pictures asked of a model from a prompt, on this machine or online, shown
+//! on the canvas in place of the document and written out as files of their own. Nothing of it
+//! goes into the document: the sheet is only read, for a frame or a slice to ask of the model
+//! from. The editor only says whether the view is open and hands the canvas what is to show;
+//! everything asked and answered is here, and the model layer does the asking.
 
 pub mod left;
 pub mod pictures;
@@ -102,8 +104,8 @@ pub enum Tool {
     Missing(String),
 }
 
-/// The generating view. The editor opens and closes it; it shows pictures on the editor's canvas and asks the
-/// editor to take one into the document.
+/// The generating view. The editor opens and closes it; it shows pictures on the editor's canvas,
+/// and reads the editor's document for the pictures it asks of the model from.
 pub struct Studio {
     doc: Entity<Document>,
     /// The editor, which shows the canvas and keeps the settings and the keys; held weakly.
@@ -176,7 +178,7 @@ pub struct Studio {
     /// Where a generation's folder is made.
     root: PathBuf,
     /// The frame that was on show when the editor last opened the view, with its size: the one the canvas can
-    /// follow, a result can go in, and a picture can be taken from.
+    /// follow and a picture can be taken from.
     frame: Option<(usize, (i32, i32))>,
 }
 
@@ -1261,8 +1263,9 @@ impl Studio {
     }
 
     /// For the screenshot check: the view set to ask `cli` for a picture from the seed 7 as `model` says, its size
-    /// and its steps, and asked. Without a model a made-up one is asked for, which only the stand-in beside the
-    /// editor takes for one, with the frame as the reference, 64 x 64 in one step. The size asked for.
+    /// and its steps, and asked. Without a model a made-up one is asked for, which only the
+    /// stand-in beside the editor takes for one, for a picture from words alone, 64 x 64 in one
+    /// step. The size asked for.
     ///
     /// Said in an update of the view's own, not within the editor's: asking keeps the settings in the editor.
     pub fn check_setup(&mut self, cli: PathBuf, model: Option<Profile>, cx: &mut Context<Self>) -> anyhow::Result<(i32, i32)> {
@@ -1276,9 +1279,7 @@ impl Studio {
             // asked for.
             None => {
                 self.set_file((Slot::Model, PathBuf::from("/models/stand-in.safetensors")), cx);
-                // The frame is the reference, and the canvas is said by hand, small enough to be whole on the
-                // screen.
-                self.add_frame(cx);
+                // From words alone, the canvas said by hand, small enough to be whole on screen.
                 self.set_canvas(Canvas::Custom, cx);
                 self.set_width(64.0, cx);
                 self.set_height(64.0, cx);
@@ -1713,59 +1714,27 @@ impl Studio {
 
     // Using what came.
 
-    /// The picture on show as it is to be used: the result on show once pixelated as asked.
-    pub fn to_use(&self) -> Option<Arc<SheetImage>> {
-        self.shown.map(|at| self.made[at].shown.clone())
-    }
-
-    /// Whether the frame that was on show when the view was entered is still there to put a result in.
-    pub fn can_show_replace(&self) -> bool {
-        self.frame.is_some()
-    }
-
-    /// Whether the result on show can be put in the frame that was on show when the view was entered: it is as
-    /// large as that frame.
-    pub fn can_replace(&self) -> bool {
-        let Some(picture) = self.to_use() else {
-            return false;
+    /// Writes the result at `at` to `path` as `sd-cli` wrote it. Why it could not be, when it
+    /// could not; that is said in the view too.
+    pub fn save_to(
+        &mut self,
+        path: PathBuf,
+        at: usize,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let Some(made) = self.made.get(at) else {
+            anyhow::bail!("there is no result {at} to save");
         };
-        self.frame_size() == Some((picture.w, picture.h))
-    }
-
-    /// Makes a frame of the result on show, shows it in place of the view, and leaves the view. One step. The
-    /// picture goes along, and the editor does not look back here: the view is being updated while this runs.
-    pub fn make_frame(&mut self, cx: &mut Context<Self>) {
-        let Some(picture) = self.to_use() else {
-            return;
-        };
-        let Some(editor) = self.editor.upgrade() else {
-            return;
-        };
-        let made = editor.update(cx, |editor, cx| editor.generated_frame(&picture, cx));
-        match made {
-            Ok(_) => self.problem = None,
-            Err(error) => self.problem = Some(format!("{error:#}").into()),
+        let written = std::fs::write(&path, &made.picture.png).map_err(anyhow::Error::new);
+        if let Err(error) = &written {
+            self.problem = Some(i18n::text_with(
+                cx,
+                "gen.not_written",
+                &[("message", &format!("{error:#}"))],
+            ));
+            cx.notify();
         }
-        cx.notify();
-    }
-
-    /// Puts the result on show in place of the pixels of the frame that was on show when the view was entered,
-    /// when it is as large as that frame. One step.
-    pub fn replace_frame(&mut self, cx: &mut Context<Self>) {
-        let Some(picture) = self.to_use() else {
-            return;
-        };
-        let Some(editor) = self.editor.upgrade() else {
-            return;
-        };
-        let replaced: anyhow::Result<bool> =
-            editor.update(cx, |editor, cx| editor.replaced_frame(&picture, cx));
-        match replaced {
-            Ok(true) => self.problem = None,
-            Ok(false) => self.problem = Some(i18n::text(cx, "gen.other_size")),
-            Err(error) => self.problem = Some(format!("{error:#}").into()),
-        }
-        cx.notify();
+        written
     }
 
     /// Opens the dialog for where to write the result on show as `sd-cli` wrote it, and writes it there.
@@ -1773,7 +1742,6 @@ impl Studio {
         let Some(at) = self.shown else {
             return;
         };
-        let png = self.made[at].picture.png.clone();
         let start = self
             .editor
             .upgrade()
@@ -1784,17 +1752,7 @@ impl Studio {
             let Ok(Ok(Some(path))) = prompt.await else {
                 return;
             };
-            let written = std::fs::write(&path, png);
-            let _ = this.update(cx, |studio, cx| {
-                if let Err(error) = written {
-                    studio.problem = Some(i18n::text_with(
-                        cx,
-                        "gen.not_written",
-                        &[("message", &format!("{error:#}"))],
-                    ));
-                    cx.notify();
-                }
-            });
+            let _ = this.update(cx, |studio, cx| studio.save_to(path, at, cx));
         })
         .detach();
     }

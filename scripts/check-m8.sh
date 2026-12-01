@@ -11,8 +11,8 @@
 # nothing in anyone's own:
 #
 #   - the generating view asks Seedream 5.5 for a picture, with a key said in the view, and the stand-in for the
-#     service inside the program answers: what came is kept beside the picture of the window, made a frame and
-#     undone, and the window is held against the picture twice (--generate --online --shot --verify);
+#     service inside the program answers: what came is kept beside the picture of the window and saved as the
+#     view saves it, and the window is held against the picture (--generate --online --shot --verify);
 #   - the key said is found kept in that folder, for its owner alone to read, and in the settings nowhere;
 #   - the same picture asked of the stand-in for sd-cli as in M7 (--generate --shot --verify), to say that path
 #     is as it was;
@@ -80,7 +80,7 @@ if [[ -z "$blue" ]]; then
     echo "== no sheet found with Blue Mary in its name"
     status=1
 else
-    echo "== a service stood in for: the view asks Seedream 5.5 with a key said in the view; what came kept, made a frame, undone, and the window held against it twice"
+    echo "== a service stood in for: the view asks Seedream 5.5 with a key said in the view; what came kept and saved, and the window held against it"
     log="$out/m8-online.log"
     timeout "$timeout" "${through_xwayland[@]}" "$binary" "$blue" --generate --online \
         --shot "$out/m8-online.png" --verify > "$log" 2>&1 || status=1
@@ -88,7 +88,9 @@ else
     said "$log" "online: asked Seedream 5.5 of the stand-in service" 1
     # What the service was asked, as the check says it of a run that went as it should, the whole line.
     said "$log" 'online: the service was asked 2 time\(s\), the size sent 960x960, the key in the header alone: true; the picture fetched 1 time\(s\)' 1
-    said "$log" '^verify: .*: PASS$' 2
+    said "$log" '^verify: .*: PASS$' 1
+    said "$log" '^online: the picture saved to .*, with the picture.s pixels to the byte$' 1
+    said "$log" '^online: 0 frame\(s\) stand, as before: nothing went into the document$' 1
     said "$log" '^online: PASS$' 1
     no_key_in "$log"
 
@@ -112,16 +114,18 @@ assert not os.path.exists(os.path.join(folder, "models.json")), "a models file w
 print("== keys.json keeps the key of volcengine alone, 0600; the settings hold none of it, and no models file was written")
 KEYS
 
-    echo "== the stand-in for sd-cli asked for a picture from the generating view, as in M7; what came kept, made a frame, undone"
+    echo "== the stand-in for sd-cli asked for a picture from the generating view, as in M7; what came kept and saved, nothing made a frame"
     log="$out/m8-stand-in.log"
     timeout "$timeout" "${through_xwayland[@]}" "$binary" "$blue" --generate \
         --shot "$out/m8-stand-in.png" --verify > "$log" 2>&1 || status=1
     grep -E '^(generate|verify|shot):' "$log" | sed 's/^/   /'
     said "$log" '^generate: PASS$' 1
+    said "$log" '^generate: the picture saved to .*, with the picture.s pixels to the byte$' 1
+    said "$log" '^generate: 0 frame\(s\) stand, as before: nothing went into the document$' 1
     if grep -q -F -e 'not held against the window' "$log"; then
         echo "== the picture is not whole on the screen at a whole scale: the window is not held against it, as said"
     else
-        said "$log" '^verify: .*: PASS$' 2
+        said "$log" '^verify: .*: PASS$' 1
     fi
 
     if [[ -n "$cli" && -n "$model" ]]; then

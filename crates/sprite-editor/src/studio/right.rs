@@ -168,16 +168,13 @@ fn references(studio: &mut Studio, _window: &mut Window, cx: &mut Context<Studio
     .into_any_element()
 }
 
-/// What came of asking: a small picture of each, the one on show marked, and what can be done with it.
+/// What came of asking: a small picture of each, the one on show marked, and the way to save one.
 fn results(studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>) -> AnyElement {
     let theme = cx.theme();
     let (accent, border, subtle) = (theme.colors.accent, theme.colors.border, theme.colors.fg_subtle);
     let shown = studio.shown();
     let count = studio.results_len();
-    let make = clicked(cx, Studio::make_frame);
-    let replace = clicked(cx, Studio::replace_frame);
     let save = clicked_in(cx, Studio::save_as);
-    let can_replace = studio.can_replace();
     let mut body = v_stack().gap_2().p_3();
     if count == 0 {
         body = body.child(
@@ -203,34 +200,8 @@ fn results(studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>) -
                 .on_click(move |event, window, cx| select(at, event, window, cx)),
         );
     }
+    // Nothing of what came goes into the document: the view only writes a picture out, as it came.
     body = body.child(row).child(
-        Button::new("gen-make-frame", i18n::text(cx, "gen.make_frame"))
-            .icon(IconName::Plus)
-            .primary()
-            .size(ControlSize::Sm)
-            .full_width()
-            .disabled(shown.is_none())
-            .on_click(make),
-    );
-    let replace_button = Button::new("gen-replace-frame", i18n::text(cx, "gen.replace_frame"))
-        .icon(IconName::RefreshCw)
-        .size(ControlSize::Sm)
-        .full_width()
-        .disabled(!can_replace)
-        .on_click(replace);
-    body = body.child(if studio.can_show_replace() && !can_replace {
-        // It cannot because the picture is not as large as the frame: the reason is said while the pointer is
-        // over it.
-        div()
-            .id("gen-replace-tip")
-            .tooltip(Tooltip::text(i18n::text(cx, "gen.other_size")))
-            .child(replace_button)
-            .into_any_element()
-    } else {
-        replace_button.into_any_element()
-    });
-    let _ = window;
-    body = body.child(
         Button::new("gen-save-as", i18n::text(cx, "gen.save_as"))
             .icon(IconName::Save)
             .size(ControlSize::Sm)
@@ -238,6 +209,7 @@ fn results(studio: &mut Studio, window: &mut Window, cx: &mut Context<Studio>) -
             .disabled(shown.is_none())
             .on_click(save),
     );
+    let _ = window;
     if let Some(family) = studio.family() {
         body = body.child(
             Caption::new(i18n::text_with(cx, "gen.family", &[("name", family)])).text_color(subtle),

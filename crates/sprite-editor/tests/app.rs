@@ -4525,3 +4525,35 @@ fn the_welcome_page_stands_in_three_tiers_one_under_another(cx: &mut TestAppCont
         "{open:?} and {lately:?} within the window"
     );
 }
+
+#[gpui::test]
+fn the_generating_view_opens_in_the_place_of_the_parts_view(cx: &mut TestAppContext) {
+    // The parts view over a frame, with the canvas holding the keyboard as it does then.
+    let (editor, cx) = frame_open(cx, "views.png", 8.0);
+    let canvas = canvas(&editor, cx);
+    cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| editor.open_parts(window, cx).expect("the parts view opens"))
+    });
+    cx.run_until_parked();
+    draw(cx);
+    assert!(editor.read_with(cx, |editor, _| editor.parts_open()));
+    // Ctrl+G opens the generating view, and the parts view goes first: one view at a time, and
+    // the canvas is laid aside for one.
+    cx.simulate_keystrokes("ctrl-g");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(!editor.read_with(cx, |editor, _| editor.parts_open()), "the parts view is closed");
+    assert!(editor.read_with(cx, |editor, _| editor.parts().is_none()), "and gone, not hidden");
+    assert!(editor.read_with(cx, |editor, _| editor.studio_open()), "the generating view is open");
+    let options = canvas.read_with(cx, |canvas, _| canvas.options());
+    assert!(options.locked && !options.drawn, "the canvas is the generating view's to look at");
+    assert_eq!(frames(&editor, cx), 1, "the frame under the parts view is the document's still");
+    // Ctrl+G closes it, and neither view stands: the frame is where it was.
+    cx.simulate_keystrokes("ctrl-g");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(!editor.read_with(cx, |editor, _| editor.studio_open()));
+    assert!(!editor.read_with(cx, |editor, _| editor.parts_open()));
+    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.shows_frame()), Some(0));
+    assert!(!canvas.read_with(cx, |canvas, _| canvas.options().locked));
+}

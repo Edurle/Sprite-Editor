@@ -1,5 +1,6 @@
-//! The generating view with a window behind it, and a stand-in for `sd-cli` that runs as a real process: opened
-//! over a frame, asking, following what is said, stopping, what comes, and what is made of it.
+//! The generating view with a window behind it, and a stand-in for `sd-cli` that runs as a real
+//! process: opened over a frame or over the welcome page, asking, following what is said,
+//! stopping, what comes, and what is saved of it.
 
 use std::{
     path::{Path, PathBuf},
@@ -12,7 +13,7 @@ use gpui::{
 };
 use serde_json::json;
 use sprite_ai::fake::{Reply, server::Server};
-use sprite_core::Rect;
+use sprite_core::{Rect, SheetImage};
 use sprite_editor::{
     app::Editor,
     args::Args,
@@ -150,17 +151,6 @@ fn slices(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<Rect> {
             .iter()
             .map(|slice| slice.rect)
             .collect()
-    })
-}
-
-/// The pixels of the top layer of the frame at `index`.
-fn frame_pixels(editor: &Entity<Editor>, cx: &mut VisualTestContext, index: usize) -> Vec<u8> {
-    editor.read_with(cx, |editor, cx| {
-        editor.doc().read(cx).frames[index]
-            .top()
-            .expect("a layer")
-            .bgra
-            .clone()
     })
 }
 
@@ -421,76 +411,72 @@ fn a_failure_is_said_and_kept_and_the_next_generation_goes(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn a_result_becomes_a_frame_and_the_view_closes(cx: &mut TestAppContext) {
+fn the_generating_view_opens_from_the_welcome_page_and_saves_what_comes_without_a_sheet(
+    cx: &mut TestAppContext,
+) {
     let cli = fake("ok");
-    let (editor, view, cx) = asking(cx, &cli);
-    let canvas = canvas(&editor, cx);
-    generate(&view, cx);
-    let before = frames(&editor, cx);
-    let shown_before = shown(&canvas, cx);
-    assert_eq!(shown_before.0, Some((32, 32)));
-    view.update(cx, |view, cx| view.make_frame(cx));
-    cx.run_until_parked();
+    // The welcome page: no sheet is open, and the view opens all the same, in its place.
+    let (editor, cx) = editor(cx, Args::default());
     draw(cx);
-    // A frame of the picture, as large as it came: pixelate is off, nothing is done to it.
-    assert_eq!(frames(&editor, cx), before + 1);
-    let (name, size, pixels) = editor.read_with(cx, |editor, cx| {
-        let frame = editor.doc().read(cx).frames.last().expect("the new frame").clone();
-        (frame.name.clone(), (frame.w, frame.h), frame.top().expect("a layer").bgra.clone())
-    });
-    assert_eq!(size, (32, 32));
-    assert!(name.ends_with("_gen001"), "{name}");
-    assert_eq!(&pixels[..4], &painted(7));
-    // The view is closed, and the new frame is on show on the canvas, as large as the picture.
-    assert!(!editor.read_with(cx, |editor, _| editor.studio_open()));
-    assert_eq!(shown(&canvas, cx), (Some((32, 32)), Some(before)));
-    // One step: undone, the frame is gone and the sheet is on show; made again, it is back.
-    canvas.update(cx, |canvas, _| canvas.ask_for_focus());
-    cx.run_until_parked();
-    cx.simulate_keystrokes("ctrl-z");
-    cx.run_until_parked();
+    assert!(cx.debug_bounds("welcome-open").is_some(), "the welcome page");
+    let view = open(&editor, cx);
+    assert!(editor.read_with(cx, |editor, _| editor.studio_open()), "open");
     draw(cx);
-    assert_eq!(frames(&editor, cx), before);
-    assert_eq!(canvas.read_with(cx, |canvas, _| canvas.shows_frame()), None);
-    cx.simulate_keystrokes("ctrl-shift-z");
-    cx.run_until_parked();
-    draw(cx);
-    assert_eq!(frames(&editor, cx), before + 1);
-}
-
-#[gpui::test]
-fn a_result_replaces_the_frame_when_it_is_as_large_and_is_refused_otherwise(cx: &mut TestAppContext) {
-    let cli = fake("ok");
-    let (editor, view, cx) = asking(cx, &cli);
-    // Asked 32 x 32 with a frame of 10 x 8 on show: it cannot go in the frame.
-    assert!(!view.read_with(cx, |view, _| view.can_replace()));
-    generate(&view, cx);
-    let before = frame_pixels(&editor, cx, 0);
-    view.update(cx, |view, cx| view.replace_frame(cx));
-    cx.run_until_parked();
-    assert_eq!(
-        view.read_with(cx, |view, _| view.problem()),
-        Some(cx.read(|cx| i18n::text(cx, "gen.other_size")))
-    );
-    assert_eq!(frame_pixels(&editor, cx, 0), before, "the frame is as it was");
-    // The canvas following the frame: the picture comes as large as the frame, and goes in its place.
+    assert!(cx.debug_bounds("welcome-open").is_none(), "the welcome page is gone");
+    assert!(cx.debug_bounds("left-column").is_some(), "the view's column");
+    // There is no frame to take a picture from and nothing is sliced: the sheet is only read,
+    // and there is none.
+    assert!(!view.read_with(cx, |view, _| view.can_add_frame()));
+    assert!(!view.read_with(cx, |view, cx| view.can_pick_slices(cx)));
     view.update(cx, |view, cx| {
-        view.add_frame(cx);
-        view.set_canvas(Asked::Reference, cx);
+        view.set_cli(cli, cx);
+        view.set_file((Slot::Model, PathBuf::from("/models/stand-in.safetensors")), cx);
+        view.set_canvas(Asked::Custom, cx);
+        view.set_width(32.0, cx);
+        view.set_height(32.0, cx);
+        view.set_steps(1.0, cx);
+        view.set_seed(7.0, cx);
     });
-    assert_eq!(view.read_with(cx, |view, _| view.canvas_size()), Some((10, 8)));
+    let prompt = view.read_with(cx, |view, _| view.prompt().clone());
+    prompt.update(cx, |input, cx| input.set_text("a blue slime", cx));
     generate(&view, cx);
-    assert!(view.read_with(cx, |view, _| view.can_replace()));
-    view.update(cx, |view, cx| view.replace_frame(cx));
+    assert_eq!(
+        view.read_with(cx, |view, _| (view.results_len(), view.problem())),
+        (1, None),
+        "a picture came from words alone"
+    );
+    // It is on the canvas over nothing, as large as was asked, painted as the seed says.
+    let canvas = canvas(&editor, cx);
+    draw(cx);
+    assert_eq!(shown(&canvas, cx), (Some((32, 32)), None));
+    // Saved as the button saves it: the file holds the picture's pixels, to the byte.
+    let path = scratch("saved.png");
+    view.update(cx, |view, cx| view.save_to(path.clone(), 0, cx)).expect("written");
+    let back = SheetImage::load(&path).expect("read back");
+    let picture = view.read_with(cx, |view, _| view.result(0).expect("the result"));
+    assert_eq!(picture.pixel(0, 0), Some(painted(7)), "painted as the seed says");
+    assert_eq!(
+        ((back.w, back.h), back.bgra.as_slice()),
+        ((picture.w, picture.h), picture.bgra.as_slice())
+    );
+    let _ = std::fs::remove_file(&path);
+    // Nothing went into the document, and no sheet was opened on the way.
+    assert_eq!(frames(&editor, cx), 0);
+    assert!(editor.read_with(cx, |editor, _| editor.opened().is_none()), "no sheet");
+    assert!(slices(&editor, cx).is_empty());
+    // Ctrl+G closes it back to the welcome page, the canvas empty again as it was.
+    cx.simulate_keystrokes("ctrl-g");
     cx.run_until_parked();
-    assert_eq!(view.read_with(cx, |view, _| view.problem()), None);
-    let after = frame_pixels(&editor, cx, 0);
-    assert_eq!(after.len(), before.len());
-    assert!(after.chunks_exact(4).all(|pixel| pixel == painted(7)));
-    // One step back, the frame's pixels are those it had.
-    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    draw(cx);
+    assert!(!editor.read_with(cx, |editor, _| editor.studio_open()), "closed");
+    assert!(cx.debug_bounds("welcome-open").is_some(), "the welcome page again");
+    assert!(!canvas.read_with(cx, |canvas, _| canvas.has_image()), "no sheet stands open");
+    // And in again: what came is over the canvas again.
+    cx.simulate_keystrokes("ctrl-g");
     cx.run_until_parked();
-    assert_eq!(frame_pixels(&editor, cx, 0), before);
+    draw(cx);
+    assert!(editor.read_with(cx, |editor, _| editor.studio_open()));
+    assert_eq!(shown(&canvas, cx), (Some((32, 32)), None));
 }
 
 #[gpui::test]
@@ -936,7 +922,7 @@ fn a_key_said_in_the_view_makes_the_service_askable_and_its_refusals_are_said_in
     assert!(problem.starts_with(&said(cx, "ai.kind_not_activated")), "{problem}");
     assert!(problem.contains("ModelNotOpen"), "{problem}");
     assert_eq!(view.read_with(cx, |view, _| view.results_len()), 0);
-    // And then a picture comes: shown over the canvas, as large as the canvas, and made a frame.
+    // And then a picture comes: shown over the canvas, as large as the canvas.
     generate(&view, cx);
     assert_eq!(view.read_with(cx, |view, _| (view.results_len(), view.problem())), (1, None));
     let canvas = canvas(&editor, cx);
