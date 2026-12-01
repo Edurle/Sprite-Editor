@@ -672,7 +672,8 @@ fn erasing_makes_the_picture_to_cut_from_next_and_no_layer(cx: &mut TestAppConte
     // Inside the region the stand-in's colour: the picture to cut from has the thing drawn over.
     let from = parts.read_with(cx, |parts, _| parts.cutting_from());
     assert_eq!(pixel(&from, 3, 3), [0, 0, 7, 255]);
-    assert_eq!(pixel(&from, 0, 0), pixel(&parts.read_with(cx, |parts, _| parts.source()), 0, 0), "outside: the source");
+    // Outside: the source, made solid as the model was shown it.
+    assert_eq!(pixel(&from, 0, 0), pixel(&sprite_core::parts::solid(&parts.read_with(cx, |parts, _| parts.source())), 0, 0));
     // Back to the source, and the region is gone with the answer.
     parts.update(cx, |parts, cx| parts.back_to_source(cx));
     assert!(!parts.read_with(cx, |parts, _| parts.cutting_from_answer()));
@@ -970,12 +971,13 @@ fn an_erasing_shows_the_service_a_flat_red_patch_and_the_next_part_is_cut_from_w
     parts.update(cx, |parts, cx| parts.go(cx));
     followed(&parts, cx);
     assert_eq!(parts.read_with(cx, |parts, _| parts.problem()), None, "it came");
-    // What went out: the box painted flat red, and no other pixel of the picture touched.
+    // What went out: the source as it stood on its sheet, its clear made solid, with the box painted flat red
+    // over it; and no other pixel of the picture touched.
     let bodies = server.bodies_at("/services/aigc");
     assert_eq!(bodies.len(), 1);
     let shown = sprite_ai::fake::shown_in(&bodies[0], "/input/messages/0/content/0/image");
     // The picture goes out grown, fifty-eight times each way, for the service's least size: each pixel a block.
-    let source = parts.read_with(cx, |parts, _| parts.source());
+    let source = sprite_core::parts::solid(&parts.read_with(cx, |parts, _| parts.source()));
     assert_eq!(((shown.w, shown.h), (source.w, source.h)), ((580, 464), (10, 8)));
     for y in 0..8 {
         for x in 0..10 {
@@ -992,7 +994,7 @@ fn an_erasing_shows_the_service_a_flat_red_patch_and_the_next_part_is_cut_from_w
     parts.update(cx, |parts, cx| parts.take(cx));
     let from = parts.read_with(cx, |parts, _| parts.cutting_from());
     assert_eq!(pixel(&from, 3, 3), CAME, "inside");
-    assert_eq!(pixel(&from, 0, 0), pixel(&source, 0, 0), "outside");
+    assert_eq!(pixel(&from, 0, 0), pixel(&source, 0, 0), "outside, solid as the service was shown it");
     assert_eq!(layers(&editor, cx).len(), 1, "and no layer of the document");
     // The next part is cut from that, and comes back over the source as a layer.
     parts.update(cx, |parts, cx| parts.set_moving(Move::Keep, cx));
@@ -1081,7 +1083,9 @@ fn a_small_picture_goes_out_grown_and_the_part_comes_back_in_its_place(cx: &mut 
     assert_eq!(bodies[0]["size"], "864x1152");
     let shown = sprite_ai::fake::shown_in(&bodies[0], "/image");
     assert_eq!((shown.w, shown.h), (864, 1152));
-    let source = parts.read_with(cx, |parts, _| parts.source());
+    // The picture as it stood on its sheet, its clear made solid in the colour under it.
+    let source = sprite_core::parts::solid(&parts.read_with(cx, |parts, _| parts.source()));
+    assert_eq!(parts.read_with(cx, |parts, _| parts.source()).pixel(0, 0), Some([0xFF, 0x00, 0xFF, 0]), "the key colour is clear in the frame");
     for (x, y) in [(0, 0), (95, 127), (32, 42), (10, 20), (50, 60)] {
         assert_eq!(shown.pixel(x * 9 + 4, y * 9 + 4), Some(pixel(&source, x, y)), "the block of ({x}, {y})");
     }
@@ -1184,4 +1188,104 @@ fn what_a_service_says_in_refusing_is_said_in_the_view_s_words_and_a_stop_at_onc
         (0, Some(said(cx, "ai.stopped_online").into()))
     );
     assert_eq!(layers(&editor, cx).len(), 1, "nothing came into the document");
+}
+
+/// A frame's second layer over the red one: blue in a block one pixel to the right, called "blue".
+fn blue_over(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
+    cx.cx.update(|cx| {
+        editor.update(cx, |editor, cx| {
+            let doc = editor.doc();
+            let frame = editor.frame().expect("a frame on show");
+            doc.update(cx, |doc, cx| {
+                doc.checkpoint();
+                let mut bgra = vec![0u8; 10 * 8 * 4];
+                for y in 1..4 {
+                    for x in 2..5 {
+                        let at = ((y * 10 + x) * 4) as usize;
+                        bgra[at..at + 4].copy_from_slice(&[255, 0, 0, 255]);
+                    }
+                }
+                doc.add_layer(frame, usize::MAX, sprite_core::frame::Layer { bgra, name: Some("blue".to_owned()) });
+                doc.checkpoint();
+                cx.notify();
+            });
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+}
+
+/// What the canvas shows, as a picture.
+fn shown(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Arc<SheetImage> {
+    canvas(editor, cx).read_with(cx, |canvas, _| canvas.image().cloned()).expect("a picture")
+}
+
+#[gpui::test]
+fn a_layer_in_hand_is_carried_up_and_down_and_goes_into_the_one_under_it_each_one_step(cx: &mut TestAppContext) {
+    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
+    red_over(&editor, cx);
+    blue_over(&editor, cx);
+    let parts = open(&editor, cx);
+    let names = |cx: &mut VisualTestContext| {
+        layers(&editor, cx).iter().map(|(name, _)| name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(names(cx), vec![None, Some("red".to_owned()), Some("blue".to_owned())]);
+    // Nothing in hand goes nowhere, and the top one goes no higher.
+    parts.update(cx, |parts, cx| parts.carry(true, cx));
+    parts.update(cx, |parts, cx| parts.take_in_hand(Some(2), cx));
+    parts.update(cx, |parts, cx| parts.carry(true, cx));
+    assert_eq!(names(cx), vec![None, Some("red".to_owned()), Some("blue".to_owned())]);
+    assert_eq!(parts.read_with(cx, |parts, _| parts.hand()), Some(2));
+    // Down one place: under the red, and still in hand. One step: gone with one back, back with one forward.
+    parts.update(cx, |parts, cx| parts.carry(false, cx));
+    assert_eq!(names(cx), vec![None, Some("blue".to_owned()), Some("red".to_owned())]);
+    assert_eq!(parts.read_with(cx, |parts, _| parts.hand()), Some(1), "in hand still, where it went");
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.run_until_parked();
+    assert_eq!(names(cx), vec![None, Some("red".to_owned()), Some("blue".to_owned())]);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.redo(cx)));
+    cx.run_until_parked();
+    assert_eq!(names(cx), vec![None, Some("blue".to_owned()), Some("red".to_owned())]);
+    // A hidden one stays hidden where it is carried, and so does the one it passes. What the canvas shows is
+    // read once the view has handed it over, which it does after its own update.
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+    const CLEAR: [u8; 4] = [0, 0, 0, 0];
+    let canvas_shows = |cx: &mut VisualTestContext, at: (i32, i32)| {
+        cx.run_until_parked();
+        pixel(&shown(&editor, cx), at.0, at.1)
+    };
+    assert_eq!(canvas_shows(cx, (4, 1)), BLUE, "the blue alone, under the red that does not reach so far");
+    parts.update(cx, |parts, cx| parts.show_layer(1, false, cx));
+    assert_eq!(canvas_shows(cx, (4, 1)), CLEAR, "the blue hidden");
+    // The blue, hidden, carried up over the red: hidden where it goes, and the red shows alone.
+    parts.update(cx, |parts, cx| parts.take_in_hand(Some(1), cx));
+    parts.update(cx, |parts, cx| parts.carry(true, cx));
+    assert_eq!(names(cx), vec![None, Some("red".to_owned()), Some("blue".to_owned())]);
+    assert_eq!(parts.read_with(cx, |parts, _| (parts.shows(1), parts.shows(2))), (true, false));
+    assert_eq!((canvas_shows(cx, (2, 1)), canvas_shows(cx, (4, 1))), (RED, CLEAR), "the red alone shows");
+    // The red hidden, and the blue carried back down under it: the red hidden still, on top.
+    parts.update(cx, |parts, cx| parts.show_layer(2, true, cx));
+    parts.update(cx, |parts, cx| parts.show_layer(1, false, cx));
+    assert_eq!((canvas_shows(cx, (2, 1)), canvas_shows(cx, (1, 1))), (BLUE, CLEAR), "the blue alone shows");
+    parts.update(cx, |parts, cx| parts.take_in_hand(Some(2), cx));
+    parts.update(cx, |parts, cx| parts.carry(false, cx));
+    assert_eq!(names(cx), vec![None, Some("blue".to_owned()), Some("red".to_owned())]);
+    assert_eq!(parts.read_with(cx, |parts, _| (parts.shows(1), parts.shows(2))), (true, false), "the red hidden still, on top");
+    assert_eq!((canvas_shows(cx, (2, 1)), canvas_shows(cx, (1, 1))), (BLUE, CLEAR), "and still the blue alone shows");
+    // The red shown again and taken in hand: into the one under it, the two as they show together, called as
+    // that one is.
+    parts.update(cx, |parts, cx| parts.show_layer(2, true, cx));
+    assert_eq!(canvas_shows(cx, (2, 1)), RED);
+    parts.update(cx, |parts, cx| parts.take_in_hand(Some(2), cx));
+    parts.update(cx, |parts, cx| parts.merge_down(cx));
+    assert_eq!(names(cx), vec![None, Some("blue".to_owned())], "called as the one under it is");
+    let merged = &layers(&editor, cx)[1].1;
+    assert_eq!(&merged[(1 * 10 + 1) * 4..(1 * 10 + 1) * 4 + 4], &RED, "the red alone where only it is");
+    assert_eq!(&merged[(1 * 10 + 2) * 4..(1 * 10 + 2) * 4 + 4], &RED, "the red over the blue");
+    assert_eq!(&merged[(1 * 10 + 4) * 4..(1 * 10 + 4) * 4 + 4], &BLUE, "the blue alone");
+    assert_eq!(&merged[..4], &CLEAR);
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.undo(cx)));
+    cx.run_until_parked();
+    assert_eq!(names(cx), vec![None, Some("blue".to_owned()), Some("red".to_owned())], "one step");
 }

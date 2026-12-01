@@ -51,8 +51,6 @@ const RING: i32 = 6;
 /// The seed asked of a model that takes one: the same each time, so that asking again makes the same.
 const SEED: i64 = 7;
 
-/// The part the screenshot check asks for.
-pub const CHECK_THING: &str = "her hair";
 
 /// The moves, each a way of getting a part out of the picture with a model, or without one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -576,13 +574,15 @@ impl Parts {
         cx.notify();
     }
 
-    /// For the screenshot check: the view set to keep a part of the frame, and asked for it. `cli` is where
-    /// `sd-cli` is; with `model` a model of this machine is asked as the settings say it, else the first profile
-    /// the settings have. The part is [`CHECK_THING`]. The size of the picture the parts are cut from.
+    /// For the screenshot check: the view set to keep `thing` of the frame, with `remove` named as what goes,
+    /// and asked for it. `cli` is where `sd-cli` is; with `model` a model of this machine is asked as the
+    /// settings say it, else the first profile the settings have. The size of the picture the parts are cut from.
     pub fn check_setup(
         &mut self,
         cli: PathBuf,
         model: Option<crate::settings::Profile>,
+        thing: &str,
+        remove: &str,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<(i32, i32)> {
         self.set_cli(cli, cx);
@@ -590,8 +590,13 @@ impl Parts {
             self.set_profile(model, cx);
         }
         anyhow::ensure!(self.model().is_some(), "no model is there to be asked");
-        let thing = self.thing.clone();
-        thing.update(cx, |input, cx| input.set_text(CHECK_THING, cx));
+        let thing_input = self.thing.clone();
+        thing_input.update(cx, |input, cx| input.set_text(thing.to_owned(), cx));
+        let remove_input = self.remove.clone();
+        remove_input.update(cx, |input, cx| input.set_text(remove.to_owned(), cx));
+        // What was typed into the fields reaches the prompt when the view is told of it, after this update: the
+        // prompt is made from the sentence here and now, for it is asked at once.
+        self.prompt_from_sentence(cx);
         let size = (self.source.w, self.source.h);
         self.go(cx);
         Ok(size)
@@ -802,9 +807,14 @@ impl Parts {
         });
         if moved {
             self.hand = Some(to);
-            if let Some(hidden) = (self.hidden.contains(&at)).then_some(at) {
-                self.hidden.retain(|at| *at != hidden);
-                self.hidden.push(to);
+            // The one carried and the one it passed change places among the hidden too: a hidden one stays
+            // hidden where it is put, and shows nowhere else.
+            for hidden in &mut self.hidden {
+                *hidden = match *hidden {
+                    place if place == at => to,
+                    place if place == to => at,
+                    place => place,
+                };
             }
             self.made_again(cx);
         }
@@ -1711,9 +1721,11 @@ impl Parts {
             if self.generator.reserve > 0.0 {
                 params.insert(param::RESERVE.to_owned(), serde_json::json!(self.generator.reserve));
             }
-            if self.generator.vae_tiling {
-                params.insert(param::TILING.to_owned(), serde_json::json!(true));
-            }
+            // Always with the decoding in tiles, whatever the settings say for generating: every move shows the
+            // model a picture, and the tiles change how it reads one. Measured on the picture of the experience
+            // record with Qwen 2.1 Turbo, asked for the hair alone: with the tiles 43,628 pixels came back, the
+            // hair; without them 110,260, a deal more than the hair.
+            params.insert(param::TILING.to_owned(), serde_json::json!(true));
             params.insert(
                 param::LORAS.to_owned(),
                 serde_json::Value::Array(
@@ -1730,23 +1742,26 @@ impl Parts {
             let value = self.values.get(&parameter.name).cloned().unwrap_or_else(|| parameter.default.clone());
             params.insert(parameter.name.clone(), value);
         }
-        let from = self.cutting_from();
+        // The model is shown the picture as it stood on its sheet, its clear made solid in the colour under it:
+        // asked for a part of it with a clear background instead, the model gave most of the figure cleaned up
+        // rather than the part (`parts::solid` says the numbers).
+        let from = parts::solid(&self.cutting_from());
         let region = self.region.clone();
         let painted = !model.is_local();
         let (images, region, transparent) = match self.moving {
-            Move::Keep | Move::Body | Move::Batch => (vec![Input::Reference((*from).clone())], None, true),
+            Move::Keep | Move::Body | Move::Batch => (vec![Input::Reference(from.clone())], None, true),
             // The ring is shown, whatever the model takes: a model does not see its own mask.
             Move::Circle => {
                 params.insert(param::REGION_WAY.to_owned(), "paint".into());
                 params.insert(param::CUE_STYLE.to_owned(), "outline".into());
                 params.insert(param::CUE_WIDTH.to_owned(), serde_json::json!(self.ring()));
-                (vec![Input::Base((*from).clone())], Some(region), true)
+                (vec![Input::Base(from.clone())], Some(region), true)
             }
             Move::Erase => {
                 if painted {
                     params.insert(param::REGION_WAY.to_owned(), "paint".into());
                 }
-                (vec![Input::Base((*from).clone())], Some(region), true)
+                (vec![Input::Base(from.clone())], Some(region), true)
             }
             Move::Fill => {
                 // The layer in hand over white, so that what is drawn into the hole is drawn, and not cleared.
@@ -1764,7 +1779,7 @@ impl Parts {
                 }
                 (vec![Input::Base(over)], Some(region), false)
             }
-            Move::Decompose => (vec![Input::Base((*from).clone())], None, false),
+            Move::Decompose => (vec![Input::Base(from.clone())], None, false),
             Move::Split => return Err(i18n::text(cx, "parts.needs_layer")),
         };
         Ok(Job {
@@ -2023,14 +2038,10 @@ impl Parts {
                     // A run of `sd-cli` that failed left its folder for looking into.
                     self.failed = failure.dir.clone();
                     self.problem = Some(if failure.kind == Blame::OutOfMemory {
-                        let tiled = self.generator.vae_tiling;
-                        i18n::text_with(
-                            cx,
-                            if tiled { "gen.card_full_tiled" } else { "gen.card_full" },
-                            &[("message", &failure.message)],
-                        )
-                        .to_string()
-                        .into()
+                        // The view always asks with the decoding in tiles: there is nothing left to turn on.
+                        i18n::text_with(cx, "gen.card_full_tiled", &[("message", &failure.message)])
+                            .to_string()
+                            .into()
                     } else if online {
                         studio::said_of(&failure, cx)
                     } else {

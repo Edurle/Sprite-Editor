@@ -301,6 +301,18 @@ pub fn export_name(at: usize, name: Option<&str>) -> String {
     format!("{:02}-{}.png", at + 1, file_safe(name.unwrap_or("part")))
 }
 
+/// `picture` with every pixel showing whole: what was clear keeps the colour it had under it. For showing a
+/// model a picture as it stood on its sheet, before anything in it was made clear. Qwen Image 2.1 Turbo, asked
+/// for the hair alone of the picture of the experience record, gave 43,804 pixels shown the picture solid and
+/// 107,454 shown it with its background clear: most of the figure, and not the hair.
+pub fn solid(picture: &SheetImage) -> SheetImage {
+    let mut out = picture.clone();
+    for pixel in out.bgra.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    out
+}
+
 /// The box of the picture a `w x h` layer of a frame covers, as every layer does: its whole.
 pub fn whole(w: i32, h: i32) -> Rect {
     Rect::new(0, 0, w, h)
@@ -629,6 +641,23 @@ mod tests {
         assert_eq!(file_safe("左上的纯蓝色正圆形"), "左上的纯蓝色正圆形");
         assert_eq!(file_safe(" skirt trail "), "skirt trail");
         assert_eq!(whole(4, 3), Rect::new(0, 0, 4, 3));
+    }
+
+    #[test]
+    fn what_was_clear_is_made_solid_in_the_colour_it_keeps_under_it() {
+        let layer = picture(3, 2, &[RED, bgra(9, 8, 7, 0), bgra(9, 8, 7, 7), bgra(1, 2, 3, 200), CLEAR, BLUE]);
+        let whole = solid(&layer);
+        assert_eq!(
+            whole.bgra,
+            [RED, bgra(9, 8, 7, 255), bgra(9, 8, 7, 255), bgra(1, 2, 3, 255), bgra(0, 0, 0, 255), BLUE]
+                .iter()
+                .flat_map(|pixel| pixel.iter())
+                .copied()
+                .collect::<Vec<u8>>(),
+            "every pixel whole, the colours as they were, also under what was clear"
+        );
+        assert_eq!((whole.w, whole.h), (3, 2));
+        assert_eq!(layer.pixel(1, 0), Some(bgra(9, 8, 7, 0)), "the picture itself is as it was");
     }
 
     #[test]

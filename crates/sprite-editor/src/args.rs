@@ -72,11 +72,16 @@ pub struct Args {
     /// With `--generate` or `--split`: ask a service instead of `sd-cli`, with a stand-in for the service inside
     /// the program answering on this machine; for the checks on asking online, which costs nothing.
     pub online: bool,
+    /// With `--split`: a file saying what is asked for on the picture, as the parts view's fields say it: `thing`,
+    /// what is kept; `remove`, what goes, when anything is said of it; `ring`, where the ellipse is drawn,
+    /// `x0, y0, x1, y1` in the picture's pixels; and `ringed`, what is kept inside it, when anything else is.
+    /// Without it a part called "her hair" is kept, and the middle third of the frame is ringed.
+    pub split_case: Option<PathBuf>,
 }
 
 impl Args {
     /// How to call the editor.
-    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR] | --generate [--gen-cli FILE] [--gen-models FILE] [--online] | --split [--gen-cli FILE] [--gen-models FILE] [--online]]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH] [--ask]";
+    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR] | --generate [--gen-cli FILE] [--gen-models FILE] [--online] | --split [--gen-cli FILE] [--gen-models FILE] [--online] [--split-case FILE]]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH] [--ask]";
 
     /// Reads arguments from `words`.
     pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
@@ -136,6 +141,7 @@ impl Args {
                     args.gen_models = Some(PathBuf::from(value("--gen-models")?))
                 }
                 "--online" => args.online = true,
+                "--split-case" => args.split_case = Some(PathBuf::from(value("--split-case")?)),
                 option if option.starts_with('-') => bail!("unknown option {option}"),
                 sheet => args.path = Some(PathBuf::from(sheet)),
             }
@@ -163,6 +169,9 @@ impl Args {
         }
         if args.online && !(args.generate || args.split) {
             bail!("--online is of generating or of splitting; give --generate or --split too");
+        }
+        if args.split_case.is_some() && !args.split {
+            bail!("--split-case is of splitting; give --split too");
         }
         if (args.onion || args.gif.is_some()) && !args.animate {
             bail!("--onion and --gif are of an animation; give --animate too");
@@ -404,6 +413,8 @@ mod tests {
         assert_eq!(args.gen_cli.as_deref(), Some(Path::new("sd-cli")));
         assert_eq!(args.gen_models.as_deref(), Some(Path::new("model.json")));
         assert_eq!(args.shot.as_deref(), Some(Path::new("cut.png")));
+        let args = Args::from(words("a.png --split --split-case thorn.json")).expect("valid");
+        assert_eq!(args.split_case.as_deref(), Some(Path::new("thorn.json")));
     }
 
     #[test]
@@ -444,6 +455,8 @@ mod tests {
             "a.png --gen-cli sd-cli",
             "a.png --split --gen-cli",
             "--split --shot",
+            "a.png --split-case thorn.json",
+            "a.png --generate --split-case thorn.json",
         ] {
             let error = Args::from(words(text)).expect_err(text);
             assert!(!error.to_string().is_empty(), "{text}");

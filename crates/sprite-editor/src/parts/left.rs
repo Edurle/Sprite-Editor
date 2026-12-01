@@ -111,6 +111,10 @@ fn model(parts: &mut Parts, cx: &mut Context<Parts>) -> AnyElement {
                 .child(Caption::new(state).text_color(subtle));
         }
     }
+    // What the model is shown of the picture, said once a move asks one.
+    if parts.moving().task().is_some() {
+        body = body.child(Caption::new(i18n::text(cx, "parts.solid_shown")).text_color(subtle));
+    }
     if let Some(missing) = parts.model().and_then(|model| parts.catalog_missing(model)) {
         body = body.child(Caption::new(super::studio::lacking_of(&missing, cx)).text_color(danger_of(cx)));
     }

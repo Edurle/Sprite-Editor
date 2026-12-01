@@ -436,6 +436,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("parts.needs_into", "先写补成什么。"),
     ("parts.needs_names", "一行写一个部件名。"),
     ("parts.needs_thing_place", "批量抠的提示词里要留着 {place}，每一行的名字填在那里。"),
+    ("parts.solid_shown", "模型看到的是原图：透明的地方按底色填实。"),
     ("parts.panel_stack", "部件栈"),
     ("parts.unnamed", "（未命名）"),
     ("parts.source", "原图"),

@@ -470,6 +470,7 @@ pub const TABLE: &[(&str, &str)] = &[
     ("parts.needs_into", "Say what to fill it with first."),
     ("parts.needs_names", "Write a part's name on each line."),
     ("parts.needs_thing_place", "The batch's prompt needs {place} in it, where the name on each line goes."),
+    ("parts.solid_shown", "The model is shown the picture as it stood on its sheet, its clear made solid."),
     ("parts.panel_stack", "Parts"),
     ("parts.unnamed", "(unnamed)"),
     ("parts.source", "Source"),

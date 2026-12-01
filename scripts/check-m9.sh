@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # M9's acceptance checks, in one command:
 #
-#   scripts/check-m9.sh FIXTURES [SD-CLI MODEL]
+#   scripts/check-m9.sh FIXTURES [SD-CLI MODEL PICTURE CASE]
 #
 # Builds the release binaries, the editor with the stand-in service built in, and runs the tests. FIXTURES names
 # a folder holding the sample sheets, told by "Blue Mary" in their file names. Nothing of this needs a graphics
@@ -18,9 +18,12 @@
 #     stopped while the service holds its answer, the view free within a second (--split --online --shot --verify);
 #   - the key said is found kept in that folder, for its owner alone to read, and in the settings nowhere;
 #   - an sd-cli that is not there fails the check, and says so in its own words, with an exit that is not 0;
-#   - with SD-CLI and MODEL, the parts view asks the real model for a part of the frame, a part inside a ring
-#     and an erasing: what comes is taken and undone, as above; the window is held against what came only when
-#     the frame is whole on the screen at a whole scale (--split --gen-cli --gen-models).
+#   - with SD-CLI, MODEL, PICTURE and CASE, the parts view asks the real model for what CASE says of PICTURE: a
+#     part kept, a part inside a ring and the taking away of that part, taken and undone as above; the window is
+#     held against what came only when the picture is whole on the screen at a whole scale (--split --gen-cli
+#     --gen-models --split-case). CASE is a file saying `thing`, `remove`, `ring` and `ringed`, as
+#     scripts/split-case-experience.json does for the picture of the experience record. What a model makes of a
+#     picture is the model's: a candidate that shows nothing fails the check, and is said so.
 #
 # Nothing may cover the window while it is read back: the compositor sends a covered window a frame a second,
 # and a hidden one none. Keep it in front and run again.
@@ -30,9 +33,15 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-fixtures=${1:?usage: scripts/check-m9.sh FIXTURES [SD-CLI MODEL], FIXTURES a folder with the sample sheets}
+fixtures=${1:?usage: scripts/check-m9.sh FIXTURES [SD-CLI MODEL PICTURE CASE], FIXTURES a folder with the sample sheets}
 cli=${2:-}
 model=${3:-}
+picture=${4:-}
+case_file=${5:-}
+if [[ ( -n "$cli" || -n "$model" || -n "$picture" || -n "$case_file" ) && ( -z "$cli" || -z "$model" || -z "$picture" || -z "$case_file" ) ]]; then
+    echo "== usage: with a real model give all four: SD-CLI MODEL PICTURE CASE"
+    exit 2
+fi
 out=${TMPDIR:-/tmp}/sprite-editor-check
 mkdir -p "$out"
 
@@ -90,8 +99,8 @@ else
     timeout "$timeout" "${through_xwayland[@]}" "$binary" "$blue" --split \
         --shot "$out/m9-stand-in.png" --verify > "$log" 2>&1 || status=1
     lines_of "$log"
-    said "$log" 'split: asked the stand-in beside the editor over the parts view for a part of a frame' 1
-    said "$log" 'split: 1 candidate came, [0-9]+ x [0-9]+, to be called "her hair"' 1
+    said "$log" 'split: asked the stand-in beside the editor over the parts view for a part of a frame [0-9]+ x [0-9]+, called "her hair"' 1
+    said "$log" 'split: 1 candidate came, [0-9]+ x [0-9]+, to be called "her hair"; it shows [0-9]+ of [0-9]+ pixels' 1
     said "$log" 'split: taken: 1 layer\(s\) before, 2 after, the top called "her hair"' 1
     said "$log" 'split: the parts would be written as \["01-her hair.png"\]' 1
     said "$log" "split: taken: the ring's part as a layer; 3 layers stand" 1
@@ -107,7 +116,7 @@ else
     lines_of "$log"
     said "$log" 'split: asked Seedream 5.5 of the stand-in service' 1
     # The frame of the first slice is 80 x 96: too few pixels for the service, and it goes out eleven times larger.
-    said "$log" 'the size sent 880x1056, and it comes back the size of the frame: true' 1
+    said "$log" 'the size sent 880x1056, and it comes back the size of the frame: true; it shows [0-9]+ of [0-9]+ pixels' 1
     said "$log" "split: the ring is in the picture the service was shown: [0-9]+ pixel\(s\) of red" 1
     said "$log" 'split: taken: the layers: \["", "her hair", "her hair", "the body as a base", "the head", "the staff"\]; the split asked for: true' 1
     # Free within a second: three figures of milliseconds at most.
@@ -153,12 +162,13 @@ KEYS
     said "$log" '^split: PASS$' 0
 
     if [[ -n "$cli" && -n "$model" ]]; then
-        echo "== the real model: a part kept, a part inside a ring, an erasing, over the parts view; taken and undone"
+        echo "== the real model on $(basename "$picture"), asked for what $(basename "$case_file") says: a part kept, a part inside a ring, the part taken away, over the parts view; taken and undone"
         log="$out/m9-real.log"
-        timeout "$timeout" "${through_xwayland[@]}" "$binary" "$blue" --split \
-            --gen-cli "$cli" --gen-models "$model" --shot "$out/m9-real.png" --verify > "$log" 2>&1 || status=1
+        timeout "$timeout" "${through_xwayland[@]}" "$binary" "$picture" --split \
+            --gen-cli "$cli" --gen-models "$model" --split-case "$case_file" \
+            --shot "$out/m9-real.png" --verify > "$log" 2>&1 || status=1
         lines_of "$log"
-        said "$log" "^split: taken: 1 layer\(s\) before, 2 after, the top called \"her hair\"" 1
+        said "$log" '^split: taken: 1 layer\(s\) before, 2 after, the top called ".*"$' 1
         said "$log" '^split: PASS$' 1
         if grep -q -F -e 'not held against the window' "$log"; then
             echo "== the frame is not whole on the screen at a whole scale: the window is not held against it, as said"
