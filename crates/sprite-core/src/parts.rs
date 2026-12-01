@@ -6,6 +6,10 @@
 //! showing, and what the stack comes to is read against the source: how far it stands from it, pixel by pixel,
 //! and where nothing covers it. Every function is a plain one of its inputs.
 
+use std::path::{Path, PathBuf};
+
+use anyhow::Context as _;
+
 use crate::{SheetImage, frame::over, mask::{Mask, SOLID, amount}, rect::Rect};
 
 /// Yellow, as a picture of the difference marks what stands far from the source.
@@ -300,6 +304,20 @@ pub fn export_name(at: usize, name: Option<&str>) -> String {
 /// The box of the picture a `w x h` layer of a frame covers, as every layer does: its whole.
 pub fn whole(w: i32, h: i32) -> Rect {
     Rect::new(0, 0, w, h)
+}
+
+/// Writes every part of `plan` into `dir`, each as its own picture of `w x h`, and says where each went, in the
+/// plan's order: the parts are the layers over the source, and the folder is taken to be there. A part that
+/// cannot be written ends the writing there, and the ones before it stand.
+pub fn written(dir: &Path, w: i32, h: i32, plan: &[(String, Vec<u8>)]) -> anyhow::Result<Vec<PathBuf>> {
+    let mut written = Vec::with_capacity(plan.len());
+    for (name, bgra) in plan {
+        let path = dir.join(name);
+        let png = SheetImage::png_of(w, h, bgra).with_context(|| format!("the part {} cannot be written as a PNG", path.display()))?;
+        std::fs::write(&path, &png).with_context(|| format!("could not write {}", path.display()))?;
+        written.push(path);
+    }
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -611,5 +629,32 @@ mod tests {
         assert_eq!(file_safe("左上的纯蓝色正圆形"), "左上的纯蓝色正圆形");
         assert_eq!(file_safe(" skirt trail "), "skirt trail");
         assert_eq!(whole(4, 3), Rect::new(0, 0, 4, 3));
+    }
+
+    #[test]
+    fn every_part_is_written_as_its_own_picture_and_reads_back_as_its_layer() {
+        // A folder of the test's own, gone afterwards; nothing else is written anywhere.
+        let dir = std::env::temp_dir().join(format!("sprite-core-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("make a folder");
+        let (first, second) = (picture(3, 2, &[RED, CLEAR, BLUE, CLEAR, BLUE, RED]), picture(3, 2, &[CLEAR; 6]));
+        let plan = [
+            (export_name(0, Some("staff/top")), first.bgra.clone()),
+            (export_name(1, None), second.bgra.clone()),
+        ];
+        let went = written(&dir, 3, 2, &plan).expect("written");
+        assert_eq!(
+            went.iter().map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            ["01-staff_top.png", "02-part.png"],
+            "in the plan's order, the lowest first"
+        );
+        for (path, layer) in went.iter().zip([&first, &second]) {
+            let back = SheetImage::load(path).expect("read back");
+            assert_eq!(((back.w, back.h), back.bgra), ((3, 2), layer.bgra.clone()), "{}", path.display());
+        }
+        // Over a folder that is not there, nothing can be written, and it is said which.
+        let error = written(&dir.join("nowhere"), 3, 2, &plan).expect_err("no folder");
+        assert!(error.to_string().contains("could not write"), "{error:#}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

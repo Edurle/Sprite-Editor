@@ -20,7 +20,7 @@ use sprite_editor::{
     canvas::Canvas,
     i18n,
     keys,
-    parts::{Accept, Move, Parts, RegionTool},
+    parts::{Accept, Move, Parts, RegionTool, Wear},
 };
 
 /// A path for a scratch file; each call gives a new name.
@@ -56,6 +56,34 @@ fn framed(name: &str) -> PathBuf {
             }
             Some(_) => frame,
             None => paper,
+        }
+    });
+    let dir = scratch(&name.replace(".png", ""));
+    std::fs::create_dir_all(&dir).expect("make a folder");
+    let path = dir.join(name);
+    png.save(&path).expect("write a PNG");
+    path
+}
+
+/// A sheet of green paper holding one frame of magenta, `w x h`, with a blue ink block a third of the way in;
+/// where it was written.
+fn one_frame(name: &str, w: i32, h: i32) -> PathBuf {
+    let (paper, frame, ink) = (
+        image::Rgba([0x66, 0xFF, 0x66, 255]),
+        image::Rgba([0xFF, 0x00, 0xFF, 255]),
+        image::Rgba([0x20, 0x40, 0x80, 255]),
+    );
+    let (x0, y0) = (3, 3);
+    let png = image::RgbaImage::from_fn((w + 6) as u32, (h + 6) as u32, |x, y| {
+        let (x, y) = (x as i32, y as i32);
+        let in_frame = (x0..x0 + w).contains(&x) && (y0..y0 + h).contains(&y);
+        let in_ink = (x0 + w / 3..x0 + w / 3 + 4).contains(&x) && (y0 + h / 3..y0 + h / 3 + 4).contains(&y);
+        if in_ink {
+            ink
+        } else if in_frame {
+            frame
+        } else {
+            paper
         }
     });
     let dir = scratch(&name.replace(".png", ""));
@@ -125,6 +153,33 @@ fn frame_open<'a>(
     cx.run_until_parked();
     draw(cx);
     (editor, cx)
+}
+
+/// An editor with the one frame of [`one_frame`], `w x h`, on show, each of its pixels `scale` device pixels wide.
+fn sized_open<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+    w: i32,
+    h: i32,
+    scale: f32,
+) -> (Entity<Editor>, &'a mut VisualTestContext) {
+    let path = one_frame(name, w, h);
+    let (editor, cx) = editor(cx, args(&path, scale));
+    cx.run_until_parked();
+    draw(cx);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    let at = over(&editor, cx, 3.5 + w as f32 / 2.0, 3.5 + h as f32 / 2.0);
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    cx.cx.update(|cx| editor.update(cx, |editor, cx| editor.make_frame(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    (editor, cx)
+}
+
+/// What the view says for a key of its words.
+fn said(cx: &VisualTestContext, key: &str) -> String {
+    cx.read(|cx| i18n::text(cx, key)).to_string()
 }
 
 /// How many frames the document holds.
@@ -785,15 +840,24 @@ fn the_parts_are_written_under_their_number_in_the_stack_and_their_name(cx: &mut
     assert_eq!((w, h), (10, 8));
     assert_eq!(plan.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), vec!["01-法杖.png"], "the lowest part is 01");
     assert_eq!(plan[0].1.len(), 10 * 8 * 4);
-    // What is written reads back as the layer, on a thread of its own, to a folder of the test's.
+    // A second part over it, and both written as the view writes them, to a folder of the test's.
+    red_over(&editor, cx);
+    let (_, plan) = parts.read_with(cx, |parts, cx| parts.export_plan(cx)).expect("a plan");
+    assert_eq!(plan.len(), 2);
     let dir = scratch("exported");
     std::fs::create_dir_all(&dir).expect("make a folder");
-    for (name, bgra) in &plan {
-        let png = SheetImage::png_of(w, h, bgra).expect("a PNG");
-        std::fs::write(dir.join(name), png).expect("written");
+    let went = sprite_core::parts::written(&dir, w, h, &plan).expect("written");
+    assert_eq!(went.len(), 2);
+    // Each reads back, by another reader than ours, as its layer: pixel for pixel, alpha and all.
+    for (path, (_, bgra)) in went.iter().zip(&plan) {
+        let read = image::open(path).expect("another reader reads it").to_rgba8();
+        assert_eq!((read.width(), read.height()), (w as u32, h as u32), "as large as the source");
+        let mine = SheetImage::load(path).expect("read back");
+        assert_eq!(mine.bgra, *bgra, "{}", path.display());
+        for (mine, theirs) in mine.bgra.chunks_exact(4).zip(read.pixels()) {
+            assert_eq!([mine[2], mine[1], mine[0], mine[3]], theirs.0, "{}", path.display());
+        }
     }
-    let back = SheetImage::load(&dir.join("01-法杖.png")).expect("read back");
-    assert_eq!(back.bgra, layers(&editor, cx)[1].1, "pixel for pixel, alpha and all");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -822,4 +886,302 @@ fn the_reading_says_how_far_the_stack_stands_from_the_source_and_what_is_hidden_
     assert_eq!(pixel(&shown, 7, 7), [0, 0, 0, 0], "where the source shows nothing, nothing is marked");
     parts.update(cx, |parts, cx| parts.set_shadow(true, cx));
     assert!(parts.read_with(cx, |parts, _| parts.shadow()) && !parts.read_with(cx, |parts, _| parts.difference()));
+}
+
+/// A models file that has the three services answered by the stand-in, every model asked of it with a key: the
+/// view set up for the moves that go to a service.
+fn online_parts<'a>(
+    cx: &'a mut TestAppContext,
+    server: &Server,
+    model: &str,
+    key: &str,
+) -> (Entity<Editor>, Entity<Parts>, &'a mut VisualTestContext) {
+    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
+    let parts = open(&editor, cx);
+    editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(server)), cx));
+    cx.run_until_parked();
+    parts.update(cx, |parts, cx| {
+        parts.choose_model(model, cx);
+        parts.set_key(key, cx);
+    });
+    (editor, parts, cx)
+}
+
+/// The answer of a stand-in Bailian: a picture at an address, fetched as large as was asked.
+fn bailian_answer(server: &Server, colour: [u8; 4]) {
+    server.script().with(
+        "/services/aigc",
+        vec![Reply::ok(json!({ "output": { "choices": [{ "message": { "content": [
+            { "image": format!("{}/tos/one.png", server.url) }
+        ] } }] } }))],
+    );
+    server.script().with("/tos/", vec![Reply::as_asked(colour)]);
+}
+
+#[gpui::test]
+fn the_body_layer_is_asked_for_in_a_sentence_that_keeps_its_clothing(cx: &mut TestAppContext) {
+    let cli = fake("ok");
+    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
+    let parts = open(&editor, cx);
+    parts.update(cx, |parts, cx| {
+        parts.set_cli(cli, cx);
+        parts.set_moving(Move::Body, cx);
+    });
+    let prompt = |cx: &mut VisualTestContext| {
+        parts.read_with(cx, |parts, cx| parts.prompt().read(cx).text().to_owned())
+    };
+    // The view's own sentence, with the least of clothing in it as the view has it chosen; what asks for a clear
+    // background is the model layer's to say.
+    let bikini = prompt(cx);
+    assert!(bikini.contains("close-fitting plain black skimpy bikini, a triangle top and briefs that cover the chest and hips"), "{bikini}");
+    assert!(!bikini.contains("{wear}") && !bikini.contains("This is an RGBA"), "{bikini}");
+    parts.update(cx, |parts, cx| parts.set_wear(Wear::Briefs, cx));
+    assert!(prompt(cx).contains("close-fitting plain black pair of briefs that cover the hips"), "{}", prompt(cx));
+    // The layer is called by the thing said, and with nothing said nothing is asked.
+    parts.update(cx, |parts, cx| parts.go(cx));
+    assert!(parts.read_with(cx, |parts, _| parts.problem()).is_some(), "no thing said");
+    ask(&parts, cx, "the body");
+    assert_eq!(parts.read_with(cx, |parts, _| parts.problem()), None, "it came");
+    parts.update(cx, |parts, cx| parts.take(cx));
+    let taken = layers(&editor, cx);
+    assert_eq!(taken.len(), 2);
+    assert_eq!(taken[1].0.as_deref(), Some("the body"));
+}
+
+#[gpui::test]
+fn an_erasing_shows_the_service_a_flat_red_patch_and_the_next_part_is_cut_from_what_it_left(cx: &mut TestAppContext) {
+    const CAME: [u8; 4] = [30, 20, 10, 255];
+    let server = Server::start(Default::default());
+    bailian_answer(&server, CAME);
+    let (editor, parts, cx) = online_parts(cx, &server, "qwen-2.1-turbo", "sk-b");
+    parts.update(cx, |parts, cx| {
+        parts.set_moving(Move::Erase, cx);
+        parts.set_tool(RegionTool::Box, cx);
+    });
+    drag(&editor, cx, (2.5, 2.5), (5.5, 5.5), MouseButton::Left);
+    // A service sees a patch and not a mask: it has to be told what lies behind the thing taken away.
+    ask(&parts, cx, "the skirt front");
+    let problem = parts.read_with(cx, |parts, _| parts.problem()).expect("said").to_string();
+    assert!(problem.contains(&said(cx, "parts.needs_behind")), "{problem}");
+    assert!(server.asked_at("/services/aigc").is_empty(), "nothing was asked");
+    let behind = parts.read_with(cx, |parts, _| parts.behind().clone());
+    behind.update(cx, |input, cx| input.set_text("the side of her torso".to_owned(), cx));
+    cx.run_until_parked();
+    parts.update(cx, |parts, cx| parts.go(cx));
+    followed(&parts, cx);
+    assert_eq!(parts.read_with(cx, |parts, _| parts.problem()), None, "it came");
+    // What went out: the box painted flat red, and no other pixel of the picture touched.
+    let bodies = server.bodies_at("/services/aigc");
+    assert_eq!(bodies.len(), 1);
+    let shown = sprite_ai::fake::shown_in(&bodies[0], "/input/messages/0/content/0/image");
+    // The picture goes out grown, fifty-eight times each way, for the service's least size: each pixel a block.
+    let source = parts.read_with(cx, |parts, _| parts.source());
+    assert_eq!(((shown.w, shown.h), (source.w, source.h)), ((580, 464), (10, 8)));
+    for y in 0..8 {
+        for x in 0..10 {
+            let in_box = (2..6).contains(&x) && (2..6).contains(&y);
+            let want = if in_box { [0, 0, 255, 255] } else { pixel(&source, x, y) };
+            assert_eq!(shown.pixel(x * 58 + 29, y * 58 + 29), Some(want), "the block of ({x}, {y})");
+        }
+    }
+    assert_eq!(shown.pixel(116, 116), Some([0, 0, 255, 255]), "the patch begins where the box does");
+    assert_eq!(shown.pixel(348, 116), Some(pixel(&source, 6, 2)), "and ends where it does");
+    let text = bodies[0]["input"]["messages"][0]["content"][1]["text"].as_str().unwrap();
+    assert!(text.contains("Replace the flat red patch completely with the side of her torso"), "{text}");
+    // What came is the picture to cut from next: the service's inside the box, the source outside it.
+    parts.update(cx, |parts, cx| parts.take(cx));
+    let from = parts.read_with(cx, |parts, _| parts.cutting_from());
+    assert_eq!(pixel(&from, 3, 3), CAME, "inside");
+    assert_eq!(pixel(&from, 0, 0), pixel(&source, 0, 0), "outside");
+    assert_eq!(layers(&editor, cx).len(), 1, "and no layer of the document");
+    // The next part is cut from that, and comes back over the source as a layer.
+    parts.update(cx, |parts, cx| parts.set_moving(Move::Keep, cx));
+    ask(&parts, cx, "the staff");
+    assert_eq!(parts.read_with(cx, |parts, _| parts.problem()), None, "it came");
+    let bodies = server.bodies_at("/services/aigc");
+    assert_eq!(bodies.len(), 2);
+    let shown_again = sprite_ai::fake::shown_in(&bodies[1], "/input/messages/0/content/0/image");
+    assert_eq!((shown_again.w, shown_again.h), (580, 464), "grown as the first was");
+    for y in 0..8 {
+        for x in 0..10 {
+            assert_eq!(shown_again.pixel(x * 58 + 29, y * 58 + 29), from.pixel(x, y), "the block of ({x}, {y})");
+        }
+    }
+    parts.update(cx, |parts, cx| parts.take(cx));
+    let taken = layers(&editor, cx);
+    assert_eq!(taken.len(), 2);
+    assert_eq!(taken[1].0.as_deref(), Some("the staff"));
+}
+
+#[gpui::test]
+fn a_hole_is_shown_to_a_service_as_a_flat_red_patch_and_only_the_hole_takes_what_came(cx: &mut TestAppContext) {
+    const CAME: [u8; 4] = [30, 20, 10, 255];
+    let server = Server::start(Default::default());
+    bailian_answer(&server, CAME);
+    let (editor, parts, cx) = online_parts(cx, &server, "qwen-2.1-turbo", "sk-b");
+    red_over(&editor, cx);
+    parts.update(cx, |parts, cx| parts.take_in_hand(Some(1), cx));
+    // The hole is the clear of the layer: the wand in it.
+    parts.update(cx, |parts, cx| parts.set_tool(RegionTool::Wand, cx));
+    let at = over(&editor, cx, 6.5, 6.5);
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    parts.update(cx, |parts, cx| {
+        parts.set_moving(Move::Fill, cx);
+        let into = parts.fill_with().clone();
+        into.update(cx, |input, cx| input.set_text("hair".to_owned(), cx));
+    });
+    cx.run_until_parked();
+    parts.update(cx, |parts, cx| parts.go(cx));
+    followed(&parts, cx);
+    assert_eq!(parts.read_with(cx, |parts, _| parts.problem()), None, "it came");
+    // The layer over white with its hole in red: the red block is the same red, so the whole picture is.
+    let bodies = server.bodies_at("/services/aigc");
+    assert_eq!(bodies.len(), 1);
+    let shown = sprite_ai::fake::shown_in(&bodies[0], "/input/messages/0/content/0/image");
+    assert!(shown.bgra.chunks_exact(4).all(|pixel| pixel == [0, 0, 255, 255]));
+    let text = bodies[0]["input"]["messages"][0]["content"][1]["text"].as_str().unwrap();
+    assert!(text.contains("Replace the flat red patch completely with hair"), "{text}");
+    // Only the hole is the service's.
+    parts.update(cx, |parts, cx| parts.take(cx));
+    let filled = layers(&editor, cx);
+    assert_eq!(&filled[1].1[(6 * 10 + 6) * 4..(6 * 10 + 6) * 4 + 4], &CAME, "the hole filled");
+    assert_eq!(&filled[1].1[(2 * 10 + 2) * 4..(2 * 10 + 2) * 4 + 4], &[0, 0, 255, 255], "the red as it was");
+}
+
+#[gpui::test]
+fn a_small_picture_goes_out_grown_and_the_part_comes_back_in_its_place(cx: &mut TestAppContext) {
+    const CAME: [u8; 4] = [30, 20, 10, 255];
+    let server = Server::start(Default::default());
+    server.script().with(
+        "/images/generations",
+        vec![Reply::ok(json!({ "data": [{ "url": format!("{}/tos/one.png", server.url) }] }))],
+    );
+    // What comes is as large as what goes out, 864 x 1152: one block of nine by nine where the part is, at the
+    // ninth pixel of the picture's own size.
+    let mut came = SheetImage::new(864, 1152);
+    for y in 180..189 {
+        for x in 90..99 {
+            came.bgra[((y * 864 + x) * 4)..((y * 864 + x) * 4 + 4)].copy_from_slice(&CAME);
+        }
+    }
+    server.script().with("/tos/", vec![Reply::png(&came)]);
+    let (editor, cx) = sized_open(cx, "parts.png", 96, 128, 2.0);
+    let parts = open(&editor, cx);
+    editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(&server)), cx));
+    cx.run_until_parked();
+    parts.update(cx, |parts, cx| {
+        parts.choose_model("seedream-5.5", cx);
+        parts.set_key("sk-v", cx);
+    });
+    ask(&parts, cx, "the staff");
+    assert_eq!(parts.read_with(cx, |parts, _| parts.problem()), None, "it came");
+    // Out: nine times each way, each pixel of the picture a block of nine.
+    let bodies = server.bodies_at("/images/generations");
+    assert_eq!(bodies[0]["size"], "864x1152");
+    let shown = sprite_ai::fake::shown_in(&bodies[0], "/image");
+    assert_eq!((shown.w, shown.h), (864, 1152));
+    let source = parts.read_with(cx, |parts, _| parts.source());
+    for (x, y) in [(0, 0), (95, 127), (32, 42), (10, 20), (50, 60)] {
+        assert_eq!(shown.pixel(x * 9 + 4, y * 9 + 4), Some(pixel(&source, x, y)), "the block of ({x}, {y})");
+    }
+    // Back: the size of the picture again, and the part where it was.
+    parts.update(cx, |parts, cx| parts.take(cx));
+    let taken = layers(&editor, cx);
+    assert_eq!(taken.len(), 2);
+    let layer = SheetImage::from_bgra(96, 128, taken[1].1.clone()).expect("a layer is its frame's size");
+    assert_eq!(pixel(&layer, 10, 20), CAME, "the block's pixel, and only it");
+    assert_eq!(layer.bgra.chunks_exact(4).filter(|pixel| pixel[3] > 0).count(), 1);
+    assert_eq!(&taken[1].1[..4], &[0, 0, 0, 0]);
+}
+
+#[gpui::test]
+fn the_models_are_listed_with_what_keeps_each_from_being_asked_and_what_it_can_do(cx: &mut TestAppContext) {
+    let server = Server::start(Default::default());
+    let (editor, cx) = frame_open(cx, "parts.png", 8.0);
+    let parts = open(&editor, cx);
+    editor.update(cx, |editor, cx| editor.set_models_text(Some(answered_from(&server)), cx));
+    cx.run_until_parked();
+    // Only the services that keep the place of what they draw, and change a picture from one shown: each
+    // waiting for its key, said by the variable's name.
+    let offered = parts.read_with(cx, |parts, cx| parts.offered_all(cx));
+    let ids: Vec<&str> = offered.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, ["qwen-2.1-turbo", "qwen-2.1-pro", "seedream-5.5", "seedream-5.0-pro", "seedream-5.0-flash"]);
+    let lacking: Vec<String> = offered.iter().map(|model| model.lacking.as_deref().unwrap_or_default().to_owned()).collect();
+    assert!(lacking[0].contains("BAILIAN_API_KEY") && lacking[2].contains("ARK_API_KEY"), "{lacking:?}");
+    // A key said for Bailian: its two can be asked, the Ark's wait as before.
+    parts.update(cx, |parts, cx| {
+        parts.choose_model("qwen-2.1-turbo", cx);
+        parts.set_key("sk-b", cx);
+    });
+    let offered = parts.read_with(cx, |parts, cx| parts.offered_all(cx));
+    assert!(offered[0].lacking.is_none() && offered[1].lacking.is_none() && offered[2].lacking.is_some());
+    assert!(offered[0].name.contains("Qwen Image 2.1 Turbo"), "{}", offered[0].name);
+    // What each can do: only the Ark's split a picture into layers.
+    parts.update(cx, |parts, cx| parts.set_moving(Move::Decompose, cx));
+    let can: Vec<bool> = parts.read_with(cx, |parts, cx| parts.offered_all(cx)).iter().map(|model| model.can).collect();
+    assert_eq!(can, [false, false, true, true, true]);
+    // `sd-cli` said: a model of this machine comes first, by its profile's name, and splits nothing.
+    let cli = fake("ok");
+    parts.update(cx, |parts, cx| parts.set_cli(cli, cx));
+    let offered = parts.read_with(cx, |parts, cx| parts.offered_all(cx));
+    assert_eq!(offered.len(), 6);
+    assert!(offered[0].name.contains("Model 1") && !offered[0].can, "{}", offered[0].name);
+    assert!(offered[0].lacking.is_none(), "sd-cli is said to be where it is");
+}
+
+#[gpui::test]
+fn what_a_service_says_in_refusing_is_said_in_the_view_s_words_and_a_stop_at_once_sends_nothing_more(cx: &mut TestAppContext) {
+    let server = Server::start(Default::default());
+    server.script().with(
+        "/services/aigc",
+        vec![
+            Reply::refused(401, "InvalidApiKey", "Invalid API-key provided."),
+        ],
+    );
+    server.script().with(
+        "/images/generations",
+        vec![Reply::refused(404, "ModelNotOpen", "The model `doubao-seedream-5-5-261028` has not been activated")],
+    );
+    let (editor, parts, cx) = online_parts(cx, &server, "qwen-2.1-turbo", "sk-wrong");
+    // The key is not taken: said so, with what the service said and its mark of the request; the key never.
+    ask(&parts, cx, "the staff");
+    let problem = parts.read_with(cx, |parts, _| parts.problem()).expect("refused").to_string();
+    assert!(problem.starts_with(&said(cx, "ai.kind_auth")), "{problem}");
+    assert!(problem.contains("InvalidApiKey") && problem.contains("request id"), "{problem}");
+    assert!(!problem.contains("sk-wrong"), "the key is not said back: {problem}");
+    assert_eq!(parts.read_with(cx, |parts, _| parts.candidates_len()), 0);
+    // Not switched on, on the Ark: said so.
+    parts.update(cx, |parts, cx| {
+        parts.choose_model("seedream-5.5", cx);
+        parts.set_key("sk-v", cx);
+    });
+    ask(&parts, cx, "the staff");
+    let problem = parts.read_with(cx, |parts, _| parts.problem()).expect("refused").to_string();
+    assert!(problem.starts_with(&said(cx, "ai.kind_not_activated")) && problem.contains("ModelNotOpen"), "{problem}");
+    // Stopped at once: nothing more is sent, the view is free, and it says what a stop of an online run is. (A
+    // run stopped while the service holds its answer comes back within a tick of the model layer is the model
+    // layer's to show, and its tests do; a run waiting on a service holds this test's one thread, so it cannot
+    // be stopped from here meanwhile. The self-check does it in a real window.)
+    parts.update(cx, |parts, cx| parts.choose_model("qwen-2.1-turbo", cx));
+    parts.update(cx, |parts, cx| parts.go(cx));
+    assert!(parts.read_with(cx, |parts, _| parts.asking_now()));
+    parts.update(cx, |parts, cx| parts.stop(cx));
+    let stopped = std::time::Instant::now();
+    for _ in 0..100 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        if !parts.read_with(cx, |parts, _| parts.asking_now()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!parts.read_with(cx, |parts, _| parts.asking_now()), "the view is free again");
+    assert!(stopped.elapsed() < std::time::Duration::from_secs(1), "{} ms", stopped.elapsed().as_millis());
+    assert_eq!(server.asked_at("/services/aigc").len(), 1, "nothing more was sent");
+    assert_eq!(
+        parts.read_with(cx, |parts, _| (parts.candidates_len(), parts.problem())),
+        (0, Some(said(cx, "ai.stopped_online").into()))
+    );
+    assert_eq!(layers(&editor, cx).len(), 1, "nothing came into the document");
 }

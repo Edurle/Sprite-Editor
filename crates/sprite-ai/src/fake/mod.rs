@@ -20,6 +20,11 @@ pub enum Reply {
     Json(u16, Value),
     /// This status, these bytes, said to be of this type.
     Bytes(u16, &'static str, Vec<u8>),
+    /// 200 with a picture of one colour, as large as the request says it is: its `size`, written `WxH` or `W*H`,
+    /// at the top of the request or, as Bailian has it, among its `parameters`.
+    /// A picture fetched from an address says no size of its own, and comes as large as the last request did;
+    /// where nothing ever said one, 64 x 64.
+    Asked([u8; 4]),
     /// Say nothing this long, then answer as the one after would.
     Hold(Duration, Box<Reply>),
     /// End the connection without a word.
@@ -40,6 +45,11 @@ impl Reply {
     /// 200 with a picture of one colour, `w x h`.
     pub fn flat(w: i32, h: i32, bgra: [u8; 4]) -> Self {
         Self::png(&flat(w, h, bgra))
+    }
+
+    /// 200 with a picture of one colour, as large as the request it answers says; see [`Self::Asked`].
+    pub fn as_asked(bgra: [u8; 4]) -> Self {
+        Self::Asked(bgra)
     }
 
     /// A refusal with a code and a message, as a service that answers `{"error": {"code", "message"}}`.
@@ -65,11 +75,19 @@ pub fn shown_in(request: &Value, pointer: &str) -> SheetImage {
 
 /// A picture `w x h` of one colour.
 pub fn flat(w: i32, h: i32, bgra: [u8; 4]) -> SheetImage {
-    let mut image = SheetImage::new(w, h);
+    let mut image = SheetImage::new(w.max(0), h.max(0));
     for pixel in image.bgra.chunks_exact_mut(4) {
         pixel.copy_from_slice(&bgra);
     }
     image
+}
+
+/// The size a request says, as the services take it: `WxH` with a letter between, or `W*H` with a star.
+fn size_of(said: &str) -> Option<(i32, i32)> {
+    let said = said.trim();
+    let at = said.find(['x', 'X', '*'])?;
+    let side = |side: &str| side.trim().parse::<i32>().ok().filter(|side| *side > 0);
+    Some((side(&said[..at])?, side(&said[at + 1..])?))
 }
 
 /// What was asked of the stand-in.
@@ -114,6 +132,8 @@ pub struct Script {
     routes: Vec<Route>,
     /// Everything that was asked, in the order it was.
     asked: Vec<Asked>,
+    /// The size the last request said, for the picture fetched from an address it gave.
+    size_asked: Option<(i32, i32)>,
 }
 
 impl Script {
@@ -161,6 +181,13 @@ impl Script {
 
     /// The reply to `asked`, keeping what was asked.
     pub fn answer(&mut self, asked: Asked) -> Reply {
+        // The services say it at the top of the request, Bailian among its parameters.
+        let said = asked.json().and_then(|body| {
+            body["size"].as_str().or_else(|| body["parameters"]["size"].as_str()).and_then(size_of)
+        });
+        if said.is_some() {
+            self.size_asked = said;
+        }
         let reply = match self.routes.iter_mut().find(|route| asked.path.contains(&route.path)) {
             Some(route) if route.replies.len() > 1 => route.replies.pop_front().expect("one still to come"),
             Some(route) => route.replies.front().cloned().expect("an answer for ever"),
@@ -175,7 +202,26 @@ impl Script {
             ),
         };
         self.asked.push(asked);
-        reply
+        Self::settled(reply, said.or(self.size_asked))
+    }
+
+    /// The reply with every picture asked for as large as was said made one of bytes, through what it holds.
+    fn settled(reply: Reply, said: Option<(i32, i32)>) -> Reply {
+        match reply {
+            Reply::Asked(colour) => Reply::flat(said.map_or(64, |size| size.0), said.map_or(64, |size| size.1), colour),
+            Reply::Hold(wait, after) => Reply::Hold(wait, Box::new(Self::settled(*after, said))),
+            reply => reply,
+        }
+    }
+}
+
+impl Reply {
+    /// The reply as the bytes of a picture, when it is one.
+    pub(crate) fn picture(self) -> Vec<u8> {
+        match self {
+            Reply::Bytes(200, "image/png", body) => body,
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -257,6 +303,8 @@ impl Scripted {
                 std::thread::sleep(*wait);
                 self.serve(after, timeout - *wait)
             }
+            // Never this far: the script makes it a picture, as large as was asked, before the reply leaves it.
+            Reply::Asked(colour) => self.serve(&Reply::flat(64, 64, *colour), timeout),
             Reply::HangUp => Err(Unreached::network("the connection was closed without an answer")),
         }
     }
@@ -301,6 +349,7 @@ impl Wire for Scripted {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use sprite_core::SheetImage;
     use std::time::Duration;
 
     use super::{Reply, Script, Scripted, path_of};
@@ -387,5 +436,43 @@ mod tests {
         // A picture's address that answers anything but 200 is not a picture.
         let wire = Scripted::new(Script::new().at("/picture", vec![Reply::Json(403, json!({"message": "expired"}))]));
         assert!(wire.get("http://127.0.0.1/picture/9", SOON).is_err());
+    }
+
+    #[test]
+    fn a_picture_as_asked_comes_as_large_as_the_request_said_whichever_way_it_wrote_it() {
+        let wire = Scripted::new(
+            Script::new()
+                .at("/asked", vec![Reply::ok(json!({}))])
+                .at("/held", vec![Reply::Hold(Duration::from_millis(10), Box::new(Reply::as_asked([9, 8, 7, 255])))])
+                .at("/tos/", vec![Reply::as_asked([9, 8, 7, 255])]),
+        );
+        let post = |path: &str, body: &str| {
+            wire.post(&format!("http://127.0.0.1{path}"), "k", body.as_bytes(), SOON)
+                .expect("an answer")
+        };
+        let fetched = |path: &str| {
+            SheetImage::from_png(&wire.get(&format!("http://127.0.0.1{path}"), SOON).expect("the picture"))
+                .expect("a PNG")
+        };
+        let size = |image: &SheetImage| ((image.w, image.h), image.pixel(0, 0));
+        // Nothing has said a size yet: sixty-four each way.
+        assert_eq!(size(&fetched("/tos/first.png")), ((64, 64), Some([9, 8, 7, 255])));
+        // The Ark writes a size with a letter between at the top of its request, Bailian a star among its
+        // parameters; the picture fetched after either comes as large as that.
+        post("/asked", r#"{"size": "864x1152"}"#);
+        assert_eq!(size(&fetched("/tos/one.png")).0, (864, 1152));
+        post("/asked", r#"{"parameters": {"size": "768*1376"}}"#);
+        assert_eq!(size(&fetched("/tos/two.png")).0, (768, 1376));
+        // A request that says no size leaves the last one standing, and one that says nonsense too.
+        post("/asked", "{}");
+        assert_eq!(size(&fetched("/tos/three.png")).0, (768, 1376));
+        post("/asked", r#"{"size": "big"}"#);
+        assert_eq!(size(&fetched("/tos/four.png")).0, (768, 1376));
+        // Held back, the picture is as large as the request that was answered said.
+        post("/held", r#"{"size": "12x34"}"#);
+        assert_eq!(size(&fetched("/tos/five.png")).0, (12, 34));
+        // A size with a side of nothing is no size.
+        post("/asked", r#"{"size": "0x10"}"#);
+        assert_eq!(size(&fetched("/tos/six.png")).0, (12, 34));
     }
 }

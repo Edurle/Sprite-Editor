@@ -143,8 +143,15 @@ fn said(reply: Reply) -> (u16, &'static str, Vec<u8>) {
             thread::sleep(wait);
             said(*after)
         }
+        // Never this far: the script makes it a picture, as large as was asked, before the reply leaves it.
+        Reply::Asked(colour) => (200, "image/png", image_png(64, 64, colour)),
         Reply::HangUp => (0, "text/plain", Vec::new()),
     }
+}
+
+/// A picture `w x h` of one colour as a PNG.
+fn image_png(w: i32, h: i32, colour: [u8; 4]) -> Vec<u8> {
+    Reply::flat(w, h, colour).picture()
 }
 
 /// The words that go with a status on the first line of an answer.

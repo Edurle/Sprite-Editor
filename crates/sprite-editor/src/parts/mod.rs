@@ -605,16 +605,7 @@ impl Parts {
             let written = cx
                 .background_spawn({
                     let dir = dir.clone();
-                    async move {
-                    let mut written = Vec::with_capacity(plan.len());
-                    for (name, bgra) in plan {
-                        let png = SheetImage::png_of(w, h, &bgra)?;
-                        let path = dir.join(&name);
-                        std::fs::write(&path, &png)?;
-                        written.push(path);
-                    }
-                    Ok::<Vec<PathBuf>, anyhow::Error>(written)
-                    }
+                    async move { parts::written(&dir, w, h, &plan) }
                 })
                 .await;
             let _ = this.update(cx, |parts, cx| {
