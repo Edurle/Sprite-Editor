@@ -59,9 +59,10 @@ pub struct Args {
     /// fixed seed; make a frame of what comes and show it: for the checks on generating. With `shot`, the picture
     /// of the window is of the view with what came on show, and what came is written beside it.
     pub generate: bool,
-    /// Make a frame of the first slice, open the parts view over it, and ask for a part of it, a part ringed,
-    /// and, online, its layers: for the checks on splitting a frame into parts. With `--shot`, the picture of the
-    /// window is of the view with what came on show. It takes the same options as `--generate` for who is asked.
+    /// Open the parts view and give it a picture, a slice of the sheet or the file `--split-picture` names, and
+    /// ask for a part of it, a part ringed, and, online, its layers: for the checks on splitting a picture into
+    /// parts, with a sheet open or from the welcome page. With `--shot`, the picture of the window is of the view
+    /// with what came on show. It takes the same options as `--generate` for who is asked.
     pub split: bool,
     /// With `--generate` or `--split`: where `sd-cli` is. Without it the stand-in `sd-cli-fake` beside the editor
     /// is asked.
@@ -77,11 +78,14 @@ pub struct Args {
     /// `x0, y0, x1, y1` in the picture's pixels; and `ringed`, what is kept inside it, when anything else is.
     /// Without it a part called "her hair" is kept, and the middle third of the frame is ringed.
     pub split_case: Option<PathBuf>,
+    /// With `--split`: a picture to cut parts from, given to the view as its 「加文件…」 gives one, in place of a
+    /// slice of the sheet: for the checks with no sheet open.
+    pub split_picture: Option<PathBuf>,
 }
 
 impl Args {
     /// How to call the editor.
-    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR] | --generate [--gen-cli FILE] [--gen-models FILE] [--online] | --split [--gen-cli FILE] [--gen-models FILE] [--online] [--split-case FILE]]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH] [--ask]";
+    pub const USAGE: &str = "Usage: sprite-editor [SHEET] [--scale S] [--shot FILE [--verify] [--paint | --animate [--onion] | --palette [--colours N] [--png FILE] | --project [--colours N] [--save FILE] [--pack DIR] | --generate [--gen-cli FILE] [--gen-models FILE] [--online] | --split [--gen-cli FILE] [--gen-models FILE] [--online] [--split-case FILE] [--split-picture FILE]]]] [--gif FILE] [--perf SECONDS [--still]] [--size WxH] [--ask]";
 
     /// Reads arguments from `words`.
     pub fn from<I: IntoIterator<Item = String>>(words: I) -> Result<Self> {
@@ -142,6 +146,9 @@ impl Args {
                 }
                 "--online" => args.online = true,
                 "--split-case" => args.split_case = Some(PathBuf::from(value("--split-case")?)),
+                "--split-picture" => {
+                    args.split_picture = Some(PathBuf::from(value("--split-picture")?))
+                }
                 option if option.starts_with('-') => bail!("unknown option {option}"),
                 sheet => args.path = Some(PathBuf::from(sheet)),
             }
@@ -172,6 +179,9 @@ impl Args {
         }
         if args.split_case.is_some() && !args.split {
             bail!("--split-case is of splitting; give --split too");
+        }
+        if args.split_picture.is_some() && !args.split {
+            bail!("--split-picture is of splitting; give --split too");
         }
         if (args.onion || args.gif.is_some()) && !args.animate {
             bail!("--onion and --gif are of an animation; give --animate too");
@@ -415,6 +425,11 @@ mod tests {
         assert_eq!(args.shot.as_deref(), Some(Path::new("cut.png")));
         let args = Args::from(words("a.png --split --split-case thorn.json")).expect("valid");
         assert_eq!(args.split_case.as_deref(), Some(Path::new("thorn.json")));
+        // With no sheet open, the view is given a picture of its own.
+        let args = Args::from(words("--split --split-picture stand.png --shot cut.png")).expect("valid");
+        assert_eq!(args.path, None, "no sheet is named");
+        assert_eq!(args.split_picture.as_deref(), Some(Path::new("stand.png")));
+        assert!(Args::from(words("a.png --split-picture stand.png")).is_err(), "of --split alone");
     }
 
     #[test]

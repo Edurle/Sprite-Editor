@@ -304,13 +304,22 @@ pub fn run(window: WindowHandle<Editor>, args: Args, cx: &mut App) {
             match split_case(args.split_case.as_deref(), "split") {
                 // Asked of a stand-in for a service inside the program, and nothing of `sd-cli`.
                 Ok(case) if args.online => {
-                    code |= splitting_online(&window, args.shot.as_deref(), args.verify, case, cx).await;
+                    code |= splitting_online(
+                        &window,
+                        args.shot.as_deref(),
+                        args.verify,
+                        args.split_picture.as_deref(),
+                        case,
+                        cx,
+                    )
+                    .await;
                 }
                 Ok(case) => {
                     code |= splitting(
                         &window,
                         args.shot.as_deref(),
                         args.verify,
+                        args.split_picture.as_deref(),
                         args.gen_cli.as_deref(),
                         args.gen_models.as_deref(),
                         case,
@@ -1289,6 +1298,7 @@ async fn splitting(
     window: &WindowHandle<Editor>,
     shot: Option<&Path>,
     verify: bool,
+    picture: Option<&Path>,
     cli: Option<&Path>,
     models: Option<&Path>,
     case: SplitCase,
@@ -1302,7 +1312,7 @@ async fn splitting(
         Err(code) => return code,
     };
     let said = cli.map_or_else(|| "the stand-in beside the editor".to_string(), |cli| cli.display().to_string());
-    let opened = window.update(cx, |editor, window, cx| editor.parts_check(window, cx));
+    let opened = window.update(cx, |editor, window, cx| editor.parts_check(picture.map(Path::to_path_buf), window, cx));
     let parts = match opened {
         Ok(Ok(parts)) => parts,
         Ok(Err(error)) => {
@@ -1490,6 +1500,7 @@ async fn splitting_online(
     window: &WindowHandle<Editor>,
     shot: Option<&Path>,
     verify: bool,
+    picture: Option<&Path>,
     case: SplitCase,
     cx: &mut gpui::AsyncApp,
 ) -> i32 {
@@ -1512,7 +1523,7 @@ async fn splitting_online(
     server.script().with("/tos/", vec![Reply::as_asked(PAINTED)]);
 
     let opened = window.update(cx, |editor, window, cx| -> anyhow::Result<_> {
-        let parts = editor.parts_check(window, cx)?;
+        let parts = editor.parts_check(picture.map(Path::to_path_buf), window, cx)?;
         let size = editor.parts().and_then(|view| {
             let source = view.read(cx).source();
             Some((source.w, source.h))
@@ -1817,6 +1828,7 @@ async fn splitting_online(
     _window: &WindowHandle<Editor>,
     _shot: Option<&Path>,
     _verify: bool,
+    _picture: Option<&Path>,
     _case: SplitCase,
     _cx: &mut gpui::AsyncApp,
 ) -> i32 {

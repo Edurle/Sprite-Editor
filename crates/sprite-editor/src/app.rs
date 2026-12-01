@@ -1041,9 +1041,11 @@ impl Editor {
     }
 
     /// Whether what was opened last is on screen whole, with its slices in or, for a project, read whole: not
-    /// while another file is being read, though what was open before it still stands settled.
+    /// while another file is being read, though what was open before it still stands settled. With nothing
+    /// opened and nothing being read, the welcome page stands settled from the first.
     pub fn is_settled(&self, cx: &App) -> bool {
-        self.sliced && self.loading.is_none() && self.canvas.read(cx).is_settled(cx)
+        self.loading.is_none()
+            && (self.opened.is_none() || (self.sliced && self.canvas.read(cx).is_settled(cx)))
     }
 
     /// The canvas's size in device pixels.
@@ -4597,10 +4599,19 @@ impl Editor {
             .context("the generating view did not open")
     }
 
-    /// The same with the parts view, given the first slice as its picture, as it stands.
-    pub fn parts_check(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<Entity<Parts>> {
-        self.open_parts(window, cx)?;
+    /// The same with the parts view, given a picture: the file `picture` names, as its 「加文件…」
+    /// gives one, else the first slice as it stands.
+    pub fn parts_check(
+        &mut self,
+        picture: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Entity<Parts>> {
+        self.open_parts_given(picture, window, cx)?;
         let parts = self.parts.clone().context("the parts view did not open")?;
+        if parts.read(cx).has_picture(cx) {
+            return Ok(parts);
+        }
         let name = self.frame_name_of(0, cx)?;
         let shown = self
             .doc
@@ -4681,6 +4692,17 @@ impl Editor {
     /// sheet open and no picture in the view, the file dialog is asked for a picture at once;
     /// cancelled, the view stays open with nothing in hand.
     pub fn open_parts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        self.open_parts_given(None, window, cx)
+    }
+
+    /// The same, giving the view the picture in `given` first, as its 「加文件…」 does: then there is
+    /// something in hand, and no file dialog is asked for.
+    pub fn open_parts_given(
+        &mut self,
+        given: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
         if self.parts_open {
             return Ok(());
         }
@@ -4691,6 +4713,9 @@ impl Editor {
             let generator = self.settings.generator.clone();
             let source = self.source.clone();
             self.parts = Some(cx.new(|cx| Parts::new(editor, generator, source, window, cx)));
+        }
+        if let (Some(parts), Some(path)) = (&self.parts, given) {
+            parts.update(cx, |parts, cx| parts.add_file(path, cx));
         }
         self.canvas.update(cx, |canvas, cx| canvas.aside(None, cx));
         self.parts_open = true;

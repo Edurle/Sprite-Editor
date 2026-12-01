@@ -8,7 +8,7 @@
 # card, a model, a network or a key: the service and sd-cli are stood in for on this machine.
 #
 # Then, with Blue Mary, the editor's settings in a folder of their own for the while, so that the checks leave
-# nothing in anyone's own, the parts view over a frame of the first slice:
+# nothing in anyone's own, the parts view given the first slice as its picture:
 #
 #   - the stand-in for sd-cli is asked for a part of the frame, a part inside a ring, and to take something
 #     away from the frame: what comes of the first two is taken as a layer each, one step each, and undone; the
