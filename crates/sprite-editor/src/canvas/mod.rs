@@ -1498,6 +1498,14 @@ impl Canvas {
             self.middle = Some(at);
             self.pan_by(at.x - last.x, at.y - last.y, cx);
         }
+        // The right button draws on a picture the view draws on, taking away. Its drag is not one of the window's,
+        // which are the left button's alone, so the move is told to the view from here.
+        if event.pressed_button == Some(MouseButton::Right)
+            && matches!(self.press, Some(Press::Drawn { erase: true }))
+            && let Some(at) = self.sheet_pixel_near(at)
+        {
+            cx.emit(CanvasEvent::Draw(Draw::Move { at, erase: true }));
+        }
         let (cxp, cyp) = self.to_canvas(at);
         let hover = self.pixel_under(cxp, cyp, cx);
         if hover != self.hover {
@@ -1856,7 +1864,9 @@ impl Canvas {
     /// A button was let go, wherever in the window that was: what its press set out to do is finished.
     fn released(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         let middle = event.button == MouseButton::Middle && self.middle.take().is_some();
-        if event.button != MouseButton::Left {
+        // The right button, drawing on a picture the view draws on, ends its press as the left one does.
+        let right = event.button == MouseButton::Right && matches!(self.press, Some(Press::Drawn { erase: true }));
+        if event.button != MouseButton::Left && !right {
             if middle {
                 cx.notify();
             }

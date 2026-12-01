@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -348,6 +348,8 @@ pub struct Parts {
     // Asking.
     asking: Option<Task<()>>,
     stopping: Option<Cancel>,
+    /// Which asking of a batch is under way, as the one asking counts them, while one is.
+    which: Option<Arc<AtomicUsize>>,
     pub(super) progress: Option<Progress>,
     /// How many askings the move in hand was said to take, for the number to be said again before it goes.
     said_askings: Option<usize>,
@@ -464,6 +466,7 @@ impl Parts {
             faults: Vec::new(),
             asking: None,
             stopping: None,
+            which: None,
             progress: None,
             said_askings: None,
             candidates: Vec::new(),
@@ -1527,7 +1530,8 @@ impl Parts {
 
     /// The sentence of the move in hand with its places still in it: in the model's words when the model's file
     /// has some for it, else in the view's own. The body's sentence is the view's alone: the model's file may
-    /// not leave the clothing out of it.
+    /// not leave the clothing out of it. What asks for a clear background is the model layer's to say, and is
+    /// said there, once, in the way the model takes.
     fn sentence(&self) -> String {
         let words = |key: &str, own: &str| {
             self.model()
@@ -1539,10 +1543,10 @@ impl Parts {
         match self.moving {
             Move::Keep | Move::Batch => words(
                 "keep",
-                "This is an RGBA image with transparency. Keep only {thing}. Keep it exactly as it is, in the same position and size. Remove {remove}.",
+                "Keep only {thing}. Keep it exactly as it is, in the same position and size. Remove {remove}.",
             ),
             Move::Body => {
-                "This is an RGBA image with transparency. Keep only the body as a simple base body with flat shading and no explicit detail, as on a character-design sheet: the neck, shoulders, back, torso, hips, both legs and the feet. The character wears only a close-fitting plain black {wear}, and nothing else of the clothing. Keep it exactly as it is, in the same position and size. Remove {remove}.".to_owned()
+                "Keep only the body as a simple base body with flat shading and no explicit detail, as on a character-design sheet: the neck, shoulders, back, torso, hips, both legs and the feet. The character wears only a close-fitting plain black {wear}, and nothing else of the clothing. Keep it exactly as it is, in the same position and size. Remove {remove}.".to_owned()
             }
             Move::Circle => words(
                 "circle",
@@ -1589,9 +1593,13 @@ impl Parts {
             .replace("{wear}", self.wear.said())
     }
 
-    /// Makes the prompt from the sentence, with the part's name as typed.
+    /// Makes the prompt from the sentence, with the part's name as typed. The batch's prompt keeps the thing's
+    /// place: each of its lines is put there when it is asked.
     pub fn prompt_from_sentence(&mut self, cx: &mut Context<Self>) {
-        let made = self.filled(&self.sentence(), &self.thing_said(cx), cx);
+        let made = match self.moving {
+            Move::Batch => self.sentence(),
+            _ => self.filled(&self.sentence(), &self.thing_said(cx), cx),
+        };
         self.sentence_made = made.clone();
         self.prompt_edited = false;
         self.prompt.update(cx, |input, cx| input.set_text(made, cx));
@@ -1636,10 +1644,9 @@ impl Parts {
         let Some(model) = self.model() else {
             return Err(i18n::text(cx, "ai.no_model"));
         };
-        // The prompt as typed, unless the thing is filled in where the sentence has its place: the batch's
-        // lines each fill it, and the sentence is taken whole for them.
-        let typed = self.prompt.read(cx).text().trim().to_owned();
-        let prompt = if typed.contains("{thing}") || thing.is_empty() { typed } else { self.sentence() };
+        // The prompt as typed, with the thing where its place is: the batch keeps the place, and each of its
+        // lines is put there. A prompt changed by hand is asked as it stands.
+        let prompt = self.prompt.read(cx).text().trim().to_owned().replace("{thing}", thing);
         let size = (self.source.w, self.source.h);
         let mut params = serde_json::Map::new();
         if model.is_local() {
@@ -1779,6 +1786,12 @@ impl Parts {
             cx.notify();
             return;
         }
+        // Each line of the batch is asked in the thing's place; a prompt with no such place asks them all alike.
+        if self.moving == Move::Batch && !self.prompt.read(cx).text().contains("{thing}") {
+            self.problem = Some(i18n::text_with(cx, "parts.needs_thing_place", &[("place", "{thing}")]));
+            cx.notify();
+            return;
+        }
         let askings = self.askings(cx);
         if askings == 0 {
             self.problem = Some(i18n::text(cx, "parts.needs_names"));
@@ -1817,13 +1830,13 @@ impl Parts {
         }
         let jobs = match self.moving {
             Move::Batch => {
-                let prompt = probe.prompt.clone();
+                let typed = self.prompt.read(cx).text().trim().to_owned();
                 self.batch(cx)
                     .into_iter()
                     .map(|name| {
                         let mut job = probe.clone();
-                        // Each asking has its own sentence, from the name of its line.
-                        job.prompt = if prompt.contains(&first) { prompt.replace(&first, &name) } else { prompt.clone() };
+                        // Each asking has its own sentence: its line in the thing's place.
+                        job.prompt = self.filled(&typed.replace("{thing}", &name), &name, cx);
                         job
                     })
                     .collect()
@@ -1840,13 +1853,16 @@ impl Parts {
         let stopping = cancel.clone();
         let events = studio::Shared::new(Vec::new());
         let ended = Arc::new(AtomicBool::new(false));
+        let which = Arc::new(AtomicUsize::new(1));
         let worked = cx.background_spawn({
             let (root, cancel, events, ended, catalog) =
                 (self.root.clone(), cancel.clone(), events.clone(), ended.clone(), self.catalog.clone());
+            let which = Arc::clone(&which);
             async move {
                 let mut sink = |event: Event| events.lock().push(event);
                 let mut came = Vec::with_capacity(jobs.len());
-                for job in &jobs {
+                for (at, job) in jobs.iter().enumerate() {
+                    which.store(at + 1, Ordering::Release);
                     came.push(sprite_ai::run(job, &catalog, &root, &mut sink, cancel.clone()));
                     // What did not come ends the batch: the rest would go the same way.
                     if !matches!(came.last(), Some(Ok(Outcome::Done { .. }))) {
@@ -1883,6 +1899,7 @@ impl Parts {
         });
         self.asking = Some(followed);
         self.stopping = Some(cancel);
+        self.which = Some(which);
         self.tell(cx);
         cx.notify();
     }
@@ -1900,7 +1917,16 @@ impl Parts {
         for event in events {
             self.event(event, cx);
         }
-        self.working.is_some()
+        // Which asking of a batch is under way, as the one asking counts them; a new one starts its own time.
+        if let (Some(progress), Some(which)) = (&mut self.progress, &self.which) {
+            let at = which.load(Ordering::Acquire);
+            if progress.asking.is_some_and(|(so_far, _)| so_far != at) {
+                let total = progress.asking.map_or(at, |(_, total)| total);
+                progress.asking = Some((at, total));
+                progress.since = cx.background_executor().now();
+            }
+        }
+        self.asking.is_some()
     }
 
     /// One thing the model layer said.
@@ -1918,35 +1944,27 @@ impl Parts {
         cx.notify();
     }
 
-    /// The end of the askings: what came is a candidate to be taken, or why nothing did.
+    /// The end of the askings: what came is a candidate to be taken, or why nothing did. Each asking of a batch
+    /// is a candidate of its own.
     fn ended(&mut self, came: Vec<anyhow::Result<Outcome>>, cx: &mut Context<Self>) {
         self.asking = None;
         self.stopping = None;
         self.progress = None;
+        self.which = None;
         self.note = None;
         let online = self.is_online();
         let mut pieces: Vec<Piece> = Vec::new();
         let mut notes = Vec::new();
         let mut failure: Option<anyhow::Result<Outcome>> = None;
-        for one in came {
+        for (asking, one) in came.into_iter().enumerate() {
             match one {
                 Ok(Outcome::Done { pictures, layers, notes: said, .. }) => {
-                    notes.extend(said);
-                    match self.moving {
-                        Move::Decompose => pieces.extend(laid_lowest(layers)),
-                        // Only what is inside the ring's inside is the part: the rest is the picture shown.
-                        Move::Circle => {
-                            let kept = self.region.eroded(self.ring() / 2 + 1);
-                            pieces.extend(pictures.into_iter().map(|picture| Piece {
-                                name: None,
-                                image: Arc::new(parts::keep(&picture.image, &kept)),
-                            }));
-                        }
-                        Move::Fill if self.turned => pieces.extend(pictures.into_iter().map(|picture| Piece {
-                            name: None,
-                            image: Arc::new(turned(&picture.image)),
-                        })),
-                        _ => pieces.extend(pictures.into_iter().map(|picture| Piece { name: None, image: Arc::new(picture.image) })),
+                    let came = self.came_of(pictures, layers);
+                    if self.moving == Move::Batch {
+                        self.take_came(came, said, asking, cx);
+                    } else {
+                        pieces.extend(came);
+                        notes.extend(said);
                     }
                 }
                 other => {
@@ -1956,7 +1974,7 @@ impl Parts {
             }
         }
         if !pieces.is_empty() {
-            self.take_came(pieces, notes, cx);
+            self.take_came(pieces, notes, 0, cx);
         }
         if let Some(came) = failure {
             match came {
@@ -1990,14 +2008,49 @@ impl Parts {
         cx.notify();
     }
 
-    /// Puts what came among the candidates and shows it.
-    fn take_came(&mut self, mut pieces: Vec<Piece>, notes: Vec<String>, cx: &mut Context<Self>) {
-        // The batch names its pieces by its lines; the keep and the body by the thing said.
+    /// What came of one asking, as parts of the stack: the layers a service split the picture into, only what is
+    /// inside the ring's inside for a ring, and the picture turned back for a hole that was turned to be filled.
+    fn came_of(&self, pictures: Vec<sprite_ai::Picture>, layers: Vec<LayerPiece>) -> Vec<Piece> {
+        match self.moving {
+            Move::Decompose => laid_lowest(layers),
+            // Only what is inside the ring's inside is the part: the rest is the picture shown.
+            Move::Circle => {
+                let kept = self.region.eroded(self.ring() / 2 + 1);
+                pictures
+                    .into_iter()
+                    .map(|picture| Piece {
+                        name: None,
+                        image: Arc::new(parts::keep(&picture.image, &kept)),
+                    })
+                    .collect()
+            }
+            Move::Fill if self.turned => pictures
+                .into_iter()
+                .map(|picture| Piece {
+                    name: None,
+                    image: Arc::new(turned(&picture.image)),
+                })
+                .collect(),
+            _ => pictures
+                .into_iter()
+                .map(|picture| Piece {
+                    name: None,
+                    image: Arc::new(picture.image),
+                })
+                .collect(),
+        }
+    }
+
+    /// Puts what came of the asking at `asking` among the candidates and shows it.
+    fn take_came(&mut self, mut pieces: Vec<Piece>, notes: Vec<String>, asking: usize, cx: &mut Context<Self>) {
+        // The batch names what came of each asking by the line it was asked from; the keep and the body by the
+        // thing said.
         match self.moving {
             Move::Batch => {
-                let names = self.batch(cx);
-                for (piece, name) in pieces.iter_mut().zip(names) {
-                    piece.name = Some(name);
+                if let Some(name) = self.batch(cx).get(asking).cloned() {
+                    for piece in &mut pieces {
+                        piece.name = Some(name.clone());
+                    }
                 }
             }
             Move::Keep | Move::Body | Move::Circle => {

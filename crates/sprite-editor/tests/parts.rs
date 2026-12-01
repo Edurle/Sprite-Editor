@@ -13,7 +13,7 @@ use gpui::{
 };
 use serde_json::json;
 use sprite_ai::fake::{Reply, server::Server};
-use sprite_core::{Rect, SheetImage};
+use sprite_core::{Mask, Rect, SheetImage};
 use sprite_editor::{
     app::Editor,
     args::Args,
@@ -224,6 +224,13 @@ fn pixel(image: &SheetImage, x: i32, y: i32) -> [u8; 4] {
     image.pixel(x, y).expect("on the picture")
 }
 
+/// A region as rows of `#` where it is and `.` elsewhere.
+fn rows(mask: &Mask) -> Vec<String> {
+    (0..mask.h)
+        .map(|y| (0..mask.w).map(|x| if mask.inside(x, y) { '#' } else { '.' }).collect())
+        .collect()
+}
+
 /// A frame's layer of 10 x 8 over the source, transparent but for a block of red in its top-left quarter.
 fn red_over(editor: &Entity<Editor>, cx: &mut VisualTestContext) {
     cx.cx.update(|cx| {
@@ -332,8 +339,8 @@ fn a_drag_on_the_canvas_draws_the_region_and_the_right_button_takes_out(cx: &mut
     drag(&editor, cx, (0.5, 7.5), (9.5, 7.5), MouseButton::Left);
     assert_eq!(parts.read_with(cx, |parts, _| parts.region().count()), 22, "ten along the bottom row");
     parts.update(cx, |parts, cx| parts.set_tool(RegionTool::Eraser, cx));
-    drag(&editor, cx, (7.5, 2.5), (7.5, 2.5), MouseButton::Left);
-    assert_eq!(parts.read_with(cx, |parts, _| parts.region().count()), 21, "the pixel (7, 2) out");
+    drag(&editor, cx, (7.5, 7.5), (7.5, 7.5), MouseButton::Left);
+    assert_eq!(parts.read_with(cx, |parts, _| parts.region().count()), 21, "the pixel (7, 7) of the line, out");
     // Off the picture the drag is brought back onto its edge, and the sheet's slices are untouched.
     let slices = editor.read_with(cx, |editor, cx| editor.doc().read(cx).slices.len());
     drag(&editor, cx, (-3.5, -3.5), (12.5, 9.5), MouseButton::Left);
@@ -346,7 +353,8 @@ fn the_wand_the_lasso_and_the_polygon_take_their_shapes_in(cx: &mut TestAppConte
     let (editor, cx) = frame_open(cx, "parts.png", 8.0);
     red_over(&editor, cx);
     let parts = open(&editor, cx);
-    // The wand on the red block: every pixel of it.
+    // The wand reads the layer in hand, the red one: on the red block it takes every pixel of it that shows.
+    parts.update(cx, |parts, cx| parts.take_in_hand(Some(1), cx));
     parts.update(cx, |parts, cx| parts.set_tool(RegionTool::Wand, cx));
     let at = over(&editor, cx, 2.5, 2.5);
     cx.simulate_click(at, Modifiers::default());
@@ -357,7 +365,17 @@ fn the_wand_the_lasso_and_the_polygon_take_their_shapes_in(cx: &mut TestAppConte
     let at = over(&editor, cx, 6.5, 6.5);
     cx.simulate_click(at, Modifiers::default());
     cx.run_until_parked();
-    assert_eq!(parts.read_with(cx, |parts, _| parts.region().count()), 80 - 9, "all but the red block");
+    assert_eq!(parts.read_with(cx, |parts, _| parts.region().clone().count()), 80 - 9, "all but the red block");
+    // With no layer in hand the wand reads what the canvas shows, the parts over the source: the magenta there,
+    // and neither the ink nor the red. Of the 80 pixels, 16 are ink and the red stands over 5 more.
+    parts.update(cx, |parts, cx| {
+        parts.take_in_hand(None, cx);
+        parts.clear_region(cx);
+    });
+    let at = over(&editor, cx, 6.5, 6.5);
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(parts.read_with(cx, |parts, _| parts.region().clone().count()), 59, "the magenta that shows");
     parts.update(cx, |parts, cx| parts.clear_region(cx));
     // The lasso round a triangle: the drag's way, closed.
     parts.update(cx, |parts, cx| parts.set_tool(RegionTool::Lasso, cx));
@@ -366,8 +384,9 @@ fn the_wand_the_lasso_and_the_polygon_take_their_shapes_in(cx: &mut TestAppConte
     let c = over(&editor, cx, 1.5, 6.5);
     cx.simulate_mouse_move(a, None, Modifiers::default());
     cx.simulate_mouse_down(a, MouseButton::Left, Modifiers::default());
-    // The first move only starts the drag; the drag's moves are told from the second on.
-    let near = point(a.x + px(1.0), a.y + px(1.0));
+    // The first move past the window's threshold for a drag, two points, only starts the drag; the drag's
+    // moves are told from the second on. Half a pixel of the picture is four.
+    let near = point(a.x + px(4.0), a.y + px(4.0));
     cx.simulate_mouse_move(near, Some(MouseButton::Left), Modifiers::default());
     cx.simulate_mouse_move(b, Some(MouseButton::Left), Modifiers::default());
     cx.simulate_mouse_move(c, Some(MouseButton::Left), Modifiers::default());
@@ -385,11 +404,32 @@ fn the_wand_the_lasso_and_the_polygon_take_their_shapes_in(cx: &mut TestAppConte
         cx.simulate_click(at, Modifiers::default());
         cx.run_until_parked();
     }
+    // Three corners and the click on the first that closes them: a right triangle, its legs along the top and
+    // the right, and its hypotenuse the line the pencil draws from (1, 1) to (7, 6).
     let polygon = parts.read_with(cx, |parts, _| parts.region().clone());
-    assert_eq!(polygon.count(), 6 * 5, "a rectangle six by five, corners in");
-    // Inverted, grown, shrunk, softened and cleared, each as asked.
+    assert_eq!(
+        rows(&polygon),
+        [
+            "..........", //
+            ".#######..", // seven along the top
+            "..######..",
+            "...#####..", // the line's own pixel at (3, 3), beside the fill
+            ".....###..",
+            "......##..",
+            ".......#..", // one at the bottom of the right side
+            "..........",
+        ]
+    );
+    // Inverted, the rest of the picture; grown and taken in again, nothing of it lost; cleared, nothing.
     parts.update(cx, |parts, cx| parts.invert(cx));
-    assert_eq!(parts.read_with(cx, |parts, _| parts.region().count()), 80 - 30);
+    let count = |cx: &mut VisualTestContext| parts.read_with(cx, |parts, _| parts.region().clone().count());
+    assert_eq!(count(cx), 80 - 24);
+    parts.update(cx, |parts, cx| parts.invert(cx));
+    assert_eq!(count(cx), 24);
+    parts.update(cx, |parts, cx| parts.resize(1, cx));
+    assert!(count(cx) > 24, "grown");
+    parts.update(cx, |parts, cx| parts.resize(-1, cx));
+    assert!(count(cx) >= 24, "taken in again: every pixel of the triangle is still in");
     parts.update(cx, |parts, cx| parts.clear_region(cx));
     assert!(parts.read_with(cx, |parts, _| parts.region().is_empty()));
 }
@@ -683,6 +723,22 @@ fn a_batch_asks_once_for_each_name_after_the_number_was_said(cx: &mut TestAppCon
     });
     cx.run_until_parked();
     assert_eq!(parts.read_with(cx, |parts, cx| parts.askings(cx)), 3, "blank lines left out");
+    // The batch's prompt keeps the thing's place, and each line is put there when it is asked. A prompt with no
+    // place asks nothing: it would ask the same of every name.
+    let prompt = parts.read_with(cx, |parts, cx| parts.prompt().read(cx).text().to_owned());
+    assert!(prompt.contains("Keep only {thing}."), "{prompt}");
+    let prompt_input = parts.read_with(cx, |parts, _| parts.prompt().clone());
+    prompt_input.update(cx, |input, cx| input.set_text("Keep only the staff.".to_owned(), cx));
+    cx.run_until_parked();
+    parts.update(cx, |parts, cx| parts.go(cx));
+    assert_eq!(
+        parts.read_with(cx, |parts, _| parts.problem()).as_deref().map(|said| said.contains("{thing}")),
+        Some(true),
+        "said that the place is gone"
+    );
+    assert!(server.asked_at("/services/aigc").is_empty(), "nothing was asked");
+    parts.update(cx, |parts, cx| parts.prompt_from_sentence(cx));
+    cx.run_until_parked();
     // The first press says the number, and asks nothing.
     parts.update(cx, |parts, cx| parts.go(cx));
     assert_eq!(parts.read_with(cx, |parts, _| parts.said_askings()), Some(3));
