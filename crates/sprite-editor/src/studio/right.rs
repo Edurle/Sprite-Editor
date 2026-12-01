@@ -76,7 +76,9 @@ fn references(studio: &mut Studio, _window: &mut Window, cx: &mut Context<Studio
     let busy = studio.generating();
     let add_frame = clicked(cx, Studio::add_frame);
     let add_file = clicked_in(cx, Studio::pick_reference);
+    let add_slice = clicked_in(cx, Studio::pick_slices);
     let can_add_frame = studio.can_add_frame();
+    let can_add_slice = studio.can_pick_slices(cx);
     let img2img = studio.is_img2img();
     let mut body = v_stack().gap_2().p_3().child(
         h_stack()
@@ -97,6 +99,14 @@ fn references(studio: &mut Studio, _window: &mut Window, cx: &mut Context<Studio
                     .full_width()
                     .disabled(busy)
                     .on_click(add_file),
+            ))
+            .child(wrap(
+                Button::new("gen-add-slice", i18n::text(cx, "gen.add_slice"))
+                    .icon(IconName::LayoutGrid)
+                    .size(ControlSize::Sm)
+                    .full_width()
+                    .disabled(busy || !can_add_slice)
+                    .on_click(add_slice),
             )),
     );
     // From a base picture only the first is asked of.

@@ -7,7 +7,8 @@ use std::{
 };
 
 use gpui::{
-    Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
+    Entity, Modifiers, MouseButton, Pixels, Point, SharedString, TestAppContext, VisualTestContext,
+    point, px,
 };
 use serde_json::json;
 use sprite_ai::fake::{Reply, server::Server};
@@ -703,6 +704,67 @@ fn what_is_kept_of_the_graphics_card_and_tiled_decoding_are_kept_in_the_settings
     assert_eq!(view.read_with(cx, |view, _| view.reserve()), 4.0);
     view.update(cx, |view, cx| view.set_reserve(-1.0, cx));
     assert_eq!(view.read_with(cx, |view, _| view.reserve()), 0.0);
+}
+
+#[gpui::test]
+fn slices_picked_in_the_dialog_become_references_as_they_stand(cx: &mut TestAppContext) {
+    let path = framed("picked.png");
+    let (editor, cx) = editor(cx, args(&path, 8.0));
+    cx.run_until_parked();
+    draw(cx);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    assert!(slices(&editor, cx).len() >= 3, "the sheet was cut into its frames");
+    let view = open(&editor, cx);
+    // The dialog opens over the view: nothing ticked, and what is ticked cannot go in yet.
+    cx.update(|window, cx| view.update(cx, |view, cx| view.pick_slices(window, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(editor.read_with(cx, |editor, _| editor.picker().is_some()));
+    let add = cx.debug_bounds("pick-add").expect("the dialog's add").center();
+    cx.simulate_click(add, Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        editor.read_with(cx, |editor, _| editor.picker().is_some()),
+        "nothing ticked, nothing to add"
+    );
+    // The first and the third are ticked and go in: two references, each its slice's picture.
+    for name in ["pick-check-0", "pick-check-2"] {
+        let line = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is laid out")).center();
+        cx.simulate_click(line, Modifiers::default());
+        cx.run_until_parked();
+    }
+    let add = cx.debug_bounds("pick-add").expect("the dialog's add").center();
+    cx.simulate_click(add, Modifiers::default());
+    cx.run_until_parked();
+    assert!(editor.read_with(cx, |editor, _| editor.picker().is_none()), "the dialog is gone");
+    assert_eq!(view.read_with(cx, |view, _| view.references_len()), 2);
+    let shown: Vec<Vec<u8>> = editor.read_with(cx, |editor, cx| {
+        let doc = editor.doc().read(cx);
+        [0usize, 2].iter().map(|&at| doc.slice_picture(at).expect("a slice").bgra).collect()
+    });
+    for (at, bgra) in shown.iter().enumerate() {
+        let picture = view.read_with(cx, |view, _| view.reference(at).expect("a reference"));
+        assert_eq!(picture.bgra, *bgra, "reference {at} is its slice's picture");
+    }
+    assert_eq!(
+        view.read_with(cx, |view, cx| (view.reference_name(0, cx), view.reference_name(1, cx))),
+        (SharedString::from("Slice 1"), SharedString::from("Slice 3")),
+        "a slice is called by its place"
+    );
+    // The document is none the more for it: no frame was made on the way.
+    assert_eq!(frames(&editor, cx), 0);
+    // Cancelled, the dialog goes and nothing is added.
+    cx.update(|window, cx| view.update(cx, |view, cx| view.pick_slices(window, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    let line = cx.debug_bounds("pick-check-1").expect("the second").center();
+    cx.simulate_click(line, Modifiers::default());
+    cx.run_until_parked();
+    let cancel = cx.debug_bounds("pick-cancel").expect("the dialog's cancel").center();
+    cx.simulate_click(cancel, Modifiers::default());
+    cx.run_until_parked();
+    assert!(editor.read_with(cx, |editor, _| editor.picker().is_none()));
+    assert_eq!(view.read_with(cx, |view, _| view.references_len()), 2, "nothing came of it");
 }
 
 

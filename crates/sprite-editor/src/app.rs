@@ -46,12 +46,13 @@ use crate::{
     canvas::{Canvas, CanvasEvent, Cursor, Options, PerfReport, Stage, Start, Tool, Verify},
     i18n,
     keys::{Export, Generate, Open, Save, SaveAs, Split},
-    parts::Parts,
+    parts::{Parts, thumbs::Thumbs},
     panels::{
         self,
         animation_list::AnimationList,
         columns::{ColumnDrag, ColumnPress, Side, column},
         frame_list::FrameList,
+        pick::{self, Picked, Picker},
         slice_list::SliceList,
         timeline::Timeline,
         toolbar::Bar,
@@ -471,6 +472,10 @@ pub struct Editor {
     parts: Option<Entity<Parts>>,
     /// Whether the parts view stands in place of the sheet and the columns.
     parts_open: bool,
+    /// The dialog picking slices of the open sheet for a view, while it is open.
+    picker: Option<pick::Pick>,
+    /// The small pictures the dialog shows of the slices, kept while it is open.
+    pick_thumbs: Thumbs,
     /// While a picture is being generated, the steps done and those there are, whether or not the view is open.
     generating: Option<(u32, u32)>,
     /// The writing of the settings that waits for them to stop changing; let go of when they change again.
@@ -712,6 +717,8 @@ impl Editor {
             studio_open: false,
             parts: None,
             parts_open: false,
+            picker: None,
+            pick_thumbs: Thumbs::default(),
             generating: None,
             settling: None,
             _subscriptions: subscriptions,
@@ -4376,6 +4383,87 @@ impl Editor {
         cx.notify();
     }
 
+    // The dialog that picks slices of the open sheet for a view.
+
+    /// The dialog picking slices, while it is open.
+    pub fn picker(&self) -> Option<&pick::Pick> {
+        self.picker.as_ref()
+    }
+
+    /// The small pictures the dialog shows of the slices, to cut and keep.
+    pub(crate) fn pick_thumbs_mut(&mut self) -> &mut Thumbs {
+        &mut self.pick_thumbs
+    }
+
+    /// Opens the dialog that picks slices of the open sheet for `for_view`, each as it stands now:
+    /// what is picked is asked of still, however the slice changes after. Nothing when nothing is
+    /// sliced.
+    pub fn pick_slices(&mut self, for_view: Picker, cx: &mut Context<Self>) {
+        let names: Vec<String> = {
+            let doc = self.doc.read(cx);
+            doc.slices
+                .iter()
+                .enumerate()
+                .map(|(at, slice)| {
+                    slice.name.clone().unwrap_or_else(|| {
+                        i18n::text_with(cx, "pick.slice_n", &[("n", &(at + 1).to_string())])
+                            .to_string()
+                    })
+                })
+                .collect()
+        };
+        let slices: Vec<(SharedString, Arc<SheetImage>)> = {
+            let doc = self.doc.read(cx);
+            names
+                .into_iter()
+                .enumerate()
+                .filter_map(|(at, name)| {
+                    let shown = doc.slice_picture(at)?;
+                    let image = SheetImage::from_bgra(shown.w, shown.h, shown.bgra).ok()?;
+                    Some((name.into(), Arc::new(image)))
+                })
+                .collect()
+        };
+        if slices.is_empty() {
+            return;
+        }
+        self.pick_thumbs = Thumbs::default();
+        self.picker = Some(pick::Pick::new(for_view, slices));
+        cx.notify();
+    }
+
+    /// Ticks the slice at `at` of the dialog on or off.
+    pub fn ticked(&mut self, at: usize, on: bool, cx: &mut Context<Self>) {
+        if let Some(pick) = &mut self.picker {
+            pick.ticked(at, on);
+        }
+        cx.notify();
+    }
+
+    /// Puts the dialog away with nothing picked.
+    pub fn unpicked(&mut self, cx: &mut Context<Self>) {
+        self.picker = None;
+        self.pick_thumbs = Thumbs::default();
+        cx.notify();
+    }
+
+    /// Gives what the dialog had ticked to the view that waited for it.
+    pub fn give_picked(&mut self, for_view: Picker, picked: Vec<Picked>, cx: &mut Context<Self>) {
+        if picked.is_empty() {
+            return;
+        }
+        match for_view {
+            Picker::References => {
+                if let Some(studio) = &self.studio {
+                    studio.update(cx, |studio, cx| studio.add_slices(picked, cx));
+                }
+            }
+            // The parts view is given pictures in the step that makes its document its own.
+            Picker::Pictures => {}
+        }
+        cx.notify();
+    }
+
     /// Shows `picture` on the canvas over what it showed before the generating view: fitted the first time, and
     /// where the one before it stood after, when it is as large. Nothing comes of it with the view closed.
     pub fn studio_hold(&mut self, picture: Arc<SheetImage>, cx: &mut Context<Self>) {
@@ -4823,6 +4911,7 @@ impl Render for Editor {
             )
             .child(ToastViewport::new("toasts", &toaster))
             .children(asking.as_ref().map(|going| self.asked(going, cx)))
+            .children(self.picker.as_ref().map(|pick| pick::view(pick, cx)))
     }
 }
 

@@ -1454,6 +1454,13 @@ impl Document {
         Ok(Frame::from_picture(picture, name)?)
     }
 
+    /// What export shows of the slice at `index`, as a picture on its own: what a frame made of the
+    /// slice shows, without making the frame. `None` when there is no such slice.
+    pub fn slice_picture(&self, index: usize) -> Option<export::Picture> {
+        let rect = self.slices.get(index).map(|slice| slice.rect)?;
+        Some(export::picture(&self.source, &self.background, rect, self.key_box(index)))
+    }
+
     /// A frame of the whole sheet as it is, called `name`.
     pub fn frame_from_sheet(&self, name: String) -> Result<Frame> {
         Ok(Frame::from_image(&self.source, name)?)
@@ -2723,6 +2730,21 @@ mod tests {
         assert_eq!(top(&document, 0), shown.bgra);
 
         assert!(document.frame_from_slice(9, "none".into()).is_err());
+    }
+
+    #[test]
+    fn a_slice_s_picture_is_what_a_frame_of_it_shows() {
+        let document = document();
+        for index in 0..document.slices.len() {
+            let shown = document.slice_picture(index).expect("a picture");
+            let frame = document
+                .frame_from_slice(index, "made".into())
+                .expect("a frame");
+            assert_eq!((shown.w, shown.h), (frame.w, frame.h));
+            assert_eq!(shown.bgra, frame.picture().bgra, "slice {index}");
+        }
+        assert!(document.frames.is_empty(), "nothing is made in the document");
+        assert!(document.slice_picture(9).is_none());
     }
 
     #[test]

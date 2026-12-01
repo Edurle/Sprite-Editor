@@ -11,6 +11,7 @@ pub mod frame;
 pub mod frame_list;
 pub mod onion;
 pub mod palette;
+pub mod pick;
 pub mod properties;
 pub mod sides;
 pub mod slice_list;

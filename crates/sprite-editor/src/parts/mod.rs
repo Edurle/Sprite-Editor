@@ -5,7 +5,7 @@
 
 pub mod left;
 pub mod right;
-mod thumbs;
+pub(crate) mod thumbs;
 
 use std::{
     collections::BTreeMap,

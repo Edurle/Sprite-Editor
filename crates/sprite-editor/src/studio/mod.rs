@@ -30,6 +30,7 @@ use sprite_ai::{
 use crate::{
     app::Editor,
     i18n,
+    panels::pick::{Picked, Picker},
     settings::{Edit, Encoder, Generator, Kind, Profile, Source},
 };
 
@@ -52,6 +53,8 @@ pub enum Reference {
     /// is what is asked of still.
     Frame { index: usize, version: u64 },
     File(PathBuf),
+    /// A slice of the open sheet by its place, as it stood when it was picked in the dialog.
+    Slice { index: usize },
 }
 
 /// Which picture the canvas is the size of.
@@ -1030,6 +1033,30 @@ impl Studio {
         self.add_reference(taken, cx);
     }
 
+    /// Whether there is a slice to pick: the sheet is open and something is sliced.
+    pub fn can_pick_slices(&self, cx: &gpui::App) -> bool {
+        !self.doc.read(cx).slices.is_empty()
+    }
+
+    /// Opens the dialog that picks slices of the open sheet as pictures to ask of the model from.
+    pub fn pick_slices(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let _ = self
+            .editor
+            .update(cx, |editor, cx| editor.pick_slices(Picker::References, cx));
+    }
+
+    /// Takes each slice picked in the dialog as a picture to ask of the model from, as it stood
+    /// when picked.
+    pub fn add_slices(&mut self, picked: Vec<Picked>, cx: &mut Context<Self>) {
+        self.references.extend(
+            picked
+                .into_iter()
+                .map(|one| (Reference::Slice { index: one.index }, one.picture)),
+        );
+        self.problem = None;
+        cx.notify();
+    }
+
     /// Opens the file dialog for a picture to ask of the model from, and takes what it picks.
     pub fn pick_reference(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -1095,6 +1122,20 @@ impl Studio {
                     format!("{said}{}", i18n::text(cx, "gen.reference_stale")).into()
                 }
             }
+            Reference::Slice { index } => self
+                .doc
+                .read(cx)
+                .slices
+                .get(*index)
+                .and_then(|slice| slice.name.clone())
+                .map_or_else(
+                    || {
+                        i18n::text_with(cx, "pick.slice_n", &[("n", &(index + 1).to_string())])
+                            .to_string()
+                    },
+                    |name| name,
+                )
+                .into(),
         }
     }
 
