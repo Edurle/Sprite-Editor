@@ -104,7 +104,9 @@ else
         echo "== FAIL: the sheet was not cut; see $log"
         status=1
     fi
-    picture=$(find "$slices" -maxdepth 1 -type f -iname '*.png' | sort | head -1)
+    # `sed` and not `head`: head goes once it has the first line, sort is left writing into a shut pipe and dies
+    # of SIGPIPE, and pipefail calls the step failed, nine times in ten.
+    picture=$(find "$slices" -maxdepth 1 -type f -iname '*.png' | sort | sed -n '1p')
     if [[ -z "$picture" ]]; then
         echo "== FAIL: no picture was cut out of the sheet"
         status=1
